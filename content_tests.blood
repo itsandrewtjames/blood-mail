@@ -188,3 +188,16 @@ test "reader keeps rectangular cells, local UTF-8 ranges and empty fields after 
     load_content(mut m,"","<table><tr><td>A</td><td><script>secret</script>B</td></tr></table>")
     assert m.blocks[0].table_columns==0 && !m.text.contains("secret")
 }
+
+test "reader renders intro and closing paragraphs around a rectangular table" {
+    let m=split_fixture().items[0].clone()
+    let html=r#"<p>Budget:</p><table><thead><tr><th>Paper</th><th>Price</th></tr></thead><tbody><tr><td>Cotton</td><td>£28</td></tr></tbody></table><p>Approved by <strong>Theo</strong>.</p>"#
+    load_content(mut m,"plain fallback",html)
+    let b=std.json.decode<Vec<BodyBlock>>(std.json.encode(m.blocks))?
+    assert b.len()==6
+    assert b[0].text=="Budget:" && b[0].table_columns==0
+    assert b[1].text=="Paper" && b[1].table_columns==2 && b[1].table_cells==4 && b[1].kind is .Strong
+    assert b[4].text=="£28" && b[4].table_columns==0
+    assert b[5].text=="Approved by Theo." && b[5].table_columns==0
+    assert b[5].formats.len()==1 && b[5].formats[0].start==12 && b[5].formats[0].end==16 && b[5].formats[0].style==BOLD
+}

@@ -13,7 +13,8 @@ fn format_bar(s:State,mut v:ui.View<Msg>,colors:Palette) {
             chip(mut v,colors,"unlink",if count==1 {"Remove link"}else{"Remove links"},.RemoveLinks)
         }
     }
-    if can_create_table(s) {
+    let blank_body=s.lines.len()==1 && s.draft.body.is_empty()
+    if can_create_table(s) && (blank_body || s.table_picker) {
         v.row("tableOptions",ui.Box {w:.Fill,h:.Fixed(28.0),gap:6.0,align:.Center}) {mut v =>
             v.text("label","Insert table",font(mut v,colors.text,13.0,false))
             for columns in [2u64,3u64,4u64] {
@@ -38,13 +39,16 @@ fn format_bar(s:State,mut v:ui.View<Msg>,colors:Palette) {
                 chip(mut v,colors,"bullets","• ≡",.ListStyle(BULLETS))
                 chip(mut v,colors,"numbers","1 ≡",.ListStyle(NUMBERS))
             }
-            if s.draft.table is .Some(layout) && layout.headers.len()+layout.columns<=256 {
+            if s.draft.table is .Some(layout) && s.lines.len()+layout.columns<=256 {
                 chip(mut v,colors,"addRow","Add row",.AddTableRow)
             }
-            chip(mut v,colors,"clear","Clear formatting",.Format(0))
-            chip(mut v,colors,"pasteLink","Paste link",.PasteLink)
+            chip(mut v,colors,"clear","Clear",.Format(0))
+            chip(mut v,colors,"pasteLink","Link",.PasteLink)
             if s.draft.table.is_none() {
                 chip(mut v,colors,"quote","Quote",.ListStyle(QUOTED_LINE))
+                if can_create_table(s) && !blank_body {
+                    chip(mut v,colors,"tablePicker","Table",.TablePicker)
+                }
             }
         }
         v.space()

@@ -1,16 +1,41 @@
 namespace bloodmail
 
-// Each field owns exactly one cell. Newlines separate fields in the shared
-// text and formatting model and must never be inserted by an edit.
+// Each field owns one paragraph line or table cell. Newlines separate fields
+// in the shared text and formatting model and must never be inserted inside a cell.
 @derive(std.Json)
-struct DraftTable {columns:u64,headers:Vec<bool>,tbody:bool,head_cells:u64=0,foot_cells:u64=0}
+struct DraftTable {columns:u64,headers:Vec<bool>,tbody:bool,head_cells:u64=0,foot_cells:u64=0,before:u64=0,after:u64=0}
+
+fn table_cell(layout:DraftTable,i:u64)->Option<u64> {
+    if i>=layout.before && i<layout.before+layout.headers.len() {return .Some(i-layout.before)}
+    .None
+}
+
+fn valid_table(layout:DraftTable,lines:u64)->bool {
+    layout.columns>0 && !layout.headers.is_empty() && layout.headers.len()%layout.columns==0 &&
+        layout.before+layout.headers.len()+layout.after==lines
+}
 
 fn import_table(mut d:Draft,markup:str)->bool {
     let source=markup.trim()
-    if source.len()>262144 || !source.starts_with("<table>") || !source.ends_with("</table>") {return false}
-    let rows=source[7..source.len()-8].trim()
+    if source.len()>262144 {return false}
+    let t_start=source.find("<table>") ?? return false
+    let t_end=source.find("</table>") ?? return false
+    if t_end<=t_start {return false}
+    let prefix=source[0..t_start].trim()
+    let rows=source[t_start+7..t_end].trim()
+    let suffix=source[t_end+8..source.len()].trim()
+    if prefix.contains("</table>") || rows.contains("<table>") || rows.contains("</table>") ||
+        suffix.contains("<table>") || suffix.contains("</table>") {return false}
     let layout=DraftTable {columns:0,headers:[],tbody:false}
     let result=Draft {}
+    if !prefix.is_empty() {
+        let pre=Draft {}
+        if !import_styles(mut pre,prefix) {return false}
+        let before=count_lines(pre.body)
+        if before>128 {return false}
+        append_draft_segment(mut result,pre,false)
+        layout.before=before
+    }
     if rows.starts_with("<thead>") {
         let end=rows.find("</thead>") ?? return false
         if !append_table_rows(mut result,mut layout,rows[7..end].trim()) {return false}
@@ -36,9 +61,19 @@ fn import_table(mut d:Draft,markup:str)->bool {
         layout.foot_cells=layout.headers.len()-start
     }
     if layout.columns==0 {return false}
+    if !suffix.is_empty() {
+        let post=Draft {}
+        if !import_styles(mut post,suffix) {return false}
+        let after=count_lines(post.body)
+        if layout.before+layout.headers.len()+after>256 {return false}
+        append_draft_segment(mut result,post,true)
+        layout.after=after
+    }
+    if layout.before+layout.headers.len()+layout.after>256 {return false}
     d.body=move result.body
     d.formats=move result.formats
     d.links=move result.links
+    d.lists.clear()
     d.table=.Some(move layout)
     true
 }
@@ -56,12 +91,12 @@ priv fn append_table_rows(mut result:Draft,mut layout:DraftTable,rows:str)->bool
             while pos<rows.len() && rows.byte(pos)<=32 {pos+=1}
             let rest=rows[pos..rows.len()]
             if rest.starts_with("</tr>") {pos+=5;break}
-            if width>=8 || layout.headers.len()>=256 {return false}
+            if width>=8 || layout.before+layout.headers.len()>=256 {return false}
             let heading=rest.starts_with("<th>")
             if !heading && !rest.starts_with("<td>") {return false}
             let end=rest.find(if heading {"</th>"}else{"</td>"}) ?? return false
             let content=rest[4..end]
-            if !append_block_line(mut result,content,true,!layout.headers.is_empty()) {return false}
+            if !append_block_line(mut result,content,true,layout.before>0 || !layout.headers.is_empty()) {return false}
             layout.headers.push(heading)
             width+=1
             pos+=end+5
@@ -73,62 +108,85 @@ priv fn append_table_rows(mut result:Draft,mut layout:DraftTable,rows:str)->bool
 }
 
 fn table_html(d:Draft,layout:DraftTable)->str {
-    let html="<table>"
-    if layout.head_cells>0 {html.push("<thead>")}
+    if layout.columns==0 || layout.headers.is_empty() || layout.headers.len()%layout.columns!=0 {return message_html(d.body)}
+    let table_start=layout.before
+    let table_end=layout.before+layout.headers.len()
+    let total=table_end+layout.after
+    let html=""
     let cursor=SpanCursor {}
     let pos=0u64
-    let i=0u64
+    let line_idx=0u64
     for text in d.body.split("\n") {
-        if i>=layout.headers.len() || layout.columns==0 {return message_html(d.body)}
-        if i==layout.head_cells {
-            if i>0 {html.push("</thead>")}
-            if layout.tbody {html.push("<tbody>")}
+        if line_idx>=total {return message_html(d.body)}
+        if line_idx<table_start || line_idx>=table_end {
+            html.push("<div>")
+            if text.is_empty() {html.push("<br>")}else{html.push(styled_range(d,mut cursor,pos,pos+text.len()))}
+            html.push("</div>")
+        } else {
+            let i=line_idx-table_start
+            if i==0 {
+                html.push("<table>")
+                if layout.head_cells>0 {html.push("<thead>")}
+            }
+            if i==layout.head_cells {
+                if i>0 {html.push("</thead>")}
+                if layout.tbody {html.push("<tbody>")}
+            }
+            if layout.headers.len()-i==layout.foot_cells {
+                if layout.tbody {html.push("</tbody>")}
+                html.push("<tfoot>")
+            }
+            if i%layout.columns==0 {html.push("<tr>")}
+            let tag=if layout.headers[i] {"th"}else{"td"}
+            html.push("<$tag>")
+            html.push(styled_range(d,mut cursor,pos,pos+text.len()))
+            html.push("</$tag>")
+            if (i+1)%layout.columns==0 {html.push("</tr>")}
+            if i+1==layout.headers.len() {
+                if layout.foot_cells>0 {html.push("</tfoot>")}else if layout.tbody {html.push("</tbody>")}
+                html.push("</table>")
+            }
         }
-        if layout.headers.len()-i==layout.foot_cells {
-            if layout.tbody {html.push("</tbody>")}
-            html.push("<tfoot>")
-        }
-        if i%layout.columns==0 {html.push("<tr>")}
-        let tag=if layout.headers[i] {"th"}else{"td"}
-        html.push("<$tag>")
-        html.push(styled_range(d,mut cursor,pos,pos+text.len()))
-        html.push("</$tag>")
         pos+=text.len()+1
-        i+=1
-        if i%layout.columns==0 {html.push("</tr>")}
+        line_idx+=1
     }
-    if i!=layout.headers.len() {return message_html(d.body)}
-    if layout.foot_cells>0 {html.push("</tfoot>")}else if layout.tbody {html.push("</tbody>")}
-    html.push("</table>")
+    if line_idx!=total {return message_html(d.body)}
     move html
 }
 
 fn can_create_table(s:State)->bool {
     s.writing && !s.format_preview && s.draft.table.is_none() && !(s.draft.sync is .Unsupported) &&
-        s.lines.len()==1 && s.draft.body.is_empty() && list_kind(s.draft,0)==0
+        !has_lists(s.draft) && s.lines.len()+9<=256
 }
 
 fn create_table(mut s:State,columns:u64) {
     if !can_create_table(s) || columns<2 || columns>4 {return}
     body_checkpoint(mut s)
-    let layout=DraftTable {columns,headers:[],tbody:true,head_cells:columns}
+    let empty=s.lines.len()==1 && s.draft.body.is_empty()
+    let before=if empty {0u64}else{s.lines.len()}
+    let after=if empty {0u64}else{1u64}
+    let layout=DraftTable {columns,headers:[],tbody:true,head_cells:columns,before,after}
     for i in 0..columns*2 {
         layout.headers.push(i<columns)
-        if i>0 {s.draft.body.push("\n")}
+        if !empty || i>0 {s.draft.body.push("\n")}
     }
+    if after>0 {s.draft.body.push("\n")}
     s.draft.lists.clear()
     s.draft.table=.Some(move layout)
+    s.table_picker=false
     rebuild_lines(mut s)
-    s.requested_focus=.Some(0)
+    s.active_line=before
+    s.requested_focus=.Some(before)
 }
 
 fn append_table_row(mut s:State) {
     if !s.writing || s.format_preview || s.draft.sync is .Unsupported {return}
     let .Some(layout)=s.draft.table.clone() else {return}
     let count=layout.headers.len()
-    if layout.columns==0 || count!=s.lines.len() || count+layout.columns>256 || layout.foot_cells>=count {return}
+    if !valid_table(layout,s.lines.len()) || s.lines.len()+layout.columns>256 || layout.foot_cells>=count {return}
     let first=count-layout.foot_cells
-    let pos=if first==count {s.draft.body.len()}else{line_start(s.lines,first)}
+    let line_idx=layout.before+first
+    let pos=if line_idx==s.lines.len() {s.draft.body.len()}else{line_start(s.lines,line_idx)}
     for i in 0..layout.columns {layout.headers.insert(first+i,false) ?? return}
     body_checkpoint(mut s)
     replace_styles(mut s.draft,pos,pos,layout.columns,0)
@@ -138,6 +196,25 @@ fn append_table_row(mut s:State) {
     s.draft.body=move text
     s.draft.table=.Some(move layout)
     rebuild_lines(mut s)
-    s.active_line=first
-    s.requested_focus=.Some(first)
+    s.active_line=line_idx
+    s.requested_focus=.Some(line_idx)
+}
+
+priv fn has_lists(d:Draft)->bool {
+    for kind in d.lists {if kind!=0 {return true}}
+    false
+}
+
+priv fn count_lines(text:str)->u64 {
+    let count=1u64
+    for i in 0..text.len() {if text.byte(i)==10 {count+=1}}
+    count
+}
+
+priv fn append_draft_segment(mut result:Draft,part:Draft,separator:bool) {
+    if separator {result.body.push("\n")}
+    let base=result.body.len()
+    result.body.push(part.body)
+    for run in part.formats {result.formats.push(FormatRun {start:base+run.start,end:base+run.end,style:run.style})}
+    for link in part.links {result.links.push(DraftLink {start:base+link.start,end:base+link.end,url:link.url.clone()})}
 }

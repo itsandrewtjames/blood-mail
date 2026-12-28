@@ -8,13 +8,16 @@ fn line_key(d:Draft,i:u64) -> ui.Id {body_row_key(d,i,"ink$i")}
 
 fn body_row_key(d:Draft,i:u64,row:str)->ui.Id {
     let editor=editor_key()
-    if d.table is .Some(layout) && layout.columns>0 {return editor.child("row${i/layout.columns}").child("cell$i").child(row).child("line$i")}
+    if d.table is .Some(layout) && layout.columns>0 {
+        if table_cell(layout,i) is .Some(cell) {return editor.child("row${cell/layout.columns}").child("cell$i").child(row).child("line$i")}
+    }
     if list_kind(d,i)!=0 {return editor.child("item$i").child("paragraph").child(row).child("line$i")}
     editor.child(row).child("line$i")
 }
 
 fn load_editor(mut s:State) {
     s.history=BodyHistory {}
+    s.table_picker=false
     rebuild_lines(mut s)
 }
 
@@ -199,37 +202,87 @@ priv fn body_keys(s:State,mut v:ui.View<Msg>,i:u64,pos:u64,step:u64,first:bool,l
         v.on_key(.Char(56),ui.Mods {cmd:true,shift:true},.ListStyle(BULLETS))
     }
     v.on_key(.Enter,ui.Mods {},.Break(i))
+    if s.draft.table is .Some(layout) {
+        if table_cell(layout,i) is .Some(cell) {
+            if first {
+                if cell>=layout.columns {v.on_key(.Up,ui.Mods {},.Focus(i-layout.columns))}
+                else if layout.before>0 {v.on_key(.Up,ui.Mods {},.Focus(layout.before-1))}
+            }
+            if last {
+                if cell+layout.columns<layout.headers.len() {v.on_key(.Down,ui.Mods {},.Focus(i+layout.columns))}
+                else if layout.before+layout.headers.len()<s.lines.len() {v.on_key(.Down,ui.Mods {},.Focus(layout.before+layout.headers.len()))}
+            }
+        } else {
+            let table_end=layout.before+layout.headers.len()
+            if first && i>0 {v.on_key(.Up,ui.Mods {},.Focus(i-1))}
+            if last && i+1<s.lines.len() {v.on_key(.Down,ui.Mods {},.Focus(i+1))}
+            if i!=0 && i!=table_end && s.lines[i].selection.end()==0 {v.on_key(.Backspace,ui.Mods {},.Join(i))}
+        }
+        return
+    }
     if first && i>=step {v.on_key(.Up,ui.Mods {},.Focus(i-step))}
-    if (i>0 || list_kind(s.draft,i)!=0) && s.draft.table.is_none() && s.lines[i].selection.end()==0 {v.on_key(.Backspace,ui.Mods {},.Join(i))}
+    if (i>0 || list_kind(s.draft,i)!=0) && s.lines[i].selection.end()==0 {v.on_key(.Backspace,ui.Mods {},.Join(i))}
     if last && i+step<s.lines.len() {v.on_key(.Down,ui.Mods {},.Focus(i+step))}
 }
 
 fn table_editor(s:State,layout:DraftTable,mut v:ui.View<Msg>,style:ui.StyleId,colors:Palette,width:f32) {
-    if layout.columns==0 || s.lines.len()!=layout.headers.len() {return}
+    if !valid_table(layout,s.lines.len()) {return}
     let columns=layout.columns
+    let table_start=layout.before
+    let table_end=layout.before+layout.headers.len()
     let cursor=SpanCursor {}
     let pos=0u64
     let cell_width=std.num.max(28.0,width/columns.to_f32()-18.0)
     v.scroll("editor",ui.Box {h:.Fill,w:.Fill,gap:2.0}) {mut v =>
-        for row in 0..s.lines.len()/columns {
+        for i in 0..table_start {
+            let end=pos+s.lines[i].value.len()
+            if s.format_preview {preview_range(s.draft,mut v,colors,width,mut cursor,pos,end,false)}
+            else {
+                let _=draft_span(s.draft,mut cursor,pos)
+                let bits=if pos==end && i==s.active_line {s.typing_style ?? 0}else{common_style(s.draft.formats,pos,end)}
+                let label=if i==0 && s.lines[0].value.is_empty() {"Write a message…"}else{""}
+                body_field(s,mut v,style,i,label,bits,1,cursor,pos,width,false)
+            }
+            pos=end+1
+        }
+        for row in 0..layout.headers.len()/columns {
+            let row_pos=pos
             v.row("row$row",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+                let cell_pos=row_pos
+                let cell_cursor=SpanCursor {}
                 for col in 0..columns {
-                    let i=row*columns+col
-                    let header=layout.headers[i]
+                    let cell=row*columns+col
+                    let i=table_start+cell
+                    let header=layout.headers[cell]
                     let tint=if header {colors.divider}else{colors.hover}
-                    let end=pos+s.lines[i].value.len()
+                    let end=cell_pos+s.lines[i].value.len()
                     v.col("cell$i",ui.Box {w:.Fill,h:.Hug,pad:ui.Insets.all(6.0),style:surface(mut v,tint,4.0)}) {mut v =>
-                        if s.format_preview {preview_range(s.draft,mut v,colors,cell_width,mut cursor,pos,end,header)}
-                        else {
-                            let _=draft_span(s.draft,mut cursor,pos)
-                            let bits=common_style(s.draft.formats,pos,end)
+                        if s.format_preview {
+                            let preview_cursor=SpanCursor {}
+                            preview_range(s.draft,mut v,colors,cell_width,mut preview_cursor,cell_pos,end,header)
+                        } else {
+                            let _=draft_span(s.draft,mut cell_cursor,cell_pos)
+                            let bits=common_style(s.draft.formats,cell_pos,end)
                             if header {bits=bits | BOLD}
-                            body_field(s,mut v,style,i,"",bits,columns,cursor,pos,cell_width,header)
+                            body_field(s,mut v,style,i,"",bits,columns,cell_cursor,cell_pos,cell_width,header)
                         }
                     }
-                    pos=end+1
+                    cell_pos=end+1
                 }
             }
+            for col in 0..columns {pos+=s.lines[table_start+row*columns+col].value.len()+1}
+        }
+        cursor=SpanCursor {}
+        for i in table_end..s.lines.len() {
+            let end=pos+s.lines[i].value.len()
+            if s.format_preview {preview_range(s.draft,mut v,colors,width,mut cursor,pos,end,false)}
+            else {
+                let _=draft_span(s.draft,mut cursor,pos)
+                let bits=if pos==end && i==s.active_line {s.typing_style ?? 0}else{common_style(s.draft.formats,pos,end)}
+                let label=if i==table_end && s.lines[i].value.is_empty() {"Continue writing…"}else{""}
+                body_field(s,mut v,style,i,label,bits,1,cursor,pos,width,false)
+            }
+            pos=end+1
         }
     }
 }

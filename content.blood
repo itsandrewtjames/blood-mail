@@ -10,7 +10,7 @@ struct InlinePicture {src:str,width:u64,height:u64}
 enum PictureMode { Ignore, Signature, Message }
 
 @derive(std.Json)
-struct BodyBlock { table_columns:u64=0, links:Vec<DraftLink> = [], formats:Vec<FormatRun> = [], indent:u64=0, picture:Option<InlinePicture> = .None, kind:BodyKind = .Paragraph, text:str, quoted:bool=false, link:str="" }
+struct BodyBlock { table_columns:u64=0, table_cells:u64=0, links:Vec<DraftLink> = [], formats:Vec<FormatRun> = [], indent:u64=0, picture:Option<InlinePicture> = .None, kind:BodyKind = .Paragraph, text:str, quoted:bool=false, link:str="" }
 
 @derive(Copy)
 struct ListCounter {ordered:bool,next:u64}
@@ -308,14 +308,18 @@ fn table_blocks(markup:str)->Vec<BodyBlock> {
     let d=Draft {}
     if !import_table(mut d,document_body(markup)) {return []}
     let .Some(layout)=d.table else {return []}
+    let table_start=layout.before
+    let table_end=layout.before+layout.headers.len()
+    let total=table_end+layout.after
     let parts=Vec.new<BodyBlock>()
     let offset=0u64
     let style=0u64
     let link=0u64
+    let line_idx=0u64
     for value in d.body.split("\n") {
-        if parts.len()>=layout.headers.len() {return []}
+        if line_idx>=total {return []}
         let end=offset+value.len()
-        let kind:BodyKind=if layout.headers[parts.len()] {.Strong}else{.Paragraph}
+        let kind:BodyKind=if line_idx>=table_start && line_idx<table_end && layout.headers[line_idx-table_start] {.Strong}else{.Paragraph}
         let cell=BodyBlock {text:value.clone(),kind}
         while style<d.formats.len() && d.formats[style].start<end {
             let run=d.formats[style]
@@ -331,9 +335,11 @@ fn table_blocks(markup:str)->Vec<BodyBlock> {
         }
         parts.push(move cell)
         offset=end+1
+        line_idx+=1
     }
-    if parts.is_empty() || parts.len()!=layout.headers.len() {return []}
-    parts[0].table_columns=layout.columns
+    if parts.is_empty() || parts.len()!=total || table_start>=parts.len() {return []}
+    parts[table_start].table_columns=layout.columns
+    parts[table_start].table_cells=layout.headers.len()
     move parts
 }
 

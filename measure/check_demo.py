@@ -27,6 +27,9 @@ def verify(bundle, proof):
     composer = "c,click:720:168,type:mira@example.com,click:720:210,type:Project introduction,click:720:247,type:/"
     prices = ("c,click:720:168,type:mira@example.com,click:720:210,type:Print costs,"
               "click:747:656,type:Paper,enter,type:Price,enter,type:Ivory,enter,type:£24,click:809:691,cmd-z")
+    mixed_table = ("c,click:720:168,type:mira@example.com,click:720:210,type:Mixed quote,"
+                   "click:720:247,type:Here are the print options:,click:1056:691,click:747:656,"
+                   "type:Paper,enter,type:Price,enter,type:Cotton,enter,type:£28,enter,type:Let me know which works.")
     second_row = prices + ",cmd-shift-z,type:Stone,enter,type:£32"
     intro = "Hi mira,\n\nThanks for reaching out. I’d love to hear more about the project. Thanks!"
     message = "The crop looks great."
@@ -173,6 +176,10 @@ def verify(bundle, proof):
         ("table-create", second_row, "writing=true .*body_bytes=33 "),
         ("table-preview", second_row + ",click:1175:691", "writing=true .*body_bytes=33 "),
         ("table-reopen", second_row + ",cmd-s,d,enter", "writing=true .*body_bytes=33 "),
+        ("mixed-table-edit", mixed_table, "writing=true .*body_bytes=76 "),
+        ("mixed-table-preview", mixed_table + ",click:1175:691", "writing=true .*body_bytes=76 "),
+        ("mixed-table-reopen", mixed_table + ",cmd-s,d,enter", "reader=true .*writing=true .*body_bytes=76 .*blocks=6 "),
+        ("mixed-table-reader", mixed_table + ",cmd-enter,wait-demo,escape,cmd-k,type:sent,enter,enter", "reader=true .*writing=false .*send=confirmed .*blocks=6 "),
         ("table-full", "j,j,j,j,j,enter", "cursor=5 reader=true .*blocks=15 "),
         ("table-pane", "j,j,j,j,j,shift-v", "cursor=5 reader=true .*blocks=15 "),
         ("studio", "3,shift-v", "reader=true split=2 .*rows=6 "),
@@ -233,6 +240,14 @@ def verify(bundle, proof):
             preview = "true" if name == "table-preview" else "false"
             if f"preview={preview} markup={digest_text(markup)}" not in log:
                 raise ValueError(f"Unexpected price table in {name}")
+        if name in ("mixed-table-edit", "mixed-table-preview", "mixed-table-reopen"):
+            markup = ("<div>Here are the print options:</div>"
+                      "<table><thead><tr><th>Paper</th><th>Price</th></tr></thead>"
+                      "<tbody><tr><td>Cotton</td><td>£28</td></tr></tbody></table>"
+                      "<div>Let me know which works.</div>")
+            preview = "true" if name == "mixed-table-preview" else "false"
+            if f"preview={preview} markup={digest_text(markup)}" not in log:
+                raise ValueError(f"Unexpected mixed table in {name}")
         if name == "resume-typed" and f"body_hash={digest_text(message)}" not in log:
             raise ValueError("Resuming lost the draft")
         if name in ("image-insert", "image-reopen", "image-remove"):

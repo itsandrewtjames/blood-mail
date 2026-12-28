@@ -3,7 +3,7 @@ namespace bloodmail
 const FOLDERS: [str; 9] = ["inbox","starred","sent","draft","archive","all","spam","trash","snoozed"]
 const TITLES: [str; 9] = ["Inbox","Starred","Sent","Drafts","Archive","All mail","Spam","Trash","Snoozed"]
 
-enum Msg { Setup(SetupAction), Team(TeamAction), SampleAttach(u64), SampleImage(u64), ReviewEdits, KeepEdits, Advanced(FilterAction), SendDone, ProviderKey, OpenProvider, CopyThread, BodyRange(u64,u64), BodyClipboard(bool), Snippet(SnippetAction), ToggleMessages, ReaderFocus(u64),SelectPassage(u64,u64,ui.DragEvent,Vec<Vec<Fragment>>), FocusSearch, ThreadActions, ToggleAlerts, PopOut, Jump(ListJump,bool,f32), Print(PrintAction), Translate(TranslateAction), Meeting(MeetingAction), SearchBodies, Opens(u64), Reason(u64), Sender(SenderAction), PasteBody(u64), PasteLink, RemoveLinks, ApplyLink(str), FormatPreview, Format(u64), Indent(bool), ListStyle(u64), CreateTable(u64), AddTableRow, ApproveDelivery, Identity(IdentityAction), BrowseFolder(str), MovePicker, FileInto(str), Tag(TagAction), PreviewFile(u64,u64), PreviewAt(u64), SaveFile, FilePage(bool), CopyCode(str), Original(u64,bool), SaveOriginal, SourcePage(bool), PickDelivery, DemoLater(u64), FollowUp(u64), SendLater(u64,Option<u64>), WakePicker, Delay(u64), Unsnooze, ToggleGroup(u64), Splits(SplitAction), Headers(u64), ContactStep(bool), ContactPick(u64), ContactDismiss, Login(LinkProvider), ReviewSignOut, ConfirmSignOut, ReviewRemoval(str), ConfirmRemoval, LinkAccount(LinkIntent), CombinedInbox, CombinedLayout, ViewOptions, TogglePreview, History(bool), ToggleTheme, ToggleRail, SetPane(PaneMode), ResizePane(f32,bool), PaneOpen(u64), ParentStep(bool), ParentChoice(u64), RecoverUpload(bool), RemoveFile(str), RefreshFiles, Fold(u64), Quote(u64), LoadPicture(u64,u64), ReviewLink(str), VisitLink, Suggestions, Forget, Find(str), Commands, CommandQuery(str), CommandStep(bool), ReorderAccount(bool), RunChoice(u64), Extend(bool), RangeClick(u64), SelectAll, ForkDraft, Discard, ChooseAccount, Account(str), Help, Labels, Membership(str,bool), Scheduled, ChangeSchedule(str,ScheduleChange), Snooze, Line(u64,ui.FieldChange), Break(u64), Join(u64), Focus(u64), SearchNow, Download(u64,u64), Attach(bool), Schedule, Extra, Edit(str), Forward, ReplyAll, Tab(u64), More, Label(u64), Toggle(u64), Change(str), ReaderArchive(str,str), Save, Send, Undo, Cc(str), Bcc(str), Up, Down, Enter, Back, Folder(u64), Open(u64), Search(str), Refresh, New, Reply, Close, To(str), Subject(str), Body(str) }
+enum Msg { Setup(SetupAction), Team(TeamAction), SampleAttach(u64), SampleImage(u64), ReviewEdits, KeepEdits, Advanced(FilterAction), SendDone, ProviderKey, OpenProvider, CopyThread, BodyRange(u64,u64), BodyClipboard(bool), Snippet(SnippetAction), ToggleMessages, ReaderFocus(u64),SelectPassage(u64,u64,ui.DragEvent,Vec<Vec<Fragment>>), FocusSearch, ThreadActions, ToggleAlerts, PopOut, Jump(ListJump,bool,f32), Print(PrintAction), Translate(TranslateAction), Meeting(MeetingAction), SearchBodies, Opens(u64), Reason(u64), Sender(SenderAction), PasteBody(u64), PasteLink, RemoveLinks, ApplyLink(str), FormatPreview, Format(u64), Indent(bool), ListStyle(u64), TablePicker, CreateTable(u64), AddTableRow, ApproveDelivery, Identity(IdentityAction), BrowseFolder(str), MovePicker, FileInto(str), Tag(TagAction), PreviewFile(u64,u64), PreviewAt(u64), SaveFile, FilePage(bool), CopyCode(str), Original(u64,bool), SaveOriginal, SourcePage(bool), PickDelivery, DemoLater(u64), FollowUp(u64), SendLater(u64,Option<u64>), WakePicker, Delay(u64), Unsnooze, ToggleGroup(u64), Splits(SplitAction), Headers(u64), ContactStep(bool), ContactPick(u64), ContactDismiss, Login(LinkProvider), ReviewSignOut, ConfirmSignOut, ReviewRemoval(str), ConfirmRemoval, LinkAccount(LinkIntent), CombinedInbox, CombinedLayout, ViewOptions, TogglePreview, History(bool), ToggleTheme, ToggleRail, SetPane(PaneMode), ResizePane(f32,bool), PaneOpen(u64), ParentStep(bool), ParentChoice(u64), RecoverUpload(bool), RemoveFile(str), RefreshFiles, Fold(u64), Quote(u64), LoadPicture(u64,u64), ReviewLink(str), VisitLink, Suggestions, Forget, Find(str), Commands, CommandQuery(str), CommandStep(bool), ReorderAccount(bool), RunChoice(u64), Extend(bool), RangeClick(u64), SelectAll, ForkDraft, Discard, ChooseAccount, Account(str), Help, Labels, Membership(str,bool), Scheduled, ChangeSchedule(str,ScheduleChange), Snooze, Line(u64,ui.FieldChange), Break(u64), Join(u64), Focus(u64), SearchNow, Download(u64,u64), Attach(bool), Schedule, Extra, Edit(str), Forward, ReplyAll, Tab(u64), More, Label(u64), Toggle(u64), Change(str), ReaderArchive(str,str), Save, Send, Undo, Cc(str), Bcc(str), Up, Down, Enter, Back, Folder(u64), Open(u64), Search(str), Refresh, New, Reply, Close, To(str), Subject(str), Body(str) }
 
 struct State {
     checkpoint:Checkpoint=.Idle,
@@ -33,6 +33,7 @@ struct State {
     panel:Panel=.Mail, undo:Option<Reversal> = .None,
     layout:RowLayout=RowLayout {},
     format_preview:bool=false,
+    table_picker:bool=false,
     snippet_save:SnippetSave=.Idle,
     history:BodyHistory=BodyHistory {},
     body_range:Option<ui.FieldSelection> = .None, active_line:u64=0, typing_style:Option<u64> = .None,
@@ -658,6 +659,7 @@ fn apply_message(mut s: State, move msg: Msg,context:ActionContext) needs { http
         .ApplyLink(value) => paste_link(mut s,value)
         .FormatPreview => {s.format_preview=!s.format_preview;if !s.format_preview {s.requested_focus=.Some(s.active_line)}}
         .Indent(inward) => shift_list(mut s,inward)
+        .TablePicker => {s.table_picker=!s.table_picker}
         .CreateTable(columns) => create_table(mut s,columns)
         .AddTableRow => append_table_row(mut s)
         .ListStyle(kind) => toggle_list(mut s,kind)
@@ -1804,7 +1806,7 @@ fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process
                                 s.checkpoint=checkpoint_after(s.checkpoint,.Edit(tick+350))
                             }
                         }
-                        .ContactStep(_) | .ContactDismiss | .Focus(_) => {}
+                        .ContactStep(_) | .ContactDismiss | .Focus(_) | .TablePicker => {}
                         _ => { persist(mut s) }
                     }
                 }

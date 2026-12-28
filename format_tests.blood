@@ -470,15 +470,52 @@ test "new tables add rows and undo restores the cell without rolling back the dr
     assert s.lines.len()==4 && s.lines[0].value=="Price"
 }
 
-test "table creation cannot replace existing content and adding rows preserves the footer" {
+test "table creation preserves existing content and adding rows preserves the footer" {
     let s=State {writing:true,server:action_server(),draft:Draft {body:"Do not replace"}}
     load_editor(mut s)
     create_table(mut s,2)
-    assert s.draft.table.is_none() && s.draft.body=="Do not replace"
+    assert s.draft.table is .Some(layout) && layout.before==1 && layout.after==1
+    assert s.lines.len()==6 && s.lines[0].value=="Do not replace" && s.active_line==1 && s.requested_focus==.Some(1)
+    restore_body(mut s,false)
+    assert s.draft.table.is_none() && s.draft.body=="Do not replace" && s.lines.len()==1
     let html="<table><tr><td>A</td></tr><tfoot><tr><th><strong>Total</strong></th></tr></tfoot></table>"
     assert import_table(mut s.draft,html)
     load_editor(mut s)
     append_table_row(mut s)
     assert styled_html(s.draft)==html.replace("<tfoot>","<tr><td></td></tr><tfoot>")
     assert s.active_line==1 && s.lines[2].value=="Total"
+}
+
+test "mixed text and table drafts import, edit, split, add rows and round-trip" {
+    let source=r#"<p>Hi <strong>team</strong>,</p><table><thead><tr><th>Item</th><th>Cost</th></tr></thead><tbody><tr><td>Paper</td><td>£24</td></tr></tbody><tfoot><tr><th>Total</th><td><strong>£24</strong></td></tr></tfoot></table><p>Thanks, <a href="https://example.org/mira">Mira</a></p>"#
+    let s=State {writing:true,server:action_server()}
+    restore_identity(mut s.draft,IdentityBook {},"",source)
+    assert s.draft.table is .Some(layout) && layout.before==1 && layout.after==1 && layout.headers.len()==6
+    load_editor(mut s)
+    assert s.lines.len()==8 && s.lines[0].value=="Hi team," && s.lines[1].value=="Item" && s.lines[7].value=="Thanks, Mira"
+    // Split intro paragraph into two lines; backspace on first closing line must not join into table.
+    s.lines[0].select(8,8)
+    edit_paragraph(mut s,0,true)
+    assert s.lines.len()==9 && s.draft.table is .Some(after_split) && after_split.before==2 && after_split.after==1
+    edit_field(mut s,1,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"See below:"})
+    s.lines[8].select(0,0)
+    edit_paragraph(mut s,8,false)
+    assert s.lines.len()==9 && s.lines[8].value=="Thanks, Mira"
+    // Add row before footer and verify styles/links in closing paragraph shift cleanly.
+    append_table_row(mut s)
+    assert s.lines.len()==11 && s.active_line==6 && s.lines[8].value=="Total" && s.lines[10].value=="Thanks, Mira"
+    edit_field(mut s,6,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"Ink"})
+    edit_field(mut s,7,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"£10"})
+    let expected=r#"<div>Hi <strong>team</strong>,</div><div>See below:</div><table><thead><tr><th>Item</th><th>Cost</th></tr></thead><tbody><tr><td>Paper</td><td>£24</td></tr><tr><td>Ink</td><td>£10</td></tr></tbody><tfoot><tr><th>Total</th><td><strong>£24</strong></td></tr></tfoot></table><div>Thanks, <a href="https://example.org/mira">Mira</a></div>"#
+    let recovered=std.json.decode<Draft>(std.json.encode(s.draft))?
+    assert styled_html(recovered)==expected
+    let reopened=Draft {}
+    restore_identity(mut reopened,IdentityBook {},"",expected)
+    assert styled_html(reopened)==expected
+    // Reject multiple tables, nested tables, and list+table mixes without modifying existing body.
+    for bad in ["<p>Hi</p><table><tr><td>A</td></tr></table><table><tr><td>B</td></tr></table>","<ul><li>One</li></ul><table><tr><td>A</td></tr></table>","<p>Hi</p><table><tr><td><table><tr><td>X</td></tr></table></td></tr></table>","<p>Hi</p><table><tr><td colspan='2'>A</td></tr></table>"] {
+        let d=Draft {body:"Keep"}
+        restore_identity(mut d,IdentityBook {},"",bad)
+        assert d.sync is .Unsupported && d.table.is_none() && d.body=="Keep"
+    }
 }

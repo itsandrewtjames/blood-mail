@@ -19,9 +19,9 @@ The current target is macOS on Apple Silicon. The alpha has a 10 MiB attachment 
 
 ## Try the offline demo
 
-In a new message with an empty body, choose two, three or four columns beside **Insert table**. Press Return to advance through the cells. **Add row** inserts a line before any footer. Command-Z undoes changes and Command-Shift-Z restores them. Save with Command-S and reopen from Drafts.
+In a new message, choose two, three or four columns beside **Insert table** (or click **Table** after typing an intro paragraph). Press Return to advance through the cells and into a closing paragraph below. **Add row** inserts a line before any footer. Command-Z undoes changes and Command-Shift-Z restores them. Save with Command-S and reopen from Drafts.
 
-From a fresh demo inbox, press J five times to select Paper samples. Press Shift-V for the reading pane or Enter for the full message. The reader displays a simple standalone table as a grid when space permits. Narrow panes, merged cells and complex layouts fall back to text.
+From a fresh demo inbox, press J five times to select Paper samples. Press Shift-V for the reading pane or Enter for the full message. The reader displays rectangular tables as grids alongside any intro or closing paragraphs when space permits. Narrow panes, merged cells and complex layouts fall back to text.
 
 On an Apple Silicon Mac, extract `Blood-Mail-Demo.zip` and open `Blood Mail Demo.app`. Press 3 for Studio, Shift-V for the reading pane, J to see the formatted agenda, K to return to the photo thread, and R to reply. While composing, press Command-S to save, then D and Enter to reopen the draft. Press Command-Return to send inside the demo and Z within five seconds to undo. Open Sent to see the result in the original thread. Quit to reset the mailbox. The developer build is ad hoc signed and has no Apple notarization.
 

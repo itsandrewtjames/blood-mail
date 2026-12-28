@@ -95,46 +95,50 @@ fn render_body(s:State,item:Message,n:u64,width:f32,mut v:ui.View<Msg>) {
         return
     }
     let styles=body_styles(mut v,colors,normal,muted)
-    let columns=item.blocks[0].table_columns
-    if columns>0 && columns<=8 && item.blocks.len()%columns==0 && width>=columns.to_f32()*94.0 {
-        let cell_width=width/columns.to_f32()-20.0
-        v.col("table",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
-            for row in 0..item.blocks.len()/columns {
-                v.row("row$row",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
-                    for column in 0..columns {
-                        let i=row*columns+column
-                        let block=item.blocks[i]
-                        let tint=if block.kind is .Strong {colors.divider}else{colors.hover}
-                        v.col("cell$i",ui.Box {w:.Fill,h:.Hug,pad:ui.Insets.all(8.0),style:surface(mut v,tint,4.0)}) {mut v =>
-                            if block.text.is_empty() {v.text("blank"," ",styles.normal)}
-                            else {render_block_line(mut v,block,i,colors,styles,cell_width,.Some(reader_part(s,item,n,i+1)))}
+    let disclosure=false
+    let i=0u64
+    while i<item.blocks.len() {
+        let block=item.blocks[i]
+        let columns=block.table_columns
+        let count=if block.table_cells>0 {block.table_cells}else if columns>0 {item.blocks.len()-i}else{0u64}
+        if columns>0 && columns<=8 && count>0 && i+count<=item.blocks.len() && count%columns==0 && width>=columns.to_f32()*94.0 {
+            let cell_width=width/columns.to_f32()-20.0
+            v.col("table$i",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+                for row in 0..count/columns {
+                    v.row("row$row",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+                        for column in 0..columns {
+                            let idx=i+row*columns+column
+                            let cell=item.blocks[idx]
+                            let tint=if cell.kind is .Strong {colors.divider}else{colors.hover}
+                            v.col("cell$idx",ui.Box {w:.Fill,h:.Hug,pad:ui.Insets.all(8.0),style:surface(mut v,tint,4.0)}) {mut v =>
+                                if cell.text.is_empty() {v.text("blank"," ",styles.normal)}
+                                else {render_block_line(mut v,cell,idx,colors,styles,cell_width,.Some(reader_part(s,item,n,idx+1)))}
+                            }
                         }
                     }
                 }
             }
+            i+=count
+            continue
         }
-        return
-    }
-    let disclosure=false
-    for i in 0..item.blocks.len() {
-        let block=item.blocks[i]
         if block.quoted {
             if !disclosure {
                 chip(mut v,colors,"history",if shown {"Hide quoted text"}else{"Show quoted text"},.Quote(n))
                 disclosure=true
             }
-            if !shown {continue}
+            if !shown {i+=1;continue}
         }
         if block.picture is .Some(pic) {
             if cid_source(pic.src) && cid_file(item,pic.src).is_some() {
                 if s.offline {v.text("offlineImage$i","Reconnect to load image",muted)}
                 else {chip(mut v,colors,"loadImage$i","Load image",.LoadPicture(n,i))}
-                if block.text.is_empty() {continue}
+                if block.text.is_empty() {i+=1;continue}
             }
-            if draw_picture(s,item.id,i,pic,block,mut v) {continue}
-            if block.text.is_empty() {v.text("missing$i","Image unavailable",muted);continue}
+            if draw_picture(s,item.id,i,pic,block,mut v) {i+=1;continue}
+            if block.text.is_empty() {v.text("missing$i","Image unavailable",muted);i+=1;continue}
         }
         render_text_block(mut v,block,i,colors,styles,width,.Some(reader_part(s,item,n,i+1)))
+        i+=1
     }
 }
 

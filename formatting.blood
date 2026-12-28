@@ -196,7 +196,7 @@ fn draft_css(style:str,inherited:u64)->Option<u64> {
 
 // Rebuild supported markup from escaped text and styles. Never forward provider attributes.
 fn import_body(mut d:Draft,markup:str)->bool {
-    if markup.trim().starts_with("<table>") {return import_table(mut d,markup)}
+    if markup.contains("<table>") {return import_table(mut d,markup)}
     if markup.contains("<blockquote>") || markup.contains("<ol>") || markup.contains("<ol start=") || markup.contains("<ul>") {return import_lists(mut d,markup)}
     import_styles(mut d,markup)
 }
@@ -322,7 +322,7 @@ fn set_format(mut s:State,flag:u64) {
 fn edit_field(mut s:State,i:u64,c:ui.FieldChange) {
     if i>=s.lines.len() {return}
     if c.basis is .Some(rev) && rev!=s.lines[i].rev {return}
-    if s.draft.table.is_some() && (c.text.contains("\n") || c.text.contains("\r")) {
+    if s.draft.table is .Some(layout) && table_cell(layout,i).is_some() && (c.text.contains("\n") || c.text.contains("\r")) {
         s.server.error="Paste a single line into each cell"
         return
     }
@@ -385,6 +385,14 @@ priv fn apply_body_field(mut s:State,i:u64,c:ui.FieldChange) {
     let style=if a<b {common_style(s.draft.formats,start+a,start+b)}else{editor_style(s,i)}
     if (c.operation is .Paste || c.operation is .Commit) && (c.text.contains("\n") || c.text.contains("\r")) {
         let text=c.text.replace("\r\n","\n").replace("\r","\n")
+        let added=0u64
+        for j in 0..text.len() {if text.byte(j)==10 {added+=1}}
+        if s.draft.table is .Some(layout) {
+            if s.lines.len()+added>256 {return}
+            let next_layout=layout.clone()
+            if i<next_layout.before {next_layout.before+=added}else{next_layout.after+=added}
+            s.draft.table=.Some(move next_layout)
+        }
         let before=s.lines[i].value[0..a].clone()
         let after=s.lines[i].value[b..size].clone()
         replace_styles(mut s.draft,start+a,start+b,text.len(),style)
@@ -432,11 +440,40 @@ priv fn apply_body_field(mut s:State,i:u64,c:ui.FieldChange) {
 
 fn edit_paragraph(mut s:State,i:u64,split:bool) {
     if s.body_range is .Some(range) {body_checkpoint(mut s);replace_body_range(mut s,range,if split {"\n"}else{""});return}
-    if s.draft.table.is_some() {
-        if split && i+1<s.lines.len() {s.requested_focus=.Some(i+1)}
+    if i>=s.lines.len() {return}
+    if s.draft.table is .Some(layout) {
+        if table_cell(layout,i).is_some() {
+            if split && i+1<s.lines.len() {s.requested_focus=.Some(i+1)}
+            return
+        }
+        let table_end=layout.before+layout.headers.len()
+        if split {
+            if s.lines.len()>=256 {return}
+        } else if i==0 || i==table_end {return}
+        body_checkpoint(mut s)
+        let pos=line_start(s.lines,i)
+        let boundary=pos+s.lines[i].selection.start()
+        if split {
+            replace_styles(mut s.draft,pos+s.lines[i].selection.start(),pos+s.lines[i].selection.end(),1,0)
+            let next_layout=layout.clone()
+            if i<next_layout.before {next_layout.before+=1}else{next_layout.after+=1}
+            s.draft.table=.Some(move next_layout)
+            split_line(mut s.lines,i)
+            s.active_line=i+1
+        } else {
+            replace_styles(mut s.draft,pos-1,pos,0,0)
+            let next_layout=layout.clone()
+            if i<next_layout.before {next_layout.before-=1}else{next_layout.after-=1}
+            s.draft.table=.Some(move next_layout)
+            join_line(mut s.lines,i)
+            s.active_line=i-1
+        }
+        s.typing_style=.None
+        s.draft.body=body_text(s.lines)
+        if split {complete_urls(mut s.draft,boundary,boundary+1,false)}
+        s.requested_focus=.Some(s.active_line)
         return
     }
-    if i>=s.lines.len() {return}
     if list_kind(s.draft,i)!=0 && (!split || s.lines[i].value.is_empty()) {
         if list_depth(s.draft.lists[i])>0 {s.active_line=i;shift_list(mut s,false)}
         else {body_checkpoint(mut s);unlist(mut s.draft,i)}
