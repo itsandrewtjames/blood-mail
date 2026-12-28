@@ -1,0 +1,59 @@
+namespace bloodmail
+
+// Existing saved line values occupy 0..10003. Each additional level uses the same range.
+const LIST_LEVEL:u64=10004
+const MAX_LEVEL:u64=3
+
+fn list_depth(kind:u64)->u64 {std.num.min(kind/LIST_LEVEL,MAX_LEVEL)}
+fn base_kind(kind:u64)->u64 {kind%LIST_LEVEL}
+fn list_item(kind:u64)->bool {base_kind(kind)>0 && base_kind(kind)<QUOTED_LINE}
+
+fn nested_mark(kind:u64,mut counters:Vec<u64>)->str {
+    let depth=list_depth(kind)
+    while counters.len()>depth+1 {let _=counters.pop() ?? break}
+    if counters.len()<=depth {
+        counters.reserve(depth+1-counters.len())
+        while counters.len()<=depth {counters.push(0)}
+    }
+    list_mark(base_kind(kind),mut counters[depth])
+}
+
+fn shift_list(mut s:State,inward:bool) {
+    let i=s.active_line
+    if !s.writing || s.format_preview || s.draft.table.is_some() || i>=s.lines.len() {return}
+    let item=list_kind(s.draft,i)
+    if item==0 {return}
+    let depth=list_depth(item)
+    if inward {
+        if i==0 {return}
+        let prev=list_kind(s.draft,i-1)
+        if prev==0 || list_item(prev)!=list_item(item) || list_depth(prev)<depth {return}
+    }else if depth==0 {return}
+    let end=i+1
+    while end<s.draft.lists.len() && list_depth(s.draft.lists[end])>depth {end+=1}
+    if inward {
+        for j in i..end {if list_depth(s.draft.lists[j])>=MAX_LEVEL {return}}
+    }
+    body_checkpoint(mut s)
+    for j in i..end {
+        if inward {s.draft.lists[j]+=LIST_LEVEL}else{s.draft.lists[j]-=LIST_LEVEL}
+    }
+    s.requested_focus=.Some(i)
+}
+
+fn unlist(mut d:Draft,i:u64) {
+    let drop=list_depth(d.lists[i])+1
+    d.lists[i]=0
+    lift_children(mut d,i+1,drop)
+}
+
+// Preserve indentation within the surviving subtree when its parent is removed.
+fn lift_children(mut d:Draft,first:u64,levels:u64) {
+    let drop=levels
+    for j in first..d.lists.len() {
+        let depth=list_depth(d.lists[j])
+        if depth==0 {break}
+        drop=std.num.min(drop,depth)
+        d.lists[j]-=drop*LIST_LEVEL
+    }
+}

@@ -1,0 +1,57 @@
+namespace bloodmail
+
+test "MIME file wraps at 76 columns and pads the last byte without a trailing newline" {
+    let out=std.bytes.Bytes.new()
+    let bytes:[u8;58]=[0;58]
+    mime_file(mut out,bytes)
+    let encoded=out.to_str()?
+    assert encoded.len()==82
+    assert encoded.ends_with("\r\nAA==")
+    assert encoded.find("\r")?==76
+}
+
+test "Gmail template includes prior attachment bytes and rejects missing or wrong-sized parts" {
+    provide {http.Client.Stub(.empty()),std.sys.MemFs,std.sys.Env.Fixed(cache_fixture())} {
+        let server=action_server()
+        let draft=Draft {attachments:[DraftFile {id:"old",filename:"existing",size:3}]}
+        let raw=r#"{"totalBytes":11,"parts":[{"type":"text","text":"x"},{"type":"attachment","attachmentId":"old","size":3,"source":{"messageId":"m","providerAttachmentId":"p"}},{"type":"text","text":"\r\n"},{"type":"attachment","attachmentId":"new","size":1}]}"#
+        http.ClientStubCtrl.on_get("/api/mail/v1/accounts/a/attachment-content",200,"abc")
+        let .Some(data)=gmail_payload(mut server,draft,std.json.Cursor.new(raw),"new",b"z")? else {assert false;return}
+        assert std.text.from_utf8_slice(data)?=="xYWJj\r\neg=="
+        assert gmail_payload(mut server,draft,std.json.Cursor.new(raw),"new",b"zz")?.is_none()
+        assert gmail_payload(mut server,draft,std.json.Cursor.new(raw),"other",b"z")?.is_none()
+    }
+}
+
+test "Graph chunk ranges cover every byte without forwarding session headers" {
+    provide {http.Client.Stub(.empty()),std.sys.MemFs,std.sys.Env.Fixed(cache_fixture())} {
+        let origin="http://localhost:1234"
+        assert graph_target(origin,"$origin/upload?x=123")
+        assert !graph_target(origin,"$origin@other.invalid/upload")
+        assert !graph_target(origin,"http://localhost:12345/upload")
+        assert !graph_target("","/upload")
+        http.ClientStubCtrl.on_put("/part",201,"{}")
+        assert send_chunks(action_server(),.Graph("$origin/part"),b"abcde",3,"").is_some()
+        let reqs=http.ClientStubCtrl.requests()
+        assert reqs.len()==2
+        assert reqs[0].max_response_bytes==http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+        assert reqs[1].max_response_bytes==65544
+        assert reqs[0].headers.get("Content-Range")==.Some("bytes 0-2/5")
+        assert reqs[1].headers.get("Content-Range")==.Some("bytes 3-4/5")
+        for req in reqs {
+            assert req.headers.get("Cookie").is_none() && req.headers.get("X-Email-Account-ID").is_none()
+            assert req.headers.get("Authorization").is_none()
+        }
+    }
+}
+
+test "Gmail stops if server acknowledgement skips a byte" {
+    provide {http.Client.Stub(.empty()),std.sys.MemFs,std.sys.Env.Fixed(cache_fixture())} {
+        http.ClientStubCtrl.on_put("/part",200,r#"{"status":"incomplete","nextOffset":4}"#)
+        assert send_chunks(action_server(),.Gmail("/part"),b"abcde",3,"").is_none()
+        let reqs=http.ClientStubCtrl.requests()
+        assert reqs.len()==1
+        assert reqs[0].headers.get("Cookie").is_some()
+        assert reqs[0].headers.get("X-Email-Account-ID")==.Some("a")
+    }
+}

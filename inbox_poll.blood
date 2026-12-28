@@ -1,0 +1,209 @@
+namespace bloodmail
+
+// A single outstanding read owns its snapshot until drained. A discarded
+// request must finish before another can start, including after A -> B -> A.
+@derive(Copy,Eq)
+enum PollPhase { Idle, Reading, Queued, Manual, Replace, Discard, Cached, Connecting, Restart }
+@derive(Copy)
+enum PollEvent { Start, Request, Navigate, Invalidate, Detach, Finish }
+
+fn poll_transition(phase:PollPhase,event:PollEvent)->PollPhase {
+    match event {
+        .Request=>match phase {
+            .Idle | .Queued | .Cached=>.Queued
+            .Manual | .Connecting=>.Manual
+            .Reading | .Discard | .Replace | .Restart=>.Replace
+        }
+        .Start=>match phase {
+            .Cached=>.Connecting
+            .Idle=>.Reading
+            .Queued=>.Manual
+            _=>phase
+        }
+        .Invalidate=>match phase {
+            .Cached=>.Cached
+            .Connecting | .Restart=>.Restart
+            .Idle | .Queued=>.Idle
+            _=>.Discard
+        }
+        .Detach=>if poll_active(phase) {.Discard}else{.Idle}
+        .Navigate=>phase
+        .Finish=>match phase {
+            .Replace=>.Queued
+            .Restart=>.Cached
+            _=>.Idle
+        }
+    }
+}
+
+fn poll_active(phase:PollPhase)->bool {
+    !(phase is .Idle || phase is .Queued || phase is .Cached)
+}
+
+fn cached_start(s:State)->bool {
+    s.cached && !s.offline && s.server.error.is_empty() && poll_list(s) && s.mail.edits.is_empty() &&
+        !s.server.account.is_empty() && s.mail.owner==s.server.account &&
+        s.sending.status!="accepted" && s.sending.status!="uncertain"
+}
+
+struct PollScope {splits:Vec<Split>,split:u64}
+struct PollSettings {scope:PollScope,accounts:Vec<Account>,labels:Vec<Label>,notice:str}
+struct CombinedScope {sources:Vec<CombinedSource>,query:str}
+struct PollJob {combined:Option<CombinedScope> = .None,server:Server,mail:Mailbox,scope:Option<PollScope> = .None}
+struct PollResult {combined:Option<Combined> = .None,owner:str,base:u64,sequence:u64,mail:Option<Mailbox>,error:str,settings:Option<PollSettings> = .None}
+
+fn fetch_poll(move job:PollJob)->PollResult needs {http.Client} {
+    let result=PollResult {owner:job.server.account.clone(),base:job.server.seq,sequence:job.server.seq,mail:.None,error:""}
+    job.server.error=""
+    if job.scope is .Some(scope) {
+        let fresh=State {server:move job.server,mail:move job.mail,splits:scope.splits.clone(),split:scope.split}
+        refresh(mut fresh,false)
+        result.sequence=fresh.server.seq
+        result.error=move fresh.server.error
+        if result.error.is_empty() {
+            result.settings=.Some(PollSettings {scope:PollScope {splits:move fresh.splits,split:fresh.split},
+                accounts:move fresh.accounts,labels:move fresh.labels,notice:move fresh.notice})
+            result.mail=.Some(move fresh.mail)
+        }
+    }else{
+        if sync_inbox(mut job.server,mut job.mail) {
+            if move job.combined is .Some(scope) {
+                let next=combined_snapshot(job.server,job.mail,move scope.sources,false)
+                let menu=combined_menu(mut next,scope.query)
+                next.pane=.Some(move menu)
+                result.combined=.Some(move next)
+            }
+            result.mail=.Some(move job.mail)
+        }
+        result.sequence=job.server.seq
+        result.error=move job.server.error
+    }
+    move result
+}
+
+fn poll_worker(requests:std.sync.Channel<PollJob>,results:std.sync.Channel<PollResult>) needs {http.Client} {
+    loop {
+        let job=requests.recv() ?? return
+        let result=fetch_poll(move job)
+        if !(results.try_send(move result) is .Ok(_)) {return}
+    }
+}
+
+fn poll_list(s:State)->bool {
+    !s.writing && mailbox_list(s)
+}
+
+fn mailbox_list(s:State)->bool {
+    s.selected.is_none() && s.checked.is_empty() && s.search.is_empty() && s.panel is .Mail
+}
+
+fn combined_ready(s:State)->bool {
+    s.combined.pane.is_some() && s.combined.online is .Local && s.panel is .Mail && !s.offline &&
+        !s.writing && s.minimized.is_none() && s.sending.status!="accepted" && s.sending.status!="uncertain" && !loading_reader(s) &&
+        s.read_after_frame.is_none() && s.checked.is_empty() && s.mail.edits.is_empty()
+}
+
+fn periodic_list(s:State)->bool {
+    if s.combined.pane.is_some() {return combined_ready(s)}
+    if !s.writing {return poll_list(s)}
+    s.detached && mailbox_list(s) && !s.offline && s.cached &&
+        s.mail.owner==s.server.account && !s.server.account.is_empty() &&
+        (s.draft.sync is .Idle || s.draft.sync is .Saved) &&
+        s.draft.upload.is_none() && !s.draft.files_unconfirmed && s.draft.sender_request.is_none() &&
+        s.after_save.is_none() && s.sending.status.is_empty()
+}
+
+fn poll_current(s:State,phase:PollPhase,result:PollResult)->bool {
+    if s.combined.pane is .Some(menu) {
+        let .Some(next)=result.combined else {return false}
+        let .Some(updated)=next.pane else {return false}
+        if updated.query!=menu.query || next.summaries.len()!=s.accounts.len() || result.mail.is_none() {return false}
+        for i in 0..s.accounts.len() {
+            if next.summaries[i].owner!=s.accounts[i].id || next.summaries[i].unread.is_none() {return false}
+        }
+    }else if result.combined.is_some() {return false}
+    // A failed background read must not move a working editor into offline mode.
+    if s.writing && (!(phase is .Reading) || result.mail.is_none() || !result.error.is_empty() || result.settings.is_some()) {return false}
+    (phase is .Reading || phase is .Manual || phase is .Connecting) && !s.offline && periodic_list(s) && result.owner==s.server.account &&
+        result.owner==s.mail.owner && result.base==s.server.seq && s.mail.edits.is_empty()
+}
+
+fn combined_position(before:Combined,mut after:Combined,reading:bool)->Option<u64> {
+    let .Some(menu)=before.pane else {return .None}
+    if menu.index>=before.matches.len() {return .None}
+    let row=before.rows[before.matches[menu.index]]
+    for i in 0..after.rows.len() {
+        let candidate=after.rows[i]
+        if row.owner!=candidate.owner || row.thread!=candidate.thread || row.source!=candidate.source {continue}
+        let at=for j in 0..after.matches.len() {if after.matches[j]>=i {break j}}else{after.matches.len()}
+        if at<after.matches.len() && after.matches[at]==i {return .Some(at)}
+        // Opening an unread result can remove it from the filter while it is being read.
+        if reading && !menu.query.is_empty() && combined_place(candidate,after.place) {
+            after.matches.insert(at,i) ?? return .None
+            return .Some(at)
+        }
+        return .None
+    }
+    .None
+}
+
+fn apply_poll(mut s:State,phase:PollPhase,move reply:PollResult,tick:u64)->bool {
+    if !poll_current(s,phase,reply) {return false}
+    s.server.seq=reply.sequence
+    s.server.error=move reply.error
+    if phase is .Manual {s.notice=""}
+    let .Some(mail)=move reply.mail else {s.offline=s.cached || phase is .Manual;return true}
+    let active=list_anchor(s)
+    let selected=if s.selected.is_some() {destination(s).message}else{""}
+    let retain_reader=false
+    if move reply.combined is .Some(next) {
+        let index=combined_position(s.combined,mut next,s.selected.is_some())
+        retain_reader=index.is_some() && s.selected.is_some()
+        if next.pane is .Some(menu) {
+            let anchored=menu.clone()
+            anchored.index=index ?? std.num.min(pane_cursor(s),if next.matches.is_empty() {0u64}else{next.matches.len()-1})
+            next.pane=.Some(move anchored)
+        }
+        s.combined=move next
+    }
+    if reply.settings is .Some(settings) {
+        s.accounts=settings.accounts.clone()
+        s.labels=settings.labels.clone()
+        s.label=.None
+        s.splits=settings.scope.splits.clone()
+        s.split=settings.scope.split
+        s.mail.grouping=mail.grouping
+        s.mail.folders=move mail.folders
+        s.notice=settings.notice.clone()
+    }
+    s.mail.items=move mail.items
+    s.mail.positions=move mail.positions
+    s.mail.reminders=move mail.reminders
+    s.mail.reminders_stale=mail.reminders_stale
+    s.now=tick
+    filter_mail(mut s)
+    restore_anchor(mut s,active)
+    if retain_reader && s.cursor<s.visible.threads.len() && s.visible.threads[s.cursor].id==active.current {
+        s.selected=.Some(s.cursor)
+        s.focus=0
+        restore_message_focus(mut s,selected)
+    }
+    true
+}
+
+// Native input wakes the host immediately. Only stretch the timeout when no
+// worker needs draining and the inbox has no animation or transient action.
+fn inbox_wait(s:State,now:u64,refresh:u64,replay_due:u64)->u64 {
+    let reading=s.selected.is_some() && !s.writing && s.panel is .Mail && !loading_reader(s) && s.read_after_frame.is_none()
+    if (!reading && !poll_list(s)) || !s.pending.is_empty() || s.undo.is_some() || saving(s.draft.sync) ||
+        s.sending.status=="accepted" || s.sending.status=="uncertain" {return 16}
+    let wait=125u64
+    // A single-account reader defers sync until returning to the list.
+    let eligible=if reading && !periodic_list(s) {0u64}else{refresh}
+    for deadline in [eligible,replay_due] {
+        if deadline==0 {continue}
+        if deadline<=now {return 16}
+        wait=std.num.min(wait,deadline-now)
+    }
+    wait
+}

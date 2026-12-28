@@ -1,0 +1,96 @@
+namespace bloodmail
+
+// Break at whitespace when possible. A long URL may need to wrap within a
+// word, but the editor must never split a composed character.
+fn wrap_end(text:str,start:u64,fit:u64)->u64 {
+    if fit>=text.len() {return text.len()}
+    let at=fit
+    while at>start {
+        if text.byte(at-1)==32 || text.byte(at-1)==9 {return at}
+        at-=1
+    }
+    fit
+}
+
+test "soft breaks prefer word boundaries and never alter paragraph text" {
+    let text="Meet me at café tomorrow"
+    assert wrap_end(text,0,9)==8
+    assert wrap_end(text,8,16)==11
+    assert wrap_end(text,8,17)==17
+    assert wrap_end(text,8,text.len())==text.len()
+    assert wrap_end("example.com/docs",0,9)==9
+}
+
+@derive(Copy)
+struct VisualLine {first:u64,last:u64}
+
+fn visual_lines(text:str,stops:Vec<ui.authority.GlyphStop>,width:f32)->Vec<VisualLine> {
+    let rows=Vec.new<VisualLine>()
+    let first=0u64
+    while first+1<stops.len() {
+        let last=first+1
+        while last+1<stops.len() && stops[last+1].x-stops[first].x<=width {last+=1}
+        let end=wrap_end(text,stops[first].byte,stops[last].byte)
+        while last>first+1 && stops[last].byte>end {last-=1}
+        rows.push(VisualLine {first,last})
+        first=last
+    }
+    move rows
+}
+
+fn visual_caret(rows:Vec<VisualLine>,stops:Vec<ui.authority.GlyphStop>,caret:u64)->u64 {
+    for n in 0..rows.len() {
+        if caret<stops[rows[n].last].byte || n+1==rows.len() {return n}
+    }
+    0
+}
+
+fn vertical_selection(rows:Vec<VisualLine>,stops:Vec<ui.authority.GlyphStop>,row:u64,target:u64,caret:u64)->ui.FieldChange {
+    let x=0.0
+    for j in rows[row].first..rows[row].last+1 {
+        if stops[j].byte>=caret {x=stops[j].x-stops[rows[row].first].x;break}
+    }
+    let first=rows[target].first
+    let at=first
+    while at<rows[target].last && (stops[at].x+stops[at+1].x)*0.5-stops[first].x<=x {at+=1}
+    if at==rows[target].last && target+1<rows.len() {at-=1}
+    let p=stops[at].byte
+    ui.FieldChange {operation:.Select,selection:ui.FieldSelection {anchor:p,caret:p}}
+}
+
+test "visual rows map a soft boundary to the following row and preserve a vertical caret column" {
+    let stops=Vec.new<ui.authority.GlyphStop>()
+    for i in 0..13 {stops.push(ui.authority.GlyphStop {byte:i,x:i.to_f32()*8.0})}
+    let rows=visual_lines("one two four",stops,42.0)
+    assert rows.len()==3 && visual_caret(rows,stops,4)==1
+    assert vertical_selection(rows,stops,0,1,2).selection.caret==6
+    assert vertical_selection(rows,stops,2,1,12).selection.caret==7
+}
+
+fn paint_row_selection(mut v:ui.View<Msg>,stops:Vec<ui.authority.GlyphStop>,row:VisualLine,sel:ui.FieldSelection) {
+    let a=row.first
+    let b=row.last
+    while a<b && stops[a].byte<sel.start() {a+=1}
+    while b>a && stops[b].byte>sel.end() {b-=1}
+    if a<b {
+        let x=4.0+stops[a].x-stops[row.first].x
+        let _=v.paint_rect(ui.PaintRect {at:ui.Rect.new(x,5.0,stops[b].x-stops[a].x,19.0),fill:ui.Color.srgb(88u8,132u8,255u8,0.32)})
+    }
+}
+
+// Measure after reflow, before presentation. Manual scrolling stays in
+// control until the next edit or caret move.
+fn reveal_line(mut scene:ui.Scene<Msg>,draft:Draft,i:u64)->bool {
+    let id=editor_key()
+    let .Some(view)=scene.rect_of(id) else {return false}
+    let .Some(row)=scene.rect_of(line_key(draft,i)) else {return false}
+    let delta=if row.y<view.y {row.y-view.y}else{std.num.max(0.0,row.y+row.h-view.y-view.h)}
+    if delta.abs()<0.5 {return false}
+    scene.eph.scroll_by(id,delta,scene.scroll_of(id)+std.num.max(delta,0.0),scene.now_ns)
+}
+
+fn row_change(move c:ui.FieldChange,offset:u64)->ui.FieldChange {
+    c.selection.caret+=offset
+    c.selection.anchor+=offset
+    move c
+}

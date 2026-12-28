@@ -1,0 +1,62 @@
+namespace bloodmail
+
+// Keep the original bytes for export. Decode only the visible portion, and never
+// pass MIME content to the HTML reader or to a URL handler.
+struct Original { name:str, data:Vec<u8>, page:u64=0 }
+const SOURCE_PAGE:u64=4096
+
+fn original_name(subject:str)->str {
+    let clean=subject.replace("/","_").replace("\\","_").replace(":","_").replace("\r"," ").replace("\n"," ").trim()
+    if clean.is_empty() || clean.starts_with(".") {return "Message.eml"}
+    "${short(clean,160)}.eml"
+}
+
+fn source_offset(data:[u8],page:u64)->u64 {
+    let n=std.num.min(data.len,page*SOURCE_PAGE)
+    // Don't split a UTF-8 character across pages, even in 8bit MIME parts.
+    for _ in 0..3 {
+        if n==0 || n==data.len || data[n]<128 || data[n]>=192 {break}
+        n-=1
+    }
+    n
+}
+
+fn source_text(data:[u8],page:u64)->str {
+    let start=source_offset(data,page)
+    let end=source_offset(data,page+1)
+    std.text.from_utf8_lossy(data[start..end]).replace("\r\n","\n").replace("\r","\n")
+}
+
+fn original_view(o:Original,mut v:ui.View<Msg>,colors:Palette) {
+    let muted=font(mut v,colors.secondary,13.0,false)
+    let mono=v.style(ui.Style {color:.Some(color(colors.text)),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+    v.row("title",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        v.text("heading","Original message",font(mut v,colors.text,22.0,true))
+        v.space()
+        chip(mut v,colors,"download","Download message   ⌘ S",.SaveOriginal)
+    }
+    v.text_box("name","${o.name}   ·   ${o.data.len()} bytes",.Fill,.Hug,muted)
+    let pages=(o.data.len()+SOURCE_PAGE-1)/SOURCE_PAGE
+    if pages>1 {
+        v.row("pages",ui.Box {align:.Center,gap:12.0}) {mut v =>
+            if o.page>0 {chip(mut v,colors,"prev","Previous   K",.SourcePage(false))}
+            v.text("page","Page ${o.page+1} of $pages",muted)
+            if o.page+1<pages {chip(mut v,colors,"next","Next   J",.SourcePage(true))}
+        }
+    }
+    v.col("mime",ui.Box {w:.Fill,pad:ui.Insets.all(16.0),style:surface(mut v,colors.card,9.0)}) {mut v =>
+        v.text_box("source",source_text(o.data,o.page),.Fill,.Hug,mono)
+    }
+}
+
+fn save_bytes(name:str,data:Vec<u8>,test_name:str)->str needs {std.sys.Env,std.sys.Fs,ui.desktop.Host} {
+    let choice:Option<str>=if std.os.args().contains("--headless-render") {
+        let .Some(dir)=std.sys.Env.var("BLOOD_MAIL_RUN") else {return "Save failed"}
+        .Some(std.path.join(dir,test_name))
+    } else {
+        ui.desktop.save_file(ui.desktop.SaveFileOptions {default_name:.Some(name.clone())}) ?? .None
+    }
+    let .Some(dest)=choice else {return ""}
+    std.sys.Fs.write(dest,data) catch {std.sys.IoError {..}=>{return "Save failed"}}
+    "Saved $name"
+}

@@ -1,0 +1,49 @@
+namespace bloodmail
+
+test "drafts opened outside the reader retain only an unambiguous matching parent in their conversation" {
+    let m=Message {id:"parent",thread:"t",subject:"Notes",sender:"Dana <dana@example.org>",preview:"",roles:["inbox"],read:true,starred:false,time:1}
+    let draft=Message {id:"draft",roles:["draft"],..m.clone()}
+    let sent=Message {id:"sent",roles:["sent"],..m.clone()}
+    let other=Message {id:"other",thread:"another",..m.clone()}
+    assert draft_parent([draft.clone(),sent,other.clone(),m.clone()],"draft","Dana <Dana@example.org>")==.Some(3)
+    assert draft_parent([draft.clone(),m.clone()],"draft","other@example.org").is_none()
+    assert draft_parent([draft.clone(),other.clone()],"draft","dana@example.org").is_none()
+    assert draft_parent([draft.clone(),m.clone(),Message {id:"later",..m.clone()}],"draft","dana@example.org").is_none()
+}
+
+test "the draft's In-Reply-To selects the original message, even after another reply from that sender" {
+    let data=r#"{"thread":{"id":"t","messages":[{"id":"newer","headers":{"message-id":"<next@local>"}},{"id":"d","headers":{"in-reply-to":" <original@local> "}},{"id":"older","headers":{"message-id":"<original@local>"}}]}}"#
+    assert header_target(data,"d","t") is .Exact("older")
+    assert header_target(data,"d","different") is .Conflict
+    assert header_target(data,"missing","t") is .Conflict
+    assert header_target(data.replace("<next@local>","<original@local>"),"d","t") is .Conflict
+    assert header_target(data.replace(" <original@local> ","<missing@local>"),"d","t") is .Conflict
+    assert header_target(data.replace("in-reply-to","unused"),"d","t") is .Absent
+}
+
+test "a missing header opens a picker and stale choices cannot cross accounts or change the parent on reordering" {
+    provide {http.Client.Stub(.empty())} {
+        let m=Message {id:"a",thread:"t",subject:"Test",sender:"dana@example.org",preview:"First",roles:["inbox"],read:true,starred:false,time:1}
+        let other=Message {id:"b",preview:"Next",..m.clone()}
+        let draft=Message {id:"draft",roles:["draft"],..m.clone()}
+        let s=State {server:action_server(),mail:Mailbox {owner:"a",items:[m.clone(),other.clone(),draft.clone()]}}
+        http.ClientStubCtrl.on(.Get,.Prefix("/api/threads/t?"),200,
+            r#"{"thread":{"id":"t","messages":[{"id":"draft","headers":{}},{"id":"a","headers":{}},{"id":"b","headers":{}}]}}"#)
+        resolve_draft(mut s,Draft {id:"provider",messageId:"draft",body:"Test",to:"dana@example.org"},"t")
+        let .Parents(p)=s.panel else {assert false;return}
+        let choices=p.clone()
+        assert !s.writing && choices.rows.len()==2
+        s.mail.items=[other.clone(),m.clone(),draft.clone()]
+        s.server.account="switched"
+        choose_parent(mut s,choices,0)
+        assert !s.writing
+        s.server.account="a"
+        s.mail.items[1].removed=true
+        choose_parent(mut s,choices,0)
+        assert !s.writing
+        s.mail.items[1].removed=false
+        choose_parent(mut s,choices,0)
+        assert s.writing && s.draft.replyId==.Some("a") && s.draft.threadId==.Some("t")
+        assert s.draft.replyPreview=="First" && s.draft.body=="Test"
+    }
+}

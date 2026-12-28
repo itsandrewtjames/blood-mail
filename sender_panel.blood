@@ -1,0 +1,282 @@
+namespace bloodmail
+
+@derive(Copy)
+enum SenderAction { Open(u64), Shortcut(u64,SenderReview), Recent(u64), History, Write, Toggle, Manage, Unsubscribe, Confirm, Retry }
+@derive(Copy,Eq)
+enum SenderReview { AutoArchive, Unsubscribe }
+@derive(Copy,Eq)
+enum FilterRequest { Read, ReadFor(SenderReview), Set(bool), Unsubscribe(bool) }
+@derive(Copy,Eq)
+enum FilterPhase { Offline, Own, Queued(FilterRequest), Waiting(FilterRequest), Ready(bool), Review(bool,bool), ReviewUnsubscribe(bool), Unsubscribed(bool), Manual, Failed }
+struct SenderInfo {
+    owner:str, email:str, name:str, phase:FilterPhase,
+    count:u64=0, unread:u64=0, recent:Vec<u64> = []
+}
+@derive(Copy,Eq)
+enum FilterOutcome { Settings(bool), Unsubscribed(bool), Manual }
+struct FilterResult {owner:str,email:str,operation:FilterRequest,outcome:Option<FilterOutcome>}
+
+fn sender_info(s:State,n:u64)->Option<SenderInfo> {
+    let i=s.selected ?? return .None
+    if s.writing || i>=s.visible.threads.len() || s.server.account!=s.mail.owner || s.accounts.is_empty() || s.accounts[0].id!=s.server.account {return .None}
+    let members=s.visible.threads[i].members
+    if n>=members.len() {return .None}
+    let item=s.mail.items[reader_member(members,n)]
+    let email=fold(address(item.sender).trim())
+    if !safe_sender(email) || email.contains(",") || email.contains(":") {return .None}
+    let own=sent_by_me(item,s.accounts[0].email)
+    let card=SenderInfo {email:email.clone(),owner:s.server.account.clone(),name:name_of(item),
+        phase:if own {.Own}else if s.offline {.Offline}else{.Queued(.Read)}}
+    for k in 0..s.mail.items.len() {
+        let m=s.mail.items[k]
+        if m.removed || m.roles.contains("draft") || fold(address(m.sender).trim())!=email {continue}
+        card.count+=1
+        if !m.read {card.unread+=1}
+        let at=0u64
+        while at<card.recent.len() && s.mail.items[card.recent[at]].time>=m.time {at+=1}
+        if at<5 {
+            card.recent.insert(at,k) ?? continue
+            if card.recent.len()>5 {let _=card.recent.pop() ?? 0}
+        }
+    }
+    .Some(move card)
+}
+
+fn filter_transition(phase:FilterPhase,action:SenderAction)->FilterPhase {
+    match action {
+        .Manage=>if phase is .Unsubscribed(enabled) {.Review(!enabled,true)}else{phase}
+        .Toggle=>if phase is .Ready(enabled) {.Review(!enabled,false)}else{phase}
+        .Unsubscribe=>if phase is .Ready(enabled) {.ReviewUnsubscribe(enabled)}else{phase}
+        .Confirm=>match phase {
+            .Review(target,_)=>.Queued(.Set(target))
+            .ReviewUnsubscribe(enabled)=>.Queued(.Unsubscribe(enabled))
+            _=>phase
+        }
+        .Retry=>if phase is .Failed {.Queued(.Read)}else{phase}
+        _=>phase
+    }
+}
+
+fn sender_action(mut s:State,action:SenderAction) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ui.desktop.Host, ui.desktop.CredentialHost } {
+    let target:Option<u64> = match action {
+        .Open(n) | .Shortcut(n,_)=>.Some(n)
+        _=>.None
+    }
+    if target is .Some(n) {
+        if sender_info(s,n) is .Some(card) {
+            let next=card.clone()
+            if action is .Shortcut(_,review) && card.phase is .Queued(.Read) {next.phase=.Queued(.ReadFor(review))}
+            s.focus=n
+            s.panel=.SenderInfo(move next)
+        }
+        else {s.notice="Sender details unavailable"}
+        return
+    }
+    let .SenderInfo(card)=s.panel else {return}
+    if card.owner!=s.server.account || card.owner!=s.mail.owner || s.writing {return}
+    if action is .Recent(rank) {
+        if rank>=card.recent.len() {return}
+        let index=card.recent[rank]
+        if index>=s.mail.items.len() {return}
+        let m=s.mail.items[index]
+        if m.removed || fold(address(m.sender).trim())!=card.email {return}
+        let id=m.id.clone()
+        let query="from:${card.email}"
+        s.panel=.Mail
+        update(mut s,.Find(move query))
+        for row in 0..s.visible.threads.len() {
+            let members=s.visible.threads[row].members
+            for pos in 0..members.len() {
+                if s.mail.items[reader_member(members,pos)].id==id {
+                    update(mut s,.Open(row))
+                    if s.selected==.Some(row) {s.focus=pos}
+                    return
+                }
+            }
+        }
+        s.notice="This message is no longer in the results"
+        return
+    }
+    if action is .History {
+        let query="from:${card.email}"
+        s.panel=.Mail
+        update(mut s,.Find(move query))
+        return
+    }
+    if action is .Write {
+        if s.minimized.is_some() || s.sending.status=="accepted" || s.sending.status=="uncertain" {
+            s.notice="Finish the current message first"
+            return
+        }
+        let email=card.email.clone()
+        s.panel=.Mail
+        update(mut s,.New)
+        if s.writing {s.draft.to=move email}
+        return
+    }
+    let next=card.clone()
+    next.phase=filter_transition(card.phase,action)
+    s.panel=.SenderInfo(move next)
+}
+
+@derive(std.Json)
+struct ProviderFilter {id:str}
+@derive(std.Json)
+struct SenderStat {name:str,autoArchived:Option<ProviderFilter> = .None}
+@derive(std.Json)
+struct SenderStats {newsletters:Vec<SenderStat>,searchedSenderStatus:Option<str> = .None}
+@derive(std.Json)
+struct FilterReceipt {senderEmail:str,autoArchived:bool,status:Option<str> = .None}
+
+@derive(Copy,std.Json)
+struct UnsubscribeAttempt {success:bool}
+@derive(std.Json)
+struct UnsubscribeReceipt {senderEmail:str,status:Option<str> = .None,unsubscribe:UnsubscribeAttempt}
+
+fn unsubscribe_outcome(data:str,email:str,enabled:bool)->Option<FilterOutcome> {
+    let receipt=std.json.decode<UnsubscribeReceipt>(data) ?? return .None
+    if fold(receipt.senderEmail)!=email {return .None}
+    if receipt.unsubscribe.success && receipt.status is .Some("UNSUBSCRIBED") {return .Some(.Unsubscribed(enabled))}
+    if !receipt.unsubscribe.success && receipt.status.is_none() {return .Some(.Manual)}
+    .None
+}
+
+fn filter_status(data:str,email:str)->Option<FilterOutcome> {
+    let page=std.json.decode<SenderStats>(data) ?? return .None
+    if page.searchedSenderStatus is .Some("AUTO_ARCHIVED") {return .Some(.Settings(true))}
+    let enabled=for row in page.newsletters {
+        if fold(row.name)==email && row.autoArchived.is_some() {break true}
+    } else {false}
+    if page.searchedSenderStatus is .Some("UNSUBSCRIBED") {return .Some(.Unsubscribed(enabled))}
+    .Some(.Settings(enabled))
+}
+
+fn perform_filter(mut server:Server,email:str,op:FilterRequest)->Option<FilterOutcome> needs {http.Client} {
+    server.error=""
+    if op is .Unsubscribe(enabled) {
+        let body="{\"senderEmail\":${std.json.encode(email)}}"
+        return unsubscribe_outcome(request(mut server,"/api/user/senders/unsubscribe","POST",body),email,enabled)
+    }
+    if op is .Set(target) {
+        let status=if target {"\"AUTO_ARCHIVED\""}else{"null"}
+        let body="{\"senderEmail\":${std.json.encode(email)},\"status\":$status}"
+        let answer=request(mut server,"/api/user/senders/status","POST",body)
+        let receipt=std.json.decode<FilterReceipt>(answer) ?? return .None
+        if fold(receipt.senderEmail)!=email || receipt.autoArchived!=target {return .None}
+        if target && !(receipt.status is .Some("AUTO_ARCHIVED")) {return .None}
+        if !target && receipt.status.is_some() {return .None}
+        return .Some(.Settings(target))
+    }
+    let data=request(mut server,"/api/user/stats/newsletters?includeMissingUnsubscribe=true&limit=20&search=${url_part(email)}","GET","")
+    filter_status(data,email)
+}
+
+fn start_filter(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .SenderInfo(card)=s.panel else {return false}
+    let .Queued(op)=card.phase else {return false}
+    if s.offline || s.server.account!=card.owner || s.mail.owner!=card.owner {return false}
+    if requests.try_send(.Filter(s.server.clone(),card.email.clone(),op)) is .Ok(_) {
+        let next=card.clone()
+        next.phase=.Waiting(op)
+        s.panel=.SenderInfo(move next)
+        return true
+    }
+    false
+}
+
+fn accept_filter(mut s:State,result:FilterResult)->bool {
+    let .SenderInfo(card)=s.panel else {return false}
+    if result.owner!=s.server.account || result.owner!=s.mail.owner || card.owner!=result.owner || card.email!=result.email {return false}
+    let .Waiting(op)=card.phase else {return false}
+    if op!=result.operation {return false}
+    let next=card.clone()
+    next.phase=match result.outcome {
+        .Some(.Settings(value))=>match op {
+            .ReadFor(.AutoArchive)=>filter_transition(.Ready(value),.Toggle)
+            .ReadFor(.Unsubscribe)=>filter_transition(.Ready(value),.Unsubscribe)
+            _=>.Ready(value)
+        }
+        .Some(.Unsubscribed(enabled))=>.Unsubscribed(enabled)
+        .Some(.Manual)=>.Manual
+        .None=>.Failed
+    }
+    s.panel=.SenderInfo(move next)
+    true
+}
+
+fn draw_sender(s:State,card:SenderInfo,mut v:ui.View<Msg>,colors:Palette) {
+    let title=font(mut v,colors.text,23.0,true)
+    let strong=font(mut v,colors.text,14.0,true)
+    let reg=font(mut v,colors.text,14.0,false)
+    let muted=font(mut v,colors.secondary,13.0,false)
+    v.row("who",ui.Box {gap:14.0,align:.Center}) {mut v =>
+        symbol(mut v,"person","person.crop.circle.fill",colors.accent)
+        v.col("address",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+            v.text_box("name",card.name,.Fill,.Hug,title)
+            v.text_box("email",card.email,.Fill,.Hug,muted)
+        }
+        chip(mut v,colors,"compose","Write email",.Sender(.Write))
+        chip(mut v,colors,"history","Search mail",.Sender(.History))
+    }
+    v.col("filter",ui.Box {w:.Fill,gap:12.0,pad:ui.Insets.all(18.0),style:surface(mut v,colors.card,10.0)}) {mut v =>
+        v.text("title","Sender settings",strong)
+        match card.phase {
+            .Own=>v.text("own","This is your account.",muted)
+            .Offline=>v.text("offline","Reconnect to manage this sender’s mail.",muted)
+            .Queued(op) | .Waiting(op)=>v.text("loading",if op is .Read || op is .ReadFor(_) {"Checking sender settings…"}else{"Updating sender settings…"},muted)
+            .Failed=>{
+                v.text_box("error","Couldn’t confirm this sender’s settings. Check again before making another change.",.Fill,.Hug,reg)
+                chip(mut v,colors,"retry","Check again",.Sender(.Retry))
+            }
+            .Ready(enabled)=>{
+                v.text_box("summary",if enabled {"New mail from this sender skips the inbox."}else{"New mail from this sender follows your usual inbox rules."},.Fill,.Hug,reg)
+                v.row("actions",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"toggle",if enabled {"Disable auto archive"}else{"Auto archive future emails"},.Sender(.Toggle))
+                    chip(mut v,colors,"unsubscribe","Unsubscribe…   U",.Sender(.Unsubscribe))
+                }
+            }
+            .ReviewUnsubscribe(enabled)=>{
+                v.text_box("change","Unsubscribe from ${card.email}?",.Fill,.Hug,strong)
+                v.text_box("scope",if enabled {"Inbox Zero will contact the sender. Existing mail and auto-archive filters stay in place."}else{"Inbox Zero will contact the sender. Existing messages stay in your mailbox."},.Fill,.Hug,reg)
+                v.row("choices",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"back","Cancel   Esc",.Back)
+                    chip(mut v,colors,"confirm","Unsubscribe   ⌘ ↵",.Sender(.Confirm))
+                }
+            }
+            .Unsubscribed(enabled)=>{
+                v.text_box("done","Unsubscribed from ${card.email}.",.Fill,.Hug,reg)
+                if enabled {v.text("filter-remains","Auto archive is still on.",muted)}
+                chip(mut v,colors,"manage","Manage auto archive",.Sender(.Manage))
+            }
+            .Manual=>{
+                v.text_box("manual","Automatic unsubscribe didn’t work. Check the original message for instructions.",.Fill,.Hug,reg)
+                chip(mut v,colors,"return","Return to message",.Back)
+            }
+            .Review(enable,was_unsubscribed)=>{
+                let change=if enable {"Skip the inbox for future mail from ${card.email}?"}else{"Remove all auto-archive filters for ${card.email}?"}
+                v.text_box("change",change,.Fill,.Hug,reg)
+                v.text("scope",if was_unsubscribed {"This replaces the saved unsubscribe status. It won’t resubscribe you."}else{"Existing messages won’t move."},muted)
+                v.row("choices",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"back","Cancel   Esc",.Back)
+                    chip(mut v,colors,"confirm",if enable {"Enable   ⌘ ↵"}else{"Disable   ⌘ ↵"},.Sender(.Confirm))
+                }
+            }
+        }
+    }
+    v.text("recent","Recent mail   ·   ${card.count} saved   ·   ${card.unread} unread",strong)
+    for rank in 0..card.recent.len() {
+        let k=card.recent[rank]
+        if k>=s.mail.items.len() {continue}
+        let message=s.mail.items[k]
+        v.row("saved$k",ui.Box {w:.Fill,gap:15.0,align:.Center,pad:ui.Insets.xy(10.0,8.0),style:v.style(ui.Style {hover_bg:.Some(color(colors.hover)),radius:7.0})}) {mut v =>
+            v.on_click(.Sender(.Recent(rank)))
+            v.text("index","${rank+1}",muted)
+            symbol(mut v,"status",if message.read {"envelope.open"}else{"envelope.fill"},if message.read {colors.secondary}else{colors.accent})
+            v.col("detail",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                v.text_box("subject",short(message.subject,68),.Fill,.Fixed(20.0),if message.read {reg}else{strong})
+                v.text_box("preview",preview_text(message,88),.Fill,.Fixed(18.0),muted)
+            }
+            v.text("date",mail_date(s.zone,message.time,"%b %d"),muted)
+        }
+    }
+}

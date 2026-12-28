@@ -1,0 +1,116 @@
+namespace bloodmail
+
+test "nested folders preserve identity through filtering, backspace and duplicate names" {
+    let tree=std.json.decode<Vec<MailFolder>>(r#"[{"id":"inbox","displayName":"Inbox","systemType":"INBOX","childFolders":[{"id":"child","displayName":"Receipts"}]},{"id":"root","displayName":"Receipts"}]"#)?
+    let s=saved_state()
+    s.accounts[0].account.provider="microsoft"
+    s.offline=false
+    add_folders(mut s.mail.folders,tree,"")
+    let menu=move_menu(s,"Inbox / re")
+    assert menu.choices.len()==1 && menu.choices[0].action is .FileInto("child")
+    let all=move_menu(s,"Receipts")
+    assert all.choices.len()==2 && all.choices[1].action is .FileInto("root")
+}
+
+test "filing targets received mail and skips sent replies and drafts" {
+    let mail=delta_fixture()
+    mail.items[1].roles=["sent"]
+    mail.items[2].roles=["draft"]
+    let ids=filing_ids(mail,["m1","m2","m3"])
+    assert ids.len()==1 && ids[0]=="m1"
+    assert filing_ids(mail,["m2","m3"]).is_empty()
+}
+
+test "folder history follows provider ids and skips deleted destinations" {
+    let s=saved_state()
+    s.mail.folders=[FolderPath {id:"work",name:"Work"},FolderPath {id:"home",name:"Home"}]
+    s.mail.items[0].scope="work"
+    s.custom="work"
+    show_folder(mut s,CUSTOM_FOLDER)
+    assert s.visible.threads.len()==1
+    let page=destination(s)
+    s.custom="home"
+    show_folder(mut s,CUSTOM_FOLDER)
+    assert s.visible.threads.is_empty()
+    remember_page(mut s,page.clone())
+    assert s.navigation.past.len()==1
+    s.mail.folders=[FolderPath {id:"work",name:"Renamed"}]
+    assert restore_location(mut s,page)
+    assert folder_title(s)=="Renamed" && s.visible.threads.len()==1
+    s.mail.folders.clear()
+    assert !restore_location(mut s,page)
+}
+
+test "Gmail filing never archives after an unconfirmed label operation" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed,std.sys.Clock.Fixed} {
+        let s=saved_state()
+        s.offline=false
+        s.server=action_server()
+        filter_mail(mut s)
+        http.ClientStubCtrl.on(.Put,.Prefix("/api/mail/v1/accounts/a/operations/"),200,
+            r#"{"status":"confirmed","targets":[{"outcome":"failed"}]}"#)
+        file_into(mut s,"work")
+        assert !s.server.error.is_empty()
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "only applied receipts for distinct requested ids in this account are reversible" {
+    let reply=r#"{"status":"confirmed","targets":[{"key":{"accountId":"a","messageId":"m2"},"outcome":"rejected"},{"key":{"accountId":"a","messageId":"m1"},"outcome":"applied"}]}"#
+    let ids:Vec<str>=["m1","m2"]
+    let changed=confirmed_ids(reply,"a",ids)
+    assert changed.len()==1 && changed[0]=="m1"
+    assert confirmed_ids(reply,"other",ids).is_empty()
+    assert confirmed_ids(reply.replace("m2","m1"),"a",ids).is_empty()
+    assert confirmed_ids(reply.replace("confirmed","uncertain"),"a",ids).is_empty()
+    assert confirmed_ids(reply,"a",["m1","m3"]).is_empty()
+}
+
+test "partial Outlook move restores only successes to each original folder" {
+    let mail=delta_fixture()
+    mail.items[0].scope="inbox"
+    mail.items[1].scope="other"
+    mail.items[2].scope="other"
+    let steps=folder_steps(mail,["m3","m1"])
+    assert steps.len()==2
+    assert steps[0].change==folder_change("inbox") && steps[0].ids.len()==1 && steps[0].ids[0]=="m1"
+    assert steps[1].change==folder_change("other") && steps[1].ids.len()==1 && steps[1].ids[0]=="m3"
+}
+
+test "a rejected label cannot trigger archive or become an undo target" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed} {
+        let server=action_server()
+        let mail=delta_fixture()
+        mail.items[0].roles=[]
+        http.ClientStubCtrl.on(.Put,.Prefix("/api/mail/v1/accounts/a/operations/"),200,
+            r#"{"status":"confirmed","targets":[{"key":{"accountId":"a","messageId":"m1"},"outcome":"applied"},{"key":{"accountId":"a","messageId":"m2"},"outcome":"rejected"}]}"#)
+        let result=file_messages(mut server,mail,["m1","m2"],"work",false)
+        assert result.incomplete && result.steps.len()==1
+        assert result.steps[0].ids.len()==1 && result.steps[0].ids[0]=="m1"
+        assert result.steps[0].change==membership_change("label","work",false)
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "undo keeps the Gmail label when it predates the move" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed} {
+        let server=action_server()
+        let mail=delta_fixture()
+        http.ClientStubCtrl.on(.Put,.Prefix("/api/mail/v1/accounts/a/operations/"),200,
+            r#"{"status":"confirmed","targets":[{"key":{"accountId":"a","messageId":"m1"},"outcome":"applied"}]}"#)
+        let result=file_messages(mut server,mail,["m1"],"billing",false)
+        assert !result.incomplete && result.steps.len()==1
+        assert result.steps[0].change==metadata_change("unarchive")
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "offline filing offers only destinations supported by the local queue" {
+    let s=saved_state()
+    s.accounts[0].account.provider="microsoft"
+    s.mail.folders.push(FolderPath {id:"remote",name:"Online only"})
+    let menu=move_menu(s,"")
+    assert menu.choices.len()==2
+    assert menu.choices[0].action is .Change("archive") && menu.choices[1].action is .Change("unarchive")
+    assert move_menu(s,"Online").choices.is_empty()
+}

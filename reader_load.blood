@@ -1,0 +1,104 @@
+namespace bloodmail
+
+enum ReaderLoad { Idle,Queued(bool),Loading(str,str,bool),Failed }
+enum ReaderEvent { Open(bool),Start(str,str),Fail,Clear }
+
+fn transition_reader(phase:ReaderLoad,event:ReaderEvent)->ReaderLoad {
+    match event {
+        .Open(mark)=>.Queued(mark)
+        .Start(owner,id)=>if phase is .Queued(mark) {.Loading(owner.clone(),id.clone(),mark)}else{phase.clone()}
+        .Fail=>.Failed
+        .Clear=>.Idle
+    }
+}
+
+struct ReaderJob {server:Server,thread:Thread,mail:Mailbox}
+
+fn body_ready(m:Message)->bool {
+    m.hydrated || !m.text.is_empty() || !m.blocks.is_empty() || !m.files.is_empty()
+}
+
+fn loading_reader(s:State)->bool {
+    s.reader_load is .Queued(_) || s.reader_load is .Loading(_,_,_)
+}
+
+fn reader_job(s:State)->Option<ReaderJob> {
+    let .Some(i)=s.selected else {return .None}
+    if s.offline || i>=s.visible.threads.len() || s.server.account!=s.mail.owner || s.mail.owner.is_empty() {return .None}
+    let row=s.visible.threads[i]
+    let mail=Mailbox {owner:s.mail.owner.clone()}
+    let thread=Thread {id:row.id.clone(),members:[],unread:row.unread,starred:row.starred}
+    for j in row.members {
+        if body_ready(s.mail.items[j]) {continue}
+        thread.members.push(mail.items.len())
+        mail.items.push(s.mail.items[j].clone())
+    }
+    if mail.items.is_empty() {return .None}
+    .Some(ReaderJob {server:s.server.clone(),thread:move thread,mail:move mail})
+}
+
+fn dispatch_reader(mut s:State,jobs:std.sync.Channel<ReaderJob>)->bool {
+    let .Some(job)=reader_job(s) else {s.reader_load=transition_reader(s.reader_load,.Clear);return false}
+    let next=transition_reader(s.reader_load,.Start(s.server.account.clone(),job.thread.id.clone()))
+    let batches=(job.mail.items.len()+9)/10
+    if !(jobs.try_send(move job) is .Ok(_)) {
+        s.reader_load=transition_reader(s.reader_load,.Fail)
+        return false
+    }
+    s.server.seq+=batches
+    s.reader_load=move next
+    true
+}
+
+fn fetch_reader(mut job:ReaderJob) needs {http.Client} {
+    job.server.error=""
+    hydrate(mut job.server,mut job.mail,job.thread) catch {std.json.Bad {..}=>{
+        if job.server.error.is_empty() {job.server.error="Unable to load message content"}
+    }}
+    if !job.server.error.is_empty() {return}
+    for item in job.mail.items {
+        if !item.hydrated {job.server.error="Message content unavailable";return}
+    }
+}
+
+fn reader_worker(jobs:std.sync.Channel<ReaderJob>,results:std.sync.Channel<ReaderJob>) needs {http.Client} {
+    loop {
+        let job=jobs.recv() ?? return
+        fetch_reader(mut job)
+        if !(results.try_send(move job) is .Ok(_)) {return}
+    }
+}
+
+fn accept_reader(mut s:State,move result:ReaderJob)->bool {
+    let .Loading(owner,id,mark)=s.reader_load else {return false}
+    let .Some(i)=s.selected else {return false}
+    if i>=s.visible.threads.len() || s.offline || s.mail.owner!=owner || s.server.account!=owner ||
+        result.mail.owner!=owner || result.server.account!=owner || s.visible.threads[i].id!=id || result.thread.id!=id {return false}
+    if !result.server.error.is_empty() {
+        s.reader_load=transition_reader(s.reader_load,.Fail)
+        s.server.error=move result.server.error
+        return true
+    }
+    // A concurrent acknowledgement may have changed flags while the body was in flight.
+    let positions=Vec.new<u64>()
+    for j in s.visible.threads[i].members {
+        if body_ready(s.mail.items[j]) {continue}
+        let index=positions.len()
+        if index>=result.mail.items.len() || s.mail.items[j].id!=result.mail.items[index].id {return false}
+        positions.push(j)
+    }
+    if positions.len()!=result.mail.items.len() {return false}
+    let k=0u64
+    for item in move result.mail.items {
+        let j=positions[k]
+        k+=1
+        s.mail.items[j].text=move item.text
+        s.mail.items[j].blocks=move item.blocks
+        s.mail.items[j].invitation=item.invitation
+        s.mail.items[j].files=move item.files
+        s.mail.items[j].hydrated=true
+    }
+    if mark {s.read_after_frame=reader_target(s,i)}
+    s.reader_load=transition_reader(s.reader_load,.Clear)
+    true
+}

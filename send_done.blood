@@ -1,0 +1,49 @@
+namespace bloodmail
+
+// Freeze only messages that were in the inbox at submission. A reply arriving
+// during the undo delay must stay visible, even if it shares the thread.
+fn done_targets(s:State)->Vec<str> {
+    let ids=Vec.new<str>()
+    let .Some(parent)=s.draft.replyId else {return []}
+    let .Some(thread)=s.draft.threadId else {return []}
+    if s.mail.owner.is_empty() || s.server.account!=s.mail.owner || thread.is_empty() || s.draft.forward.is_some() {return []}
+    let found=false
+    for m in s.mail.items {
+        if m.thread!=thread || m.removed || m.roles.contains("draft") {continue}
+        if m.id==parent {found=true}
+        if m.roles.contains("inbox") {ids.push(m.id.clone())}
+    }
+    if !found || ids.len()>10000 {return []}
+    move ids
+}
+
+fn release_archive(mut pending:PendingSend,owner:str)->Option<LocalEdit> {
+    if pending.status!="confirmed" || owner.is_empty() || pending.account!=owner {return .None}
+    let .Some(edit)=pending.archive else {return .None}
+    if edit.owner!=owner || edit.action!="archive" || edit.id.is_empty() || edit.ids.is_empty() {return .None}
+    let action=edit.clone()
+    pending.archive=.None
+    .Some(move action)
+}
+
+fn finish_delivery(mut s:State) needs {http.Client,std.sys.Fs,std.sys.Env,std.sys.Random} {
+    if s.mail.owner!=s.server.account {return}
+    let .Some(edit)=release_archive(mut s.sending,s.mail.owner) else {
+        s.notice="Message sent"
+        refresh(mut s)
+        return
+    }
+    // The existing queue checkpoints the operation before its first PUT and
+    // inspects that same operation after a lost acknowledgement.
+    project_edit(mut s.mail,edit.ids,"archive")
+    s.mail.edits.push(move edit)
+    persist(mut s)
+    if !s.cached {
+        s.offline=true
+        s.server.error="Reply sent. Could not save the archive request."
+        return
+    }
+    reconnect(mut s)
+    if s.offline || !s.server.error.is_empty() {s.server.error="Reply sent. Check archive status on reconnect."}
+    else {s.notice="Reply sent and conversation archived"}
+}

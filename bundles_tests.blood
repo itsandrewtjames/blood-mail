@@ -1,0 +1,70 @@
+namespace bloodmail
+
+fn grouped_fixture()->State {
+    let a=Message {id:"one",thread:"a",sender:"Store <store@example.com>",roles:["inbox"],read:true,starred:false,subject:"Sale",preview:"",time:5}
+    let b=Message {id:"two",thread:"b",sender:"news@daily.com",..a.clone()}
+    let c=Message {id:"three",thread:"c",read:false,sender:"STORE@example.com",..a.clone()}
+    let d=Message {id:"four",thread:"a",..a.clone()}
+    let m=Mailbox {grouping:Grouping {groupBySender:true},items:[a,b,c,d]}
+    State {server:Server {},mail:move m,splits:[Split {id:"all",name:"All"}]}
+}
+
+test "grouping retains newest position, targets every member and keeps partial selections explicit" {
+    let s=grouped_fixture()
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    assert folded_bundle(s.visible.threads[0])
+    assert s.visible.threads[0].unread
+    assert s.visible.threads[1].id=="b"
+    assert s.counts[0]==3
+    let ids=target_ids(s)
+    assert ids.len()==3 && ids.contains("one") && ids.contains("three") && ids.contains("four")
+    s.checked.push(s.visible.threads[0].id.clone())
+    toggle_group(mut s,0)
+    assert s.checked.len()==2 && s.checked.contains("a") && s.checked.contains("c")
+    assert s.visible.threads[1].id=="c" && s.visible.threads[2].id=="b"
+    assert target_ids(s).len()==3
+    s.checked=["c"]
+    toggle_group(mut s,1)
+    assert s.checked.len()==1 && target_ids(s).len()==1 && target_ids(s)[0]=="three"
+    s.checked.clear()
+    toggle_group(mut s,1)
+    assert s.cursor==0 && folded_bundle(s.visible.threads[0])
+    reveal_group(mut s,"c")
+    assert s.visible.threads[1].id=="c"
+}
+
+test "sender grouping protects starred mail, codes, authored exchanges and draft replies" {
+    for mode in 0..6 {
+        let s=grouped_fixture()
+        if mode==0 {s.mail.items[2].starred=true}
+        if mode==1 {s.mail.items[0].subject="Your verification code"}
+        if mode==2 {s.mail.items[3].roles=["sent"]}
+        if mode==3 {s.mail.items[3].roles=["draft"]}
+        if mode==5 {s.mail.items[3].labels=["OTP"]}
+        if mode==4 {s.accounts=[Account {id:"x",email:"STORE@example.com"}]}
+        filter_mail(mut s)
+        assert s.visible.threads.len()==3
+    }
+}
+
+test "a protected split overrides sender grouping and bundled splits skip the active tab" {
+    let s=grouped_fixture()
+    s.splits.push(Split {id:"store",name:"Receipts",filters:[SplitFilter {kind:"FROM",value:.Some("@example.com")}]})
+    filter_mail(mut s)
+    assert s.visible.threads.len()==3
+    s.mail.grouping=Grouping {bundleInbox:true}
+    s.splits[1].bundleInInbox=true
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    assert s.visible.threads[0].id=="bundle:split:store"
+    s.split=1
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    assert !folded_bundle(s.visible.threads[0])
+    s.split=0
+    s.splits[1].matchAll=false
+    s.splits[1].filters.push(SplitFilter {kind:"UNREAD"})
+    filter_mail(mut s)
+    assert s.visible.threads.len()==3
+}

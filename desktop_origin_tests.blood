@@ -1,0 +1,65 @@
+namespace bloodmail
+
+test "HTTPS profiles accept only a canonical server origin and opt-in credential host" {
+    assert https_origin("https://mail.example.org")
+    assert https_origin("https://inbox-2.example.org:8443")
+    for bad in ["http://mail.example.org","https://localhost","https://mail.localhost","https://127.0.0.1","https://[::1]","https://foo..org","https://.example.org","https://x.example.","https://Example.org","https://-mail.example","https://mail-.example","https://user@host.example","https://host.example/path","https://host.example?x","https://host.example#fragment","https://host.example:443","https://host.example:00","https://host.example:65536","https://host.example\r\n"] {
+        assert !https_origin(bad)
+    }
+    let url="https://mail.example.org"
+    assert !desktop_endpoint(Server {url:url.clone()})
+    provide {ui.desktop.CredentialHost.Memory} {
+        assert load_desktop_session(url,"/synthetic","").store is .Locked
+        assert load_desktop_session(url,"/synthetic","http://localhost:3000",true).store is .Locked
+        assert load_desktop_session("http://localhost:3000","/synthetic","",true).store is .Locked
+    }
+}
+
+test "remote exchange requires the secure session cookie and does not mix in fixture cookies" {
+    let url="https://mail.example.org"
+    let prefix="__Secure-better-auth.session_token="
+    assert exchanged_token(url,"${prefix}opaque%3D; HttpOnly; Secure")==.Some("opaque%3D")
+    for header in ["better-auth.session_token=fixture; Secure; HttpOnly","${prefix}x; HttpOnly","${prefix}x; Secure","${prefix}; Secure; HttpOnly","${prefix}x\r\nY; Secure; HttpOnly"] {
+        assert exchanged_token(url,header).is_none()
+    }
+}
+
+test "self hosted exchange keeps credentials and encrypted snapshots isolated across origins" {
+    let headers=http.ClientHeaders.new()
+    headers.append("Set-Cookie","__Secure-better-auth.session_token=synthetic%3D; Path=/; Secure; HttpOnly; SameSite=Lax")?
+    let stub=http.ClientStubConfig.empty().with_default_reply(.Ok {status:200u16,headers:move headers})
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live,ui.desktop.CredentialHost.Memory,http.Client.Stub(move stub)} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let origin="https://mail.example.org"
+        let first=load_desktop_session(origin,"/synthetic","",true)
+        let code=Exchange {code:"code",state:"state",codeVerifier:"verifier"}
+        assert !exchange_login(Server {url:origin.clone()},code)
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert exchange_login(first,code)
+        assert ui.desktop.MemoryCredentialCtrl.count()==1
+        let server=load_desktop_session(origin,"/synthetic","",true)
+        assert server.cookie=="__Secure-better-auth.session_token=synthetic%3D"
+        server.account="a"
+        assert save_fixture(server,"encrypted")
+        let _=request(mut server,"/api/user/folders","GET","")
+        let sent=http.ClientStubCtrl.requests()
+        assert sent.len()==2 && sent[0].url=="$origin/api/mobile-auth/exchange-code"
+        assert sent[0].headers.get("Origin")==.Some(origin.clone())
+        assert sent[0].headers.get("Cookie").is_none()
+        assert sent[1].url=="$origin/api/user/folders"
+        assert sent[1].headers.get("Cookie")==.Some(server.cookie.clone())
+        let restored=load_desktop_session(origin,"/synthetic","",true)
+        restored.account="a"
+        assert load_cache(restored).is_some()
+        let other=load_desktop_session("https://other.example.org","/synthetic","",true)
+        assert other.store is .Empty(_) && other.cookie.is_empty()
+        assert save_desktop_session(other,"different")
+        let separate=load_desktop_session(other.url,"/synthetic","",true)
+        separate.account="a"
+        assert load_cache(separate).is_none()
+        assert linking_handoff(origin,.Google,"https://provider.example/?state=abc",true)==.Some("$origin/api/oauth/linking/browser-start?provider=google&state=abc")
+        assert erase_desktop_session(credential_slot(origin,"/synthetic"))
+        assert load_desktop_session(origin,"/synthetic","",true).store is .Empty(_)
+        assert ui.desktop.MemoryCredentialCtrl.count()==1
+    }
+}

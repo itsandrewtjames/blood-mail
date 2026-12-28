@@ -1,0 +1,304 @@
+namespace bloodmail
+
+test "advanced tray search handles quoted subjects, negation and label names" {
+    let mail = split_fixture()
+    mail.items[0].subject="Invoice 4400"
+    mail.items[0].has_files=true
+    let tags: Vec<Label> = [Label { id:"billing", name:"Work invoices", r#type:.None }]
+    let q = r#"subject:"invoice 4400" from:@example.com to:anna has:attachment label:"Work invoices" -is:unread"#
+    let p = search_local(mail,q,tags)
+    assert p.threads.len() == 1
+    assert p.threads[0].id == "thread1"
+    assert p.threads[0].members.len() == 2
+    assert search_local(mail,"in:inbox from:dana is:unread",tags).threads.is_empty()
+    assert search_local(mail,"category:updates -from:dana",tags).threads.len() == 1
+}
+
+test "mail search respects date boundaries and separates spam and trash" {
+    let mail = split_fixture()
+    mail.items[0].time = 86_400_000
+    mail.items[1].roles = ["trash"]
+    mail.items[2].roles = ["spam"]
+    assert search_local(mail,"after:1970-01-02 before:1970/01/03",[]).threads.len() == 1
+    assert search_local(mail,"before:1970-01-02 in:inbox",[]).threads.is_empty()
+    assert search_local(mail,"in:spam",[]).threads[0].id == "thread2"
+    assert search_local(mail,"in:trash",[]).threads[0].id == "thread1"
+    assert search_local(mail,"in:anywhere",[]).threads.len() == 2
+    assert !parse_search("before:2026-02-30",[]).problem.is_empty()
+}
+
+test "provider request uses a single supported text filter and local refinements" {
+    let q = parse_search(r#"in:inbox is:unread -is:starred has:attachment subject:"new item" from:@example.com after:2024-05-31 invoice"#,[])
+    let raw = search_predicate(q,q.mailbox)
+    let children = std.json.Cursor.new(raw).field("predicates")?
+    assert children.index(0)?.field("mailbox")?.as_str()? == "inbox"
+    assert !children.index(1)?.field("value")?.as_bool()?
+    assert !children.index(2)?.field("value")?.as_bool()?
+    assert children.index(3)?.field("value")?.as_bool()?
+    assert children.index(4)?.field("field")?.as_str()? == "any"
+    assert children.index(4)?.field("value")?.as_str()? == "item"
+    assert children.index(4)?.field("match")?.as_str()? == "term"
+    assert !raw.contains("invoice")
+    assert !raw.contains("@example.com")
+}
+
+test "subject phrase rejects provider candidates matching only body or separated words" {
+    let mail = split_fixture()
+    let hits = Set.new<str>()
+    for m in mail.items { hits.insert(m.id.clone()) }
+    let plan = parse_search(r#"subject:"keyboard navigation""#,[])
+    mail.items[0].subject="Keyboard and Navigation"
+    mail.items[1].text="Keyboard Navigation"
+    assert search_projection(mail,plan,true,hits).threads.is_empty()
+    mail.items[0].subject="Re: Keyboard Navigation Message"
+    let result = search_projection(mail,plan,true,hits)
+    assert result.threads.len()==1
+    assert result.threads[0].id=="thread1"
+}
+
+test "provider-only results hydrate, exclude nonmatching senders and return whole threads" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        mail.items[2].text="other"
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/search",200,r#"{"protocolVersion":1,"requestId":"bm-1","matches":[{"accountId":"a","messageId":"new"},{"accountId":"a","messageId":"m3"}],"nextPage":null,"semantics":"candidates_require_local_filter"}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,r#"{"protocolVersion":1,"requestId":"bm-2","unresolved":[],"changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"new"},"reference":{"conversationId":"thread1"},"fields":{"roles":["inbox"],"from":"River <river@example.com>","subject":"New query","receivedAtMs":10,"to":[],"cc":[],"labelIds":[],"categoryIds":[]}}],"bodies":[{"key":{"accountId":"a","messageId":"new"},"text":"The hidden phrase."}]}"#)
+        let .Some(result) = search_mail(mut server,mut mail,"from:river hidden",[]) else {assert false;return}
+        assert server.error.is_empty()
+        assert result.threads.len() == 1
+        assert result.threads[0].members.len() == 3
+        assert mail.items[result.threads[0].members[0]].subject == "New query"
+    }
+}
+
+test "repeat page cursors cannot spin or import another account's rows" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        mail.items[2].text="other"
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/search",200,r#"{"protocolVersion":1,"requestId":"bm-1","matches":[],"nextPage":"loop","semantics":"exact"}"#)
+        let _ = search_mail(mut server,mut mail,"invoice",[])
+        assert server.seq == 2
+        assert !server.error.is_empty()
+        server.account="b"
+        assert search_mail(mut server,mut mail,"invoice",[]).is_none()
+    }
+}
+
+test "search rejects a stale response before committing candidate rows" {
+    provide { http.Client.Stub(.empty()) } {
+        let server=delta_server()
+        let mail=delta_fixture()
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/search",200,r#"{"protocolVersion":1,"requestId":"bm-0","matches":[{"accountId":"a","messageId":"m1"}],"nextPage":null,"semantics":"exact"}"#)
+        let _=search_mail(mut server,mut mail,"from:dana",[])
+        assert !server.error.is_empty()
+        assert mail.items.len()==4
+    }
+}
+
+test "stale hydration cannot overwrite the current subject" {
+    provide { http.Client.Stub(.empty()) } {
+        let server=delta_server()
+        let mail=delta_fixture()
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/search",200,r#"{"protocolVersion":1,"requestId":"bm-1","matches":[{"accountId":"a","messageId":"m1"}],"nextPage":null,"semantics":"exact"}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,r#"{"protocolVersion":1,"requestId":"bm-1","changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"m1"},"reference":{"conversationId":"thread1"},"fields":{"roles":["inbox"],"subject":"Stale","to":[],"cc":[],"labelIds":[],"categoryIds":[]}}],"bodies":[],"unresolved":[]}"#)
+        let _=search_mail(mut server,mut mail,"invoice",[])
+        assert server.seq==2
+        assert mail.items[0].subject=="Invoice"
+        assert !server.error.is_empty()
+    }
+}
+
+test "search batches reject foreign, missing and unsolicited body observations" {
+    let server=delta_server()
+    let keys=[SyncKey {accountId:"a",messageId:"m1"}]
+    for body in [r#"{"key":{"accountId":"b","messageId":"m1"}}"#,r#"{"key":{"accountId":"a","messageId":"m2"}}"#,""] {
+        let raw="{\"protocolVersion\":1,\"requestId\":\"bm-0\",\"changes\":[{\"key\":{\"accountId\":\"a\",\"messageId\":\"m1\"}}],\"bodies\":[$body],\"unresolved\":[]}"
+        assert !check_search_batch(std.json.Cursor.new(raw),server,keys)?
+    }
+}
+
+test "body and filename filters match the same message without leaking subject or preview" {
+    let mail=split_fixture()
+    mail.items[0].subject="Hidden phrase"
+    mail.items[0].preview="Hidden phrase"
+    mail.items[0].text="Find this detail"
+    mail.items[0].files=[FilePart {attachmentId:"one",filename:"Quarterly Plan.PDF"}]
+    mail.items[1].text="Hidden phrase"
+    let query=r#"filename:"quarterly plan" body:"this detail" -body:hidden"#
+    let found=search_local(mail,query,[])
+    assert found.threads.len()==1 && found.threads[0].id=="thread1"
+    assert search_local(mail,"filename:pdf body:hidden",[]).threads.is_empty()
+    assert search_local(mail,"body:detail -filename:PDF",[]).threads.is_empty()
+    assert !parse_search("filename:",[]).problem.is_empty()
+}
+
+test "combined remote filename matches cannot satisfy the same term in a body" {
+    let mail=split_fixture()
+    mail.owner="one"
+    let inbox=Combined {}
+    add_inbox(mut inbox,Account {id:"one",email:"one@example.org"},mail,false,[])
+    mail.items[0].files=[FilePart {attachmentId:"one",filename:"receipt.PDF"}]
+    let plan=parse_filters("account:one filename:receipt -body:receipt",[],true)
+    let hits=content_matches(mail.items[0],plan.terms)
+    assert hits.len()==1 && hits[0]==1
+    assert matches_inbox_row(inbox.rows[0],plan,hits)
+    mail.items[0].text="Receipt"
+    assert !matches_inbox_row(inbox.rows[0],plan,content_matches(mail.items[0],plan.terms))
+    let cached=Combined {}
+    add_inbox(mut cached,Account {id:"one",email:"one@example.org"},mail,true,[])
+    let _=combined_menu(mut cached,"filename:receipt body:receipt")
+    assert cached.matches.len()==1
+}
+
+test "cached field matching agrees with lowercase search at byte boundaries and across languages" {
+    let long="0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEFXyZ"
+    for field in ["",long.clone(),"MIRA@Example.com","Café ÉTUDE","中文","שָׁלוֹם","ΚΌΣΜΟΣ","İSTANBUL","[brackets] ^ _ @","Kelvin"] {
+        for input in ["","x","XYZ","fXyZ","0123456789abcdef","abcdef0","@EXAMPLE","@","{","~","_","café","étude","文","ש","ΚΌΣΜΟΣ","i","kelvin",long.clone()] {
+            let needle=fold(input)
+            assert contains_folded(field,needle)==fold(field).contains(needle)
+        }
+    }
+}
+
+fn search_mail(mut server: Server, mut mail: Mailbox, query: str, labels: Vec<Label>) -> Option<Projection> needs { http.Client } {
+    if mail.owner!=server.account {return .None}
+    let plan=parse_search(query,labels)
+    let data=SearchPages {}
+    if fetch_search(mut server,search_known(mail,plan),plan,mut data) ?? false {
+        if apply_search(mut mail,plan,data) is .Some(rows) {return .Some(move rows)}
+    }
+    server.error="Incomplete search result"
+    .None
+}
+
+test "stale search cannot publish after resubmission, opening a reader, composing or switching accounts" {
+    let s=State {server:delta_server(),mail:delta_fixture(),search:"invoice"}
+    filter_mail(mut s)
+    let data=SearchPages {}
+    data.pages.push(r#"{"changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"m1"},"fields":{"subject":"Stale"}}]}"#)
+    let stale=SearchReply {owner:"a",query:"invoice",plan:parse_search("invoice",[]),result:.Ready(move data)}
+    s.search_phase=.Queued
+    assert !accept_search(mut s,stale) && s.search_phase is .Queued
+    let timeout=SearchReply {owner:"a",query:"invoice",plan:parse_search("invoice",[]),result:.Failed}
+    assert !accept_search(mut s,timeout) && s.search_phase is .Queued
+    s.search_phase=.Waiting
+    s.selected=.Some(0)
+    assert !accept_search(mut s,stale) && s.selected==.Some(0)
+    s.selected=.None
+    s.writing=true
+    s.search_phase=.Waiting
+    assert !accept_search(mut s,stale) && s.writing
+    s.writing=false
+    s.server.account="b"
+    s.mail.owner="b"
+    s.search_phase=.Waiting
+    assert !accept_search(mut s,stale)
+    assert s.mail.items[0].subject=="Invoice" && s.visible.threads.len()==2
+}
+
+test "successful search follows moved cursor by ID and failures leave cached rows intact" {
+    let s=State {server:delta_server(),mail:delta_fixture(),search:"invoice"}
+    filter_mail(mut s)
+    s.cursor=1
+    s.search_phase=.Waiting
+    let failed=SearchReply {owner:"a",query:"invoice",plan:parse_search("invoice",[]),result:.Failed}
+    assert accept_search(mut s,failed) && s.search_phase is .Retry
+    assert s.visible.threads.len()==2 && s.cursor==1
+    let data=SearchPages {}
+    data.hits.insert("m3")
+    let reply=SearchReply {owner:"a",query:"invoice",plan:parse_search("invoice",[]),result:.Ready(move data)}
+    s.search_phase=.Waiting
+    assert accept_search(mut s,reply) && s.search_phase is .Complete
+    assert s.cursor==0 && s.visible.threads.len()==1 && s.visible.threads[0].id=="thread2"
+}
+
+test "an exhausted search budget prevents starting another page or hydration request" {
+    provide {http.Client.Stub(.empty())} {
+        let server=delta_server()
+        server.deadline_ns=1
+        for route in ["search","hydration"] {
+            server.error=""
+            assert post(mut server,route,"\"keys\":[]").is_empty()
+            assert server.error=="Request deadline exceeded"
+        }
+    }
+}
+
+test "advanced form searches within the current query and quotes literal filters" {
+    let form=SearchForm {terms:"in:inbox",sender:" @example.com ",subject:"Invoice 4400",files:true,without:"paid in full"}
+    let query=advanced_query(form)
+    assert advanced_problem(form,query)==""
+    let mail=split_fixture()
+    mail.items[0].subject="Invoice 4400"
+    mail.items[0].has_files=true
+    assert search_local(mail,query,[]).threads.len()==1
+    mail.items[0].subject="Invoice 4400 paid in full"
+    assert search_local(mail,query,[]).threads.is_empty()
+    form.sender="name\" is:unread \""
+    assert !advanced_problem(form,advanced_query(form)).is_empty()
+}
+
+test "advanced dates require a valid interval" {
+    let form=SearchForm {after:"2025-02-28",before:"2025-02-27"}
+    assert !advanced_problem(form,advanced_query(form)).is_empty()
+    form.before="2025-03-01"
+    assert advanced_problem(form,advanced_query(form))==""
+    form.after="yesterday"
+    assert !advanced_problem(form,advanced_query(form)).is_empty()
+}
+
+test "reopening an advanced search restores its controls and keeps extra clauses" {
+    let original=r#"FROM:"Dana Reed" to:Me from:Team subject:"Résumé review" filename:Plan.PDF -draft -is:starred is:unread has:attachment before:2027-01-01 after:2026-01-01 in:sent label:"Team Projects""#
+    let form=search_form(original,.None)
+    assert form.sender=="Dana Reed" && form.recipient=="Me" && form.subject=="Résumé review"
+    assert form.filename=="Plan.PDF" && form.without=="draft"
+    assert form.before=="2027-01-01" && form.after=="2026-01-01"
+    assert form.unread && form.files && !form.starred && form.place=="sent"
+    assert form.terms==r#"from:Team -is:starred label:"Team Projects""#
+    form.unread=false
+    form.place="trash"
+    form.sender="Mira"
+    let edited=advanced_query(form)
+    assert !edited.contains("Dana") && !edited.contains("is:unread") && !edited.contains("in:sent")
+    assert parse_search(edited,[]).mailbox=="trash"
+    assert edited.contains("from:Team") && edited.contains("-is:starred")
+}
+
+test "advanced fields keep malformed, literal and repeated tokens editable" {
+    let unfinished="from:Mira subject:\"Still typing"
+    assert search_form(unfinished,.None).terms==unfinished
+    let literal=search_form(r#""from:Sam" -from:Lee after:bad before: in:unknown account:Studio"#,.None)
+    assert literal.sender=="" && literal.account=="" && literal.after=="" && literal.place==""
+    assert literal.terms==r#""from:Sam" -from:Lee after:bad before: in:unknown account:Studio"#
+    let combined=search_form("account:Studio is:starred in:all",.Some(Menu {kind:.Combined}))
+    assert combined.account=="Studio" && combined.starred && combined.place=="all"
+    assert combined.terms.is_empty()
+    assert parse_filters(advanced_query(combined),[],true).mailbox=="all"
+}
+
+test "reopening a query preserves the last explicit mailbox when scopes overlap" {
+    let q="in:sent from:Dana in:all"
+    let f=search_form(q,.None)
+    assert parse_search(advanced_query(f),[]).mailbox=="all"
+    assert advanced_query(f).contains("in:sent")
+}
+
+test "search keeps mailbox order when later matches qualify earlier rows and links reply drafts" {
+    let mail=split_fixture()
+    mail.items[0].subject="Original"
+    mail.items[1].thread="thread2"
+    mail.items[1].subject="Target"
+    mail.items[2].thread="thread1"
+    mail.items[2].subject="Target"
+    mail.items[3].roles=["draft"]
+    mail.items[3].thread="thread1"
+    mail.items[3].subject="Target"
+    let results=search_local(mail,"subject:target",[])
+    assert results.threads.len()==3
+    assert results.threads[0].id=="thread1" && results.threads[0].starred
+    assert results.threads[0].members==[0u64,2u64]
+    assert results.threads[0].drafts==[3u64]
+    assert results.threads[1].id=="thread2" && results.threads[1].unread
+    assert results.threads[2].id=="m4" && results.threads[2].drafts==[3u64]
+}

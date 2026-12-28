@@ -1,0 +1,27 @@
+namespace bloodmail
+
+test "print only the focused content and visible history, omitting private recipients and active markup" {
+    let mail=split_fixture()
+    let m=mail.items[0].clone()
+    m.bcc=["hidden@example.org"]
+    m.cc=["visible@example.org"]
+    m.subject="Meeting\nnotes"
+    m.files=[FilePart {filename:"report.txt",attachmentId:"secret-id"}]
+    load_content(mut m,"","<b>Current</b><script>alert(1)</script><img src=\"https://example.org/tracker\"><blockquote>Previous</blockquote>")
+    let .Some(p)=print_page(m,"Today",false) else {assert false;return}
+    assert p.name=="Meeting notes.pdf"
+    assert p.text.contains("Current") && p.text.contains("report.txt") && p.text.contains("visible@example.org")
+    for omitted in ["Previous","hidden@example.org","secret-id","alert(1)","tracker"] {assert !p.text.contains(omitted)}
+    let .Some(expanded)=print_page(m,"Today",true) else {assert false;return}
+    assert expanded.text.contains("> Previous")
+    m.blocks=[]
+    m.text=""
+    assert print_page(m,"Today",true).is_none()
+}
+
+test "only accept a single named CUPS default destination" {
+    assert default_queue("system default destination: Office_1\n")==.Some("Office_1")
+    for value in ["no system default destination","system default destination: -o","system default destination: a b","system default destination: ok\nother"] {
+        assert default_queue(value).is_none()
+    }
+}

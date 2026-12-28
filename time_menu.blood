@@ -1,0 +1,60 @@
+namespace bloodmail
+
+fn local_wake(zone:time.TimeZone,local:i64)->Option<u64> {
+    let .Unique(offset)=zone.resolve_local(local) else {return .None}
+    let utc=local-offset.offset_secs.to_i64()
+    if utc<=0 {return .None}
+    .Some(utc.to_u64()*1000)
+}
+
+fn typed_wake(zone:time.TimeZone,text:str)->Option<u64> {
+    if text.len()!=16 || text.byte(10)!=32 {return .None}
+    let iso=text.replace(" ","T")
+    let date=std.time.parse_rfc3339("${iso}:00Z") ?? return .None
+    let ms=local_wake(zone,date.ns/1000000000) ?? return .None
+    if mail_date(zone,ms,"%F %H:%M")!=text {return .None}
+    .Some(ms)
+}
+
+fn time_menu(s:State,kind:MenuKind,q:str)->Menu {
+    let choices=Vec.new<Choice>()
+    let input=q.trim()
+    if kind is .FollowUp(send) {
+        let stamp=mail_date(s.zone,send,"%b %d, %Y  %H:%M")
+        if input.is_empty() {
+            choices.push(Choice {title:"Schedule without a reminder",hint:stamp.clone(),action:.SendLater(send,.None)})
+            for n in [1i64,3i64,7i64] {
+                if local_wake(s.zone,local_seconds(s.zone,send)+n*86400) is .Some(at) {
+                    let label=if n==1 {"Remind me in a day if no reply"}else{"Remind me in $n days if no reply"}
+                    choices.push(Choice {title:label.clone(),hint:mail_date(s.zone,at,"%b %d  %H:%M"),action:.SendLater(send,.Some(at))})
+                }
+            }
+        } else if typed_wake(s.zone,input) is .Some(at) && at>send {
+            choices.push(Choice {title:"Remind me if no reply",hint:mail_date(s.zone,at,"%b %d, %Y  %H:%M"),action:.SendLater(send,.Some(at))})
+        }
+    } else if input.is_empty() {
+        let hour=s.now+3600000
+        choices.push(Choice {title:"In one hour",hint:mail_date(s.zone,hour,"%b %d  %H:%M"),action:if kind is .Delivery {.FollowUp(hour)}else{.Delay(hour)}})
+        let day=local_day(s.zone,s.now)
+        for n in [1i64,7i64] {
+            if local_wake(s.zone,(day+n)*86400+9*3600) is .Some(at) {
+                choices.push(Choice {title:if n==1 {"Tomorrow morning"}else{"In one week"},hint:mail_date(s.zone,at,"%b %d  %H:%M"),action:if kind is .Delivery {.FollowUp(at)}else{.Delay(at)}})
+            }
+        }
+        if kind is .Delivery && s.draft.replyId.is_some() {choices.push(Choice {title:"Send and mark done",hint:"⌘ ⇧ ↵",action:.SendDone})}
+        if kind is .Delivery && sample_active(s) {
+            choices.push(Choice {title:"Demo delivery in 5 seconds",hint:"Remind in 24 hours",action:.DemoLater(86400000)})
+            choices.push(Choice {title:"Demo delivery in 5 seconds",hint:"Remind in 5 seconds",action:.DemoLater(5000)})
+        }
+        if kind is .Wake && s.folder==SNOOZED {choices.push(Choice {title:"Return to inbox now",hint:"I",action:.Unsnooze})}
+    } else if typed_wake(s.zone,input) is .Some(at) && at>=s.now+60000 {
+        let label=if kind is .Delivery {"Send on"}else{"Return on"}
+        choices.push(Choice {title:"$label ${mail_date(s.zone,at,"%b %d, %Y  %H:%M")}",action:if kind is .Delivery {.FollowUp(at)}else{.Delay(at)}})
+    }
+    Menu {kind,query:q.clone(),choices:move choices}
+}
+
+fn local_schedule(zone:time.TimeZone,stamp:str)->str {
+    let t=std.time.parse_rfc3339(stamp) ?? return stamp.clone()
+    mail_date(zone,(t.ns/1000000).to_u64(),"%b %d, %Y  %H:%M")
+}

@@ -1,0 +1,388 @@
+namespace bloodmail
+
+test "combined inbox counts unread conversations per mailbox even when provider identifiers collide" {
+    let a=Account {id:"a",email:"alex@example.org"}
+    let b=Account {id:"b",email:"studio@example.org"}
+    let mail=split_fixture()
+    mail.owner=a.id.clone()
+    mail.items[0].read=false
+    let inbox=Combined {}
+    add_inbox(mut inbox,a,mail,false,[])
+    assert inbox.unread==1 && inbox.rows.len()==2
+    assert inbox.rows[0].unread && !inbox.rows[1].unread
+    add_inbox(mut inbox,b,mail,true,[])
+    assert inbox.rows.len()==2 && combined_summary(inbox).contains("studio@example.org · unavailable")
+    mail.owner=b.id.clone()
+    add_inbox(mut inbox,b,mail,true,[])
+    assert inbox.rows.len()==4 && inbox.unread==2
+    let _=combined_menu(mut inbox," STUDIO ")
+    assert inbox.matches.len()==2 && inbox.rows[inbox.matches[0]].owner=="b"
+    let _=combined_menu(mut inbox,"Dana")
+    assert inbox.matches.len()==4
+}
+
+test "offline combined selection routes identical thread IDs to the right mailbox and keeps recovered drafts" {
+    provide { http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"b"}
+        let a=Account {id:"a",email:"alex@example.org"}
+        let b=Account {id:"b",email:"studio@example.org"}
+        let mail=split_fixture()
+        mail.owner="b"
+        mail.items[0].subject="Only in studio"
+        mail.items[0].time=100
+        assert save_cache(server,[b.clone()],mail,[],[],[],PendingSend {})
+        let s=State {server:server.clone(),accounts:[a.clone(),b.clone()],mail:split_fixture(),offline:true}
+        s.mail.owner="a"
+        s.server.account="a"
+        show_combined(mut s)
+        assert s.combined.rows[0].subject=="Only in studio"
+        open_combined(mut s,0)
+        assert s.server.account=="b" && s.selected.is_some()
+        assert s.mail.items[0].subject=="Only in studio"
+        assert save_cache(server,[b.clone()],mail,[],[],[Draft {subject:"Keep this"}],PendingSend {})
+        let other=State {server:server.clone(),accounts:[a.clone(),b.clone()],mail:split_fixture(),offline:true}
+        other.mail.owner="a"
+        other.server.account="a"
+        show_combined(mut other)
+        open_combined(mut other,0)
+        assert other.writing && other.draft.subject=="Keep this" && other.selected.is_none()
+    }
+}
+
+test "combined filters stay scoped when accounts share thread identifiers" {
+    let inbox=Combined {}
+    let mail=split_fixture()
+    mail.owner="a"
+    mail.items[0].subject="Print approval"
+    mail.items[0].time=1735689600000
+    mail.items[0].has_files=true
+    mail.items[0].read=false
+    add_inbox(mut inbox,Account {id:"a",email:"studio@example.org"},mail,true,[])
+    mail.owner="b"
+    add_inbox(mut inbox,Account {id:"b",email:"personal@example.org"},mail,true,[])
+    let _=combined_menu(mut inbox,r#"account:studio from:dana@example.com subject:"print approval" is:unread is:starred has:attachment after:2025-01-01 before:2025-01-02"#)
+    assert inbox.matches.len()==1 && inbox.rows[inbox.matches[0]].owner=="a"
+    let _=combined_menu(mut inbox,"-account:studio print -is:read")
+    assert inbox.matches.len()==1 && inbox.rows[inbox.matches[0]].owner=="b"
+    let _=combined_menu(mut inbox,"subject:approval -has:attachment")
+    assert inbox.matches.is_empty()
+    let _=combined_menu(mut inbox,"is:unread before:2025-01-01")
+    assert inbox.matches.is_empty()
+    let _=combined_menu(mut inbox,"account:studio")
+    assert inbox.matches.len()==2
+}
+
+test "combined search invalidates old matches and recovers after a correction" {
+    let inbox=Combined {}
+    let mail=split_fixture()
+    mail.owner="a"
+    add_inbox(mut inbox,Account {id:"a",email:"studio@example.org"},mail,false,[])
+    for invalid in ["before:2025-02-30","is:new","account:","in:unknown","subject:\"unfinished"] {
+        let _=combined_menu(mut inbox,"from:dana")
+        assert inbox.problem.is_empty() && inbox.matches.len()==2
+        let _=combined_menu(mut inbox,invalid)
+        assert !inbox.problem.is_empty() && inbox.matches.is_empty()
+    }
+    let local=parse_search("account:studio",[])
+    assert local.terms[0].field=="any" && local.terms[0].value=="account:studio"
+}
+
+test "combined search scans saved replies and keeps label names local to their account" {
+    let inbox=Combined {}
+    let mail=split_fixture()
+    mail.owner="first"
+    mail.items[1].text="The lighthouse is closed"
+    mail.items[1].to=["crew@example.org"]
+    mail.items[1].bcc=["hidden@example.org"]
+    mail.items[1].labels=["shared"]
+    add_inbox(mut inbox,Account {id:"first",email:"one@example.org"},mail,true,[Label {id:"shared",name:"Work notes",r#type:.None}])
+    mail.owner="second"
+    add_inbox(mut inbox,Account {id:"second",email:"two@example.org"},mail,true,[Label {id:"shared",name:"Other notes",r#type:.None}])
+    for query in [r#"body:"lighthouse is" to:crew cc:anna label:"work notes""#,r#"lighthouse -label:"other notes" category:updates"#] {
+        let _=combined_menu(mut inbox,query)
+        assert inbox.matches.len()==1 && inbox.rows[inbox.matches[0]].owner=="first"
+    }
+    for query in ["to:hidden","cc:crew","body:invoice","body:lighthouse -to:anna","body:lighthouse -category:focused"] {
+        let _=combined_menu(mut inbox,query)
+        assert inbox.problem.is_empty() && inbox.matches.is_empty()
+    }
+}
+
+test "combined folders keep hidden copies separate and open the selected folder" {
+    provide { http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live } {
+        let account=Account {id:"a",email:"alex@example.org"}
+        let s=State {server:Server {account:"a"},accounts:[account],offline:true,mail:split_fixture()}
+        s.mail.owner="a"
+        let base=s.mail.items[0].clone()
+        s.mail.items.push(Message {id:"out",thread:"out",subject:"Outgoing",roles:["sent"],..base.clone()})
+        s.mail.items.push(Message {id:"old",thread:"old",subject:"Filed",roles:[],..base.clone()})
+        s.mail.items.push(Message {id:"deleted",subject:"Removed",roles:["trash"],..base.clone()})
+        s.mail.items.push(Message {id:"junk",subject:"Suspicious",roles:["spam"],..base.clone()})
+        s.mail.items.push(Message {id:"draft",subject:"Unsent",roles:["draft"],..base.clone()})
+        show_combined(mut s)
+        assert s.combined.matches.len()==2
+        let _=combined_menu(mut s.combined,"in:all")
+        assert s.combined.matches.len()==4
+        let _=combined_menu(mut s.combined,"in:sent -in:inbox")
+        assert s.combined.matches.len()==1
+        let _=combined_menu(mut s.combined,"in:anywhere")
+        assert s.combined.matches.len()==7
+        for query in ["subject:removed","subject:suspicious","subject:unsent","in:all subject:removed","in:archive subject:outgoing"] {
+            let _=combined_menu(mut s.combined,query)
+            assert s.combined.matches.is_empty()
+        }
+        let queries=["in:sent subject:outgoing","in:archive subject:filed","in:junk subject:suspicious","in:trash subject:removed","in:drafts subject:unsent"]
+        let folders:[u64;5]=[2,4,6,7,3]
+        let ids=["out","old","junk","deleted","draft"]
+        for i in 0..5 {
+            show_combined(mut s)
+            let _=combined_menu(mut s.combined,queries[i])
+            assert s.combined.matches.len()==1
+            open_combined(mut s,0)
+            assert s.folder==folders[i] && s.selected.is_some()
+            let member=s.visible.threads[s.cursor].members[0]
+            assert s.mail.items[member].id==ids[i]
+        }
+    }
+}
+
+fn body_search_state()->State {
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},accounts:[Account {id:"a",email:"one@example.org"},Account {id:"b",email:"two@example.org"}]}
+    let mail=split_fixture()
+    for account in s.accounts {
+        mail.owner=account.id.clone()
+        mail.items[0].text=if account.id=="a" {"known phrase"}else{""}
+        add_inbox(mut s.combined,account,mail,false,[])
+    }
+    s.panel=.Commands(combined_menu(mut s.combined,"body:phrase"))
+    move s
+}
+
+fn complete_body_job(mut s:State,jobs:std.sync.Channel<LookupJob>)->BodyResult {
+    assert start_body_search(mut s,jobs)
+    let .Ok(.Bodies(job))=jobs.try_recv() else {assert false;return BodyResult {owner:"",hits:.None}}
+    let hits=Map.new<str,Vec<u64>>()
+    for key in job.keys {
+        assert key.accountId==job.server.account
+        hits.insert(key.messageId.clone(),[0u64])
+    }
+    BodyResult {owner:job.server.account.clone(),hits:.Some(move hits)}
+}
+
+test "online search discards partial results on failure and retries across both accounts" {
+    let s=body_search_state()
+    let jobs=std.sync.Channel.new<LookupJob>(1)
+    assert s.combined.matches.len()==1
+    search_missing(mut s)
+    let a=complete_body_job(mut s,jobs)
+    assert a.owner=="a" && accept_body_search(mut s,a)
+    assert s.combined.matches.len()==1
+    let b=complete_body_job(mut s,jobs)
+    assert b.owner=="b" && accept_body_search(mut s,BodyResult {owner:"b",hits:.None})
+    assert s.combined.online is .Retry && s.combined.matches.len()==1
+    search_missing(mut s)
+    let again=complete_body_job(mut s,jobs)
+    assert accept_body_search(mut s,again)
+    let last=complete_body_job(mut s,jobs)
+    assert accept_body_search(mut s,last)
+    assert s.combined.online is .Complete(_) && s.combined.matches.len()==4
+    jobs.close()
+    std.sync.Channel.release(move jobs)
+}
+
+test "returning to the same query rejects stale results before the new dispatch" {
+    let s=body_search_state()
+    let jobs=std.sync.Channel.new<LookupJob>(1)
+    search_missing(mut s)
+    let stale=complete_body_job(mut s,jobs)
+    s.panel=.Commands(combined_menu(mut s.combined,"body:different"))
+    s.panel=.Commands(combined_menu(mut s.combined,"body:phrase"))
+    search_missing(mut s)
+    assert !accept_body_search(mut s,stale)
+    assert s.combined.online is .Queued(_) && s.combined.matches.len()==1
+    let wrong=complete_body_job(mut s,jobs)
+    wrong.owner="b"
+    assert accept_body_search(mut s,wrong)
+    assert s.combined.online is .Retry && s.combined.matches.len()==1
+    jobs.close()
+    std.sync.Channel.release(move jobs)
+}
+
+test "combined filename lookup isolates identical message IDs in different accounts" {
+    let s=body_search_state()
+    let jobs=std.sync.Channel.new<LookupJob>(1)
+    s.panel=.Commands(combined_menu(mut s.combined,"filename:invoice -body:invoice"))
+    search_missing(mut s)
+    assert s.combined.matches.is_empty()
+    for owner in ["a","b"] {
+        assert start_body_search(mut s,jobs)
+        let .Ok(.Bodies(job))=jobs.try_recv() else {assert false;return}
+        assert job.server.account==owner
+        let hits=Map.new<str,Vec<u64>>()
+        let sample=split_fixture()
+        sample.items[0].files=[FilePart {attachmentId:"one",filename:"Invoice.pdf"}]
+        sample.items[0].text=if owner=="a" {"invoice"}else{"attached"}
+        for key in job.keys {
+            assert key.accountId==owner
+            hits.insert(key.messageId.clone(),content_matches(sample.items[0],job.terms))
+        }
+        assert accept_body_search(mut s,BodyResult {owner:owner.clone(),hits:.Some(move hits)})
+    }
+    assert s.combined.online is .Complete(_) && !s.combined.matches.is_empty()
+    for i in s.combined.matches {assert s.combined.rows[i].owner=="b"}
+    jobs.close()
+    std.sync.Channel.release(move jobs)
+}
+
+test "advanced combined filters retain account scope and leave the mailbox search alone" {
+    let s=body_search_state()
+    s.search="Personal query"
+    let _=edit_filters(mut s,.Open)
+    let .Advanced(form)=s.panel else {assert false;return}
+    assert form.terms=="body:phrase"
+    let _=edit_filters(mut s,.Clear)
+    let _=edit_filters(mut s,.Account("two@example.org"))
+    let _=edit_filters(mut s,.Sender("dana"))
+    assert edit_filters(mut s,.Run).is_none()
+    let .Commands(menu)=s.panel.clone() else {assert false;return}
+    assert menu.kind is .Combined && s.search=="Personal query"
+    assert !s.combined.matches.is_empty()
+    for index in s.combined.matches {assert s.combined.rows[index].owner=="b"}
+    let _=edit_filters(mut s,.Open)
+    let _=edit_filters(mut s,.Clear)
+    assert cancel_combined_filters(mut s)
+    let .Commands(restored)=s.panel else {assert false;return}
+    assert restored.query==menu.query
+}
+
+test "combined advanced search does not interrupt a pending online scan" {
+    let s=body_search_state()
+    search_missing(mut s)
+    assert s.combined.online is .Queued(_)
+    let _=edit_filters(mut s,.Open)
+    assert s.panel is .Commands(_)
+    assert s.combined.online is .Queued(_)
+}
+
+test "the combined pane tracks only confirmed reads in the owning mailbox" {
+    let s=saved_state()
+    s.mail=split_fixture()
+    s.mail.owner="a"
+    s.mail.items[0].read=false
+    add_inbox(mut s.combined,s.accounts[0],s.mail,false,[])
+    let other=s.mail.clone()
+    other.owner="b"
+    add_inbox(mut s.combined,Account {id:"b",email:"other@example.org"},other,true,[])
+    s.panel=.Commands(combined_menu(mut s.combined,""))
+    toggle_combined_layout(mut s)
+    assert s.selected.is_none() && pane_count(s)==4 && s.combined.unread==2
+    let target=ReadTarget {owner:"a",thread:"thread1",ids:["m1"]}
+    assert !confirm_read(mut s,ReadReply {target:target.clone(),error:"offline"})
+    assert s.combined.unread==2
+    assert confirm_read(mut s,ReadReply {target:target.clone(),error:""})
+    assert s.combined.rows[0].unread && s.combined.unread==2
+    target.ids=["m2"]
+    assert confirm_read(mut s,ReadReply {target:target.clone(),error:""})
+    assert !s.combined.rows[0].unread && s.combined.rows[2].unread && s.combined.unread==1
+    assert confirm_read(mut s,ReadReply {target:target.clone(),error:""})
+    assert s.combined.unread==1
+}
+
+test "combined search finds earlier headers and snippets without crossing account boundaries" {
+    let inbox=Combined {}
+    let mail=split_fixture()
+    mail.owner="a"
+    mail.items[1].subject="First estimate"
+    mail.items[1].preview="Budget revision"
+    mail.items[1].text="Attached is the revised pricing."
+    add_inbox(mut inbox,Account {id:"a",email:"studio@example.org"},mail,true,[])
+    mail.owner="b"
+    mail.items[1].removed=true
+    add_inbox(mut inbox,Account {id:"b",email:"personal@example.org"},mail,true,[])
+    for query in ["from:alex@other.org",r#"subject:"first estimate""#,"estimate","revision","alex@other.org"] {
+        let _=combined_menu(mut inbox,query)
+        assert inbox.matches.len()==1
+        let row=inbox.rows[inbox.matches[0]]
+        assert row.owner=="a" && row.thread=="thread1" && row.subject=="Invoice"
+    }
+    let _=combined_menu(mut inbox,"subject:invoice -from:alex@other.org")
+    assert inbox.matches.len()==3
+    let _=combined_menu(mut inbox,"account:personal subject:estimate")
+    assert inbox.matches.is_empty()
+}
+
+test "combined search opens an earlier matching message from the menu and split pane" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        for pane in [false,true] {
+            let s=State {server:Server {account:"a"},accounts:[Account {id:"a",email:"studio@example.org"}],mail:split_fixture(),offline:true}
+            s.mail.owner="a"
+            s.mail.items[1].read=true
+            show_combined(mut s)
+            s.panel=.Commands(combined_menu(mut s.combined,"account:studio subject:invoice from:alex"))
+            if pane {toggle_combined_layout(mut s)}
+            open_combined(mut s,0)
+            assert focused_message_index(s)==.Some(1) && !s.folded.contains("m2")
+            assert s.combined.pane.is_some()==pane
+        }
+    }
+}
+
+test "remote body hits focus the matching message without keeping its body or leaking across accounts" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        let s=body_search_state()
+        s.mail=split_fixture()
+        s.mail.owner="a"
+        s.mail.items[1].read=true
+        s.panel=.Commands(combined_menu(mut s.combined,"body:orchard"))
+        let jobs=std.sync.Channel.new<LookupJob>(1)
+        search_missing(mut s)
+        for owner in ["a","b"] {
+            assert start_body_search(mut s,jobs)
+            let .Ok(.Bodies(job))=jobs.try_recv() else {assert false;return}
+            let hits=Map.new<str,Vec<u64>>()
+            for key in job.keys {
+                let hit=if owner=="a" {"m2"}else{"m1"}
+                hits.insert(key.messageId.clone(),if key.messageId==hit {[0u64]}else{[]})
+            }
+            assert accept_body_search(mut s,BodyResult {owner:owner.clone(),hits:.Some(move hits)})
+        }
+        jobs.close()
+        std.sync.Channel.release(move jobs)
+        assert s.combined.matches.len()==2 && s.mail.items[1].text.is_empty()
+        toggle_combined_layout(mut s)
+        open_combined(mut s,0)
+        assert focused_message_index(s)==.Some(1) && !s.folded.contains("m2")
+        assert s.mail.items[1].text.is_empty()
+    }
+}
+
+test "typing, clearing and rewriting combined queries preserves full-scan results" {
+    let inbox=Combined {}
+    let mail=split_fixture()
+    mail.owner="a"
+    mail.items[1].subject="Estimate"
+    mail.items[1].text="Hidden detail"
+    mail.items[3].roles=["trash"]
+    add_inbox(mut inbox,Account {id:"a",email:"team@example.org"},mail,false,[])
+    let menu=combined_menu(mut inbox,"")
+    for query in ["e","es","estimate","estimate from:alex","est","-est","-estimateX","from","from:","from:a","from:al","from:alex","from:alex in:trash","in:trash","in:inbox","body:hidden","body:hid","body:\"hid","body:\"hidden\"","account:team","account:team is:read","account:team is:unread",""] {
+        let full=inbox.clone()
+        let _=combined_menu(mut full,query)
+        menu=combined_menu(mut inbox,query,menu.query)
+        assert inbox.problem==full.problem && inbox.matches==full.matches
+    }
+}
+
+test "combined jumps follow each viewport and clamp after a shorter search" {
+    let menu=Menu {kind:.Combined,query:"receipt",index:12}
+    let pane=combined_jump(menu,40,.PageDown,530.0,true)
+    let search=combined_jump(menu,40,.PageDown,530.0,false)
+    assert pane.index==18 && search.index==17
+    assert combined_jump(pane,40,.PageUp,530.0,true).index==menu.index
+    assert combined_jump(search,40,.PageUp,530.0,false).index==menu.index
+    assert combined_jump(menu,3,.Last,530.0,true).index==2
+    assert combined_jump(menu,0,.Last,530.0,false).index==0
+    assert combined_jump(menu,3,.PageUp,530.0,true).index==0
+    assert combined_jump(menu,40,.First,530.0,false).query=="receipt"
+}

@@ -1,0 +1,60 @@
+namespace bloodmail
+
+fn translation_fixture()->State {
+    let mail=split_fixture()
+    mail.owner="a"
+    load_content(mut mail.items[0],"Latest\n> history","")
+    load_content(mut mail.items[1],"","<p>First</p><blockquote>Private history</blockquote>")
+    State {server:action_server(),mail:mail.clone(),visible:select_threads(mail.items,"inbox","",[]),selected:.Some(0)}
+}
+
+test "translation sends only reviewed text in reader order and ignores a stale result" {
+    let s=translation_fixture()
+    translate_action(mut s,.Open(1))
+    let .Translation(p)=s.panel else {assert false;return}
+    assert p.phase is .Review
+    assert p.input.texts.len()==2 && p.input.texts[1]=="Latest"
+    translate_action(mut s,.Language(2))
+    translate_action(mut s,.Scope)
+    translate_action(mut s,.Confirm)
+    translate_action(mut s,.Confirm)
+    let .Translation(q)=s.panel else {assert false;return}
+    assert q.phase is .Queued && q.input.all && q.input.language==2
+    assert q.input.texts.len()==3 && q.input.texts[1]=="First" && q.input.texts[2]=="Latest"
+    let input=q.input.clone()
+    s.panel=.Translation(TranslationPanel {input:input.clone(),phase:.Waiting})
+    let result=TranslationResult {input:input.clone(),translations:.Some(["Facture","Premier","Dernier"])}
+    s.server.account="b"
+    assert !accept_translation(mut s,result.clone())
+    s.server.account="a"
+    s.focus=0
+    assert !accept_translation(mut s,result.clone())
+    s.focus=1
+    assert accept_translation(mut s,result.clone())
+    translate_action(mut s,.Toggle)
+    let .Translation(restored)=s.panel else {assert false;return}
+    assert restored.phase is .Ready(_,true)
+    assert s.mail.items[0].text.contains("Latest")
+    s.panel=.Translation(TranslationPanel {input:input.clone(),phase:.Waiting})
+    load_content(mut s.mail.items[0],"Edited","")
+    assert !accept_translation(mut s,move result)
+}
+
+test "translation rejects missing bodies, drafts, malformed batches and mismatched accounts" {
+    let s=translation_fixture()
+    let input=translation_input(s,0,1,true) ?? {assert false;return}
+    s.mail.items[1].roles.push("draft")
+    assert translation_input(s,0,1,true).is_none()
+    load_content(mut s.mail.items[0],"","")
+    assert translation_input(s,1,1,false).is_none()
+    provide {http.Client.Stub(.empty())} {
+        let server=action_server()
+        server.account="b"
+        assert fetch_translation(mut server,input).is_none()
+        assert http.ClientStubCtrl.request_count()==0
+        server.account="a"
+        http.ClientStubCtrl.on_post("/api/ai/translate",200,r#"{"translations":["Facture","Premier"]}"#)
+        assert fetch_translation(mut server,input).is_none()
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}

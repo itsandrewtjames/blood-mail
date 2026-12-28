@@ -1,0 +1,22 @@
+namespace bloodmail
+
+test "preview handles UTF-8 BOM, quoted CSV fields, line breaks and variable columns" {
+    let bytes=std.bytes.of_str("﻿Invoice,Customer,Amount\r\nA,\"Acme, Inc.\",42\r\nB,\"A\nB\"\r\n")
+    let .Table(rows,width,limited)=file_content("Invoices.CSV",bytes) else {assert false;return}
+    assert !limited && width==3 && rows.len()==3
+    assert rows[0][0]=="Invoice" && rows[1][1]=="Acme, Inc." && rows[2][1]=="A\nB"
+    assert file_content("bad.csv",std.bytes.of_str("x,\"unterminated")) is .Unsupported
+    assert file_content("run.exe",bytes) is .Unsupported
+    assert file_content("untrusted.html",bytes) is .Text(0)
+}
+
+test "table preview limits are independent from the download bytes" {
+    let bytes=Vec.new<u8>()
+    let row=std.bytes.of_str("a,b,c,d,e,f,g,h,i\n")
+    for _ in 0..120 {bytes.push_bytes(row)}
+    let .Table(rows,width,limited)=file_content("file.csv",bytes) else {assert false;return}
+    assert limited && width==8 && rows.len()==101
+    assert bytes.len()==row.len()*120
+    assert safe_file_name("../../notes")=="Attachment"
+    assert safe_file_name("docs/notes.txt")=="docs_notes.txt"
+}

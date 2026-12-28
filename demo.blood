@@ -1,0 +1,120 @@
+namespace bloodmail.demo
+
+priv layer DemoEnv(move map:std.sys.EnvMap,move args:Vec<str>):std.sys.Env {
+    fn var(name:str)->Option<str> {map.get(name)}
+    fn var_bytes(name:str)->Option<std.bytes.Bytes> {map.get_bytes(name)}
+    fn vars_bytes()->Vec<std.sys.EnvEntryBytes> {map.entries_bytes()}
+    fn arg(i:u64)->Option<str> {if i<args.len() {.Some(args[i].clone())}else{.None}}
+    fn arg_bytes(i:u64)->Option<std.bytes.Bytes> {
+        if i>=args.len() {return .None}
+        let bytes=std.bytes.Bytes.new()
+        bytes.push_str(args[i])
+        .Some(move bytes)
+    }
+    fn hostname()->str fails {std.sys.IoError} {""}
+}
+
+// Only visual regression captures pin mail dates. Rendering still needs real elapsed time.
+priv layer DemoClock(visual:bool):std.sys.Clock needs {std.sys.Clock} {
+    fn now()->u64 {
+        std.sys.Clock.now()
+    }
+    fn wall()->std.time.Timestamp {
+        if visual {return std.time.Timestamp {ns:1797336000000000000i64}}
+        std.sys.Clock.wall()
+    }
+    fn zone_offset(t:std.time.Timestamp)->i64 fails {std.sys.IoError} {
+        if visual {return 0i64}
+        std.sys.Clock.zone_offset(t)?
+    }
+    fn sleep(d:std.time.Duration) {
+        std.sys.Clock.sleep(d)
+    }
+}
+
+// The demo uses the desktop event loop with a separate virtual filesystem and no HTTP transport.
+pub fn main()->u8 {
+    provide {std.sys.Clock.Live,std.sys.SystemEnv,std.sys.SystemStdio,std.sys.Random.Live} {
+        let args=std.os.args()
+        let mode=std.sys.Env.var("BLOOD_MAIL_MODE") ?? ""
+        let headless=args.contains("--headless-render")
+        if !bloodmail.launch_allowed(mode,args,"") || (headless && !bloodmail.launch_allowed("verify",args,"")) {return 7u8}
+        let keys=if headless {std.sys.Env.var("BLOOD_MAIL_KEYS") ?? ""}else{""}
+        let entropy=std.sys.Random.bytes(32) ?? return 1u8
+        let env=std.sys.EnvMap.from_in(.Exact,[
+            ("BLOOD_MAIL_URL","http://localhost:1"),
+            ("BLOOD_MAIL_RUN","/sample"),
+            ("BLOOD_MAIL_AUTH","/sample/session"),
+            ("BLOOD_MAIL_CACHE_KEY",std.enc.hex_32(std.crypto.sha256(entropy))),
+            ("BLOOD_MAIL_OFFLINE","1"),
+            ("BLOOD_MAIL_SCENE",if headless {"inbox"}else{""}),
+            ("BLOOD_MAIL_KEYS",keys)
+        ]) ?? return 1u8
+        provide {std.tasks.PoolTasks,DemoClock(headless && mode=="visual"),std.sys.MemFs,DemoEnv(env,if headless {args.clone()}else{[]}),std.sys.Process.Test,std.sys.Net.Live,ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory,http.Client.Stub(.empty()),ui.WindowHost} {
+            if !(seed() ?? false) {return 2u8}
+            bloodmail.run_desktop(.Sample)
+        }
+    }
+}
+
+fn seed()->bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all("/sample")?
+    let session=std.bytes.Bytes.new()
+    session.push_str(r#"{"cookies":[{"domain":"localhost","name":"better-auth.session_token","value":"offline-sample"}]}"#)
+    std.sys.Fs.write("/sample/session",session.into_vec())?
+    let server=bloodmail.configure()
+    server.account="sample"
+    let mail=bloodmail.Mailbox {owner:"sample"}
+    mail.identity.owner="sample"
+    mail.identity.snippets=[
+        bloodmail.Snippet {shortcut:"intro",content:"Hi {first_name},\n\nThanks for reaching out. I’d love to hear more about the project."},
+        bloodmail.Snippet {shortcut:"proofs",content:"I’ve reviewed the proofs. The new crop looks great. Let’s send this version to print."},
+        bloodmail.Snippet {shortcut:"review",content:"Thanks for sharing the latest draft. I’ll send notes by Friday."}
+    ]
+    let now=bloodmail.action_time()
+    let rows=[
+        (4u64,"Mira Chen","mira@studio.example.com","Atlas launch photos","I left the blue hour shot in the first spread. Can you check the crop before lunch?"),
+        (18,"Theo Bennett","theo@field.example.com","A first pass at the field guide","The trail map is on page four. Two stops are still missing notes."),
+        (36,"Zara Malik","zara@studio.example.com","Friday design review","Can we start at 10? I have three layouts to walk through."),
+        (55,"The Long Way","news@reading.example.com","23 tiny museums worth the detour","A railway waiting room in Porto, a lighthouse in Maine and a museum inside a clock."),
+        (82,"Alex Rivera","alex@studio.example.com","Dinner after the opening?","There is a table for six at Juniper if we can get there by eight."),
+        (130,"Nina Park","nina@print.example.com","Paper samples","The uncoated stock looks warmer in daylight. I can send both samples today."),
+        (1445,"Field Notes","editor@reading.example.com","How to search in a field guide","A good index can start with color, season or the sound you heard."),
+        (1510,"Sofia Costa","sofia@studio.example.com","Saturday shoot","Weather looks good. Meet at the east entrance at sunrise."),
+        (1560,"Jules Laurent","jules@field.example.com","Camera kit","The spare batteries and both lenses are back in the cupboard."),
+        (1625,"Mira Chen","mira@studio.example.com","Atlas cover proofs","The printer needs a decision on the spine width this afternoon."),
+        (2900,"Ravi Mehta","ravi@field.example.com","Routes for the night train","Here are two routes to the station that avoid the construction."),
+        (4390,"June Wallace","june@print.example.com","Fresh proofs from the printer","The first copies arrived. I left one on your desk."),
+        (5850,"Open Studio","events@reading.example.com","A conversation with the curator","Join us on Wednesday for a walk through the new exhibition."),
+        (7340,"Elena Rossi","elena@field.example.com","Location permits","The city approved the courtyard and the steps outside the library."),
+        (8690,"Ravi Mehta","ravi@field.example.com","Trail notes","I added a north arrow and the estimated walking time."),
+        (13000,"Luca Reyes","luca@studio.example.com","Contact sheets","Frames 12 and 18 are my picks for the opener."),
+        (14300,"Luca Reyes","luca@studio.example.com","Atlas launch photos","The blue hour frame leaves room for the headline on the left."),
+        (14400,"Mira Chen","mira@studio.example.com","Atlas launch photos","I sent a new selection from the harbor. Which frame should open the story?")
+    ]
+    for i in 0..rows.len() {
+        let (minutes,name,address,subject,body)=rows[i]
+        mail.items.push(bloodmail.Message {
+            id:"sample-$i",thread:subject.clone(),subject:if i==0 || i==16 {"Re: $subject"}else{subject.clone()},sender:"$name <$address>",
+            to:["demo@example.com"],cc:if i==0 {["luca@studio.example.com"]}else{[]},roles:["inbox"],read:i%3==1,starred:i==1 || i==9,
+            time:now-minutes*60000,preview:body.clone(),text:body.clone()
+        })
+    }
+    let labels=Vec.new<bloodmail.Label>()
+    for (id,name,hex) in [("atlas","Atlas","#6d9eeb"),("print","Production","#68dfa9"),("field","Fieldwork","#ffbc6b")] {
+        labels.push(bloodmail.Label {id:id.clone(),name:name.clone(),r#type:.None,color:.Some(bloodmail.LabelColor {backgroundColor:.Some(hex.clone())})})
+    }
+    for i in [0u64,9,16,17] {mail.items[i].labels=["atlas"]}
+    for i in [5u64,9,11] {mail.items[i].labels.push("print")}
+    for i in [7u64,8,13] {mail.items[i].labels=["field"]}
+    bloodmail.load_content(mut mail.items[5],"",r#"<table><thead><tr><th>Paper stock</th><th>Finish</th><th>Per 100 sheets</th></tr></thead><tbody><tr><td><a href="https://example.org/paper/ivory">Ivory</a></td><td>Uncoated</td><td><strong>£24</strong></td></tr><tr><td>Snow</td><td>Satin</td><td>£28</td></tr><tr><td>Stone</td><td>Textured</td><td>£32</td></tr></tbody><tfoot><tr><th>Samples</th><td>All three</td><td><em>Free</em></td></tr></tfoot></table>"#)
+    bloodmail.load_content(mut mail.items[2],"","<p>Can we start at <strong>10</strong>? I have <em>three layouts</em> to walk through.</p><h2>Studio agenda</h2><ul><li>Pick a cover for the <strong>field guide</strong></li><li>Review the station map with Theo</li><li>Send the final spread to print</li></ul><p>Please bring the <strong>latest proofs</strong> and your <em>notes on the cover</em> to the <u>upstairs studio</u>. We can compare the print colors in daylight.</p><p>Check the <a href='https://example.org/studio/map?floor=2&amp;room=7'>station map</a> and <a href='https://example.org/studio/brief'><strong>print brief</strong></a> before Friday.</p><p>Zara</p>")
+    let splits:Vec<bloodmail.Split> = [
+        bloodmail.Split {id:"all",name:"All"},
+        bloodmail.Split {id:"unread",name:"Unread",filters:[bloodmail.SplitFilter {kind:"UNREAD"}]},
+        bloodmail.Split {id:"studio",name:"Studio",filters:[bloodmail.SplitFilter {kind:"FROM",value:.Some("@studio.example.com")}]},
+        bloodmail.Split {id:"reading",name:"Reading",filters:[bloodmail.SplitFilter {kind:"FROM",value:.Some("@reading.example.com")}]},
+        bloodmail.Split {id:"other-inbox",name:"Other"}
+    ]
+    bloodmail.save_cache(server,[bloodmail.Account {id:"sample",email:"demo@example.com"}],mail,splits,labels,[],bloodmail.PendingSend {})
+}

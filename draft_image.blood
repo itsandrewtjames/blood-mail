@@ -1,0 +1,84 @@
+namespace bloodmail
+
+const BODY_IMAGE_LIMIT:u64=3
+
+fn body_image_html(cids:Vec<str>)->str {
+    let html=""
+    for cid in cids {html.push("<br><img src=\"cid:$cid\">")}
+    move html
+}
+
+fn import_message_body(mut d:Draft,markup:str)->bool {
+    let cids:Vec<str> = []
+    let stop=markup.len()
+    while trailing_image(markup[0..stop]) is .Some((pos,cid)) {
+        if cids.len()>=BODY_IMAGE_LIMIT || signature_file(d.attachments,"cid:$cid").is_none() {return false}
+        for seen in cids {if seen==cid {return false}}
+        cids.push(move cid)
+        stop=pos
+    }
+    if !import_body(mut d,markup[0..stop]) {return false}
+    d.body_cids.clear()
+    while !cids.is_empty() {d.body_cids.push(cids.pop() ?? return false)}
+    true
+}
+
+fn trailing_image(markup:str)->Option<(u64,str)> {
+    let end=markup.len()
+    while end>0 && markup.byte(end-1)<=32 {end-=1}
+    if end==0 || markup.byte(end-1)!=62 {return .None}
+    let image=std.text.rfind(markup,"<") ?? return .None
+    let tag=markup[image+1..end-1].trim()
+    if !fold(tag).starts_with("img") {return .None}
+    if tag.len()<4 || tag.byte(3)>32 {return .None}
+    let pos=std.text.rfind(markup[0..image],"<") ?? return .None
+    let br=fold(markup[pos..image].trim())
+    if br!="<br>" && br!="<br/>" && br!="<br />" {return .None}
+    let stop=if tag.ends_with("/") {tag.len()-1}else{tag.len()}
+    let attrs=tag[3..stop].trim()
+    let eq=attrs.find("=") ?? return .None
+    if fold(attrs[0..eq].trim())!="src" {return .None}
+    let value=attrs[eq+1..attrs.len()].trim()
+    if value.len()<7 || value.len()>518 {return .None}
+    let quote=value.byte(0)
+    if (quote!=34 && quote!=39) || value.byte(value.len()-1)!=quote || !fold(value[1..value.len()]).starts_with("cid:") {return .None}
+    let cid=value[5..value.len()-1]
+    for i in 0..cid.len() {
+        let c=cid.byte(i)
+        if !(c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==45 || c==46 || c==64 || c==95) {return .None}
+    }
+    .Some((pos,cid.clone()))
+}
+
+fn inline_mime(data:[u8])->Option<str> {
+    if data.len<8 || data.len>INLINE_LIMIT {return .None}
+    let mime=if data[0]==137 {"image/png"}else{"image/jpeg"}
+    if embedded_image("data:$mime;base64,${std.enc.base64_str(data,.Standard)}").is_none() {return .None}
+    .Some(mime.clone())
+}
+
+fn link_upload(mut s:State,id:str)->bool needs {http.Client,std.sys.Random} {
+    let cid="$id@bloodmail.local"
+    if signature_file(s.draft.attachments,"cid:$cid").is_none() {
+        return action_failed(mut s.server,"Image upload unconfirmed. Check attachments.")
+    }
+    for existing in s.draft.body_cids {if existing==cid {return true}}
+    if s.draft.body_cids.len()>=BODY_IMAGE_LIMIT {return action_failed(mut s.server,"Remove an image before adding a fourth")}
+    s.draft.body_cids.push(move cid)
+    s.draft.sync=.Edited(0)
+    save_draft(mut s.server,mut s.draft)
+}
+
+fn unlink_upload(mut s:State,id:str)->bool needs {http.Client,std.sys.Random} {
+    for i in 0..s.draft.body_cids.len() {
+        let file=signature_file(s.draft.attachments,"cid:${s.draft.body_cids[i]}") ?? return false
+        if file.id!=id {continue}
+        // Commit the body first so a failed deletion cannot leave a dangling reference.
+        let previous=s.draft.body_cids.clone()
+        let _=s.draft.body_cids.remove(i) ?? return false
+        if save_draft(mut s.server,mut s.draft) {return true}
+        s.draft.body_cids=move previous
+        return false
+    }
+    true
+}

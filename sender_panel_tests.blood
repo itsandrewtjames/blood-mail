@@ -1,0 +1,94 @@
+namespace bloodmail
+
+test "sender settings use the requested address and reject unknown status responses" {
+    let other=r#"{"newsletters":[{"name":"other@example.com","autoArchived":{"id":"f"}}]}"#
+    assert filter_status(other,"a@example.com")==.Some(.Settings(false))
+    assert filter_status(other,"other@example.com")==.Some(.Settings(true))
+    assert filter_status(r#"{"newsletters":[],"searchedSenderStatus":"AUTO_ARCHIVED"}"#,"a@example.com")==.Some(.Settings(true))
+    assert filter_status("{}","a@example.com").is_none()
+    assert filter_status("","a@example.com").is_none()
+}
+
+test "only an explicit confirmation can enqueue a sender filter mutation" {
+    for phase in [FilterPhase.Offline,.Own,.Failed,.Waiting(.Read),.Ready(false),.Queued(.Read)] {
+        assert filter_transition(phase,.Confirm)==phase
+    }
+    let review=filter_transition(.Ready(false),.Toggle)
+    assert review is .Review(true,false)
+    let write=filter_transition(review,.Confirm)
+    assert write is .Queued(.Set(true))
+    assert filter_transition(write,.Confirm)==write
+    assert filter_transition(.Failed,.Retry) is .Queued(.Read)
+}
+
+test "late sender reads cannot change accounts or replace a pending write" {
+    let card=SenderInfo {name:"Dana",owner:"a",email:"dana@example.com",phase:.Waiting(.Read)}
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},panel:.SenderInfo(card.clone())}
+    let result=FilterResult {owner:"a",email:card.email.clone(),operation:.Read,outcome:.Some(.Settings(false))}
+    assert accept_filter(mut s,result)
+    assert !accept_filter(mut s,result)
+    s.panel=.SenderInfo(card.clone())
+    s.server.account="b"
+    assert !accept_filter(mut s,result)
+    s.server.account="a"
+    result.email="other@example.com"
+    assert !accept_filter(mut s,result)
+    result.email=card.email.clone()
+    card.phase=.Waiting(.Set(true))
+    s.panel=.SenderInfo(card.clone())
+    assert !accept_filter(mut s,result)
+    result.operation=.Set(true)
+    result.outcome=.None
+    assert accept_filter(mut s,result)
+    let .SenderInfo(now)=s.panel else {assert false;return}
+    assert now.phase is .Failed
+}
+
+test "unsubscribe requires explicit review and repeated confirmation never resubmits" {
+    for phase in [FilterPhase.Own,.Offline,.Queued(.Read),.Waiting(.Set(true)),.Failed,.Manual,.Unsubscribed(false)] {
+        assert filter_transition(phase,.Unsubscribe)==phase
+        assert filter_transition(phase,.Confirm)==phase
+    }
+    let review=filter_transition(.Ready(true),.Unsubscribe)
+    assert review is .ReviewUnsubscribe(true)
+    let s=State {server:Server {},mail:Mailbox {},panel:.SenderInfo(SenderInfo {name:"Dana",owner:"a",email:"dana@example.com",phase:review})}
+    dismiss_view(mut s)
+    let .SenderInfo(cancelled)=s.panel else {assert false;return}
+    assert cancelled.phase is .Ready(true)
+    let op=filter_transition(review,.Confirm)
+    assert op is .Queued(.Unsubscribe(true))
+    assert filter_transition(op,.Confirm)==op
+    assert filter_transition(.Waiting(.Unsubscribe(true)),.Confirm) is .Waiting(.Unsubscribe(true))
+}
+
+test "unsubscribe requires sender, success and saved status to agree" {
+    let address="dana@example.com"
+    let receipt=r#"{"senderEmail":"Dana@example.com","status":"UNSUBSCRIBED","unsubscribe":{"success":true}}"#
+    assert unsubscribe_outcome(receipt,address,true)==.Some(.Unsubscribed(true))
+    assert unsubscribe_outcome(receipt,"else@example.com",false).is_none()
+    assert unsubscribe_outcome(r#"{"senderEmail":"dana@example.com","status":null,"unsubscribe":{"success":true}}"#,address,false).is_none()
+    assert unsubscribe_outcome(r#"{"senderEmail":"dana@example.com","status":null,"unsubscribe":{"success":false}}"#,address,false)==.Some(.Manual)
+    assert filter_status(r#"{"newsletters":[{"name":"dana@example.com","autoArchived":{"id":"f"}}],"searchedSenderStatus":"UNSUBSCRIBED"}"#,address)==.Some(.Unsubscribed(true))
+}
+
+test "sender shortcuts review only after a matching lookup and never queue writes" {
+    let card=SenderInfo {name:"Dana",owner:"a",email:"dana@example.com",phase:.Waiting(.ReadFor(.AutoArchive))}
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},panel:.SenderInfo(card.clone())}
+    let result=FilterResult {owner:"a",email:card.email.clone(),operation:.ReadFor(.Unsubscribe),outcome:.Some(.Settings(true))}
+    assert !accept_filter(mut s,result)
+    result.operation=.ReadFor(.AutoArchive)
+    assert accept_filter(mut s,result)
+    let .SenderInfo(archive)=s.panel else {assert false;return}
+    assert archive.phase is .Review(false,false)
+    card.phase=.Waiting(.ReadFor(.Unsubscribe))
+    s.panel=.SenderInfo(card.clone())
+    result.operation=.ReadFor(.Unsubscribe)
+    assert accept_filter(mut s,result)
+    let .SenderInfo(unsubscribe)=s.panel else {assert false;return}
+    assert unsubscribe.phase is .ReviewUnsubscribe(true)
+    s.panel=.SenderInfo(card.clone())
+    result.outcome=.None
+    assert accept_filter(mut s,result)
+    let .SenderInfo(failed)=s.panel else {assert false;return}
+    assert failed.phase is .Failed
+}

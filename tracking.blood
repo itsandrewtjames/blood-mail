@@ -1,0 +1,113 @@
+namespace bloodmail
+
+@derive(Eq)
+struct TrackingChange {owner:str,enabled:bool,sequence:u64}
+@derive(Copy)
+enum TrackingPhase {Review,Queued,Waiting,Unknown}
+struct TrackingPanel {change:TrackingChange,phase:TrackingPhase}
+@derive(std.Json)
+struct TrackingReceipt {id:str,sentMessageOpenTrackingEnabled:bool}
+
+fn editable_tracking(s:State)->Option<bool> {
+    if !s.writing || s.offline || s.accounts.is_empty() || s.accounts[0].id!=s.server.account || s.server.account.is_empty() || s.mail.owner!=s.server.account || !fresh_identity(s) {return .None}
+    s.mail.identity.tracking
+}
+
+fn review_tracking(mut s:State,enabled:bool) {
+    if editable_tracking(s)!=.Some(!enabled) {return}
+    s.tracking_sequence+=1
+    let change=TrackingChange {owner:s.server.account.clone(),enabled,sequence:s.tracking_sequence}
+    s.panel=.Tracking(TrackingPanel {change:move change,phase:.Review})
+}
+
+fn confirm_tracking(mut s:State) {
+    let .Tracking(p)=s.panel else {return}
+    if !(p.phase is .Review) {return}
+    if p.change.owner!=s.server.account || editable_tracking(s)!=.Some(!p.change.enabled) {
+        s.panel=.Mail
+        s.notice="Reopen the sender menu to check the current setting"
+        return
+    }
+    s.panel=.Tracking(TrackingPanel {change:p.change.clone(),phase:.Queued})
+}
+
+fn dispatch_tracking(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Tracking(p)=s.panel else {return false}
+    if !(p.phase is .Queued) {return false}
+    if p.change.owner!=s.server.account || editable_tracking(s)!=.Some(!p.change.enabled) {
+        s.panel=.Mail
+        s.notice="Tracking preference not saved"
+        return true
+    }
+    if requests.try_send(.Tracking(s.server.clone(),p.change.clone())) is .Ok(_) {
+        s.panel=.Tracking(TrackingPanel {change:p.change.clone(),phase:.Waiting})
+        return true
+    }
+    false
+}
+
+fn tracking_matches(data:str,change:TrackingChange)->bool {
+    let result=std.json.decode<TrackingReceipt>(data) ?? return false
+    result.id==change.owner && result.sentMessageOpenTrackingEnabled==change.enabled
+}
+
+fn save_tracking(mut service:Server,change:TrackingChange)->bool needs {http.Client} {
+    if service.account!=change.owner || service.account.is_empty() {return false}
+    service.error=""
+    service.deadline_ns=std.perf.now_ns()+10000000000
+    let data=request(mut service,"/api/user/sent-message-opens","PATCH","{\"enabled\":${change.enabled}}")
+    service.error.is_empty() && tracking_matches(data,change)
+}
+
+fn finish_tracking(mut s:State,change:TrackingChange,saved:bool)->bool {
+    let .Tracking(p)=s.panel else {return false}
+    if !(p.phase is .Waiting) || p.change!=change {return false}
+    if s.server.account!=change.owner || s.mail.owner!=change.owner || s.mail.identity.owner!=change.owner {
+        s.panel=.Mail
+        return true
+    }
+    if !saved {
+        // A lost response can follow a committed write. Don't report the old value.
+        s.mail.identity.tracking=.None
+        s.mail.identity.loaded=0
+        s.panel=.Tracking(TrackingPanel {change:change.clone(),phase:.Unknown})
+        return true
+    }
+    s.mail.identity.tracking=.Some(change.enabled)
+    s.panel=.Commands(identity_menu(s,""))
+    true
+}
+
+fn draw_tracking(s:State,p:TrackingPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let normal=font(mut v,colors.text,14.0,false)
+    let title=font(mut v,colors.text,20.0,true)
+    let shell=v.style(ui.Style {bg:.Some(color(colors.background)),border:.Some(color(colors.composeBorder)),border_w:1.0,radius:14.0})
+    let width=std.num.min(480.0,v.width()-32.0)
+    let enabled=p.change.enabled
+    let account=for a in s.accounts {if a.id==p.change.owner {break a.email.clone()}}else{""}
+    v.row("tracking",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,style:v.style(ui.Style {overlay:true,bg:.Some(ui.Color.from_rgb(0x08090c,0.58))})}) {mut v =>
+        v.col("review",ui.Box {w:.Fixed(width),h:.Hug,pad:ui.Insets.all(22.0),gap:14.0,style:shell}) {mut v =>
+            v.text("title",if enabled {"Turn on open tracking?"}else{"Turn off open tracking?"},title)
+            v.text_box("account",account,.Fill,.Hug,normal)
+            match p.phase {
+                .Review=>{
+                    v.key(.Escape,ui.Mods {},.Back)
+                    v.key(.Enter,ui.Mods {cmd:true},.Identity(.ConfirmTracking))
+                    v.text_box("scope","This changes the whole account, including messages still waiting to be sent.",.Fill,.Hug,normal)
+                    v.text_box("detail",if enabled {"Inbox Zero adds an invisible image to outgoing mail. Loading it records an open, even when a mail app loads it automatically."}else{"Inbox Zero will stop adding tracking images to outgoing mail. Previously sent messages keep their existing images."},.Fill,.Hug,normal)
+                    v.row("actions",ui.Box {w:.Fill,align:.Center,gap:10.0}) {mut v =>
+                        v.space()
+                        chip(mut v,colors,"cancel","Cancel   Esc",.Back)
+                        chip(mut v,colors,"confirm",if enabled {"Turn on   ⌘ ↵"}else{"Turn off   ⌘ ↵"},.Identity(.ConfirmTracking))
+                    }
+                }
+                .Queued | .Waiting=>v.text("saving","Saving account preference…",normal)
+                .Unknown=>{
+                    v.key(.Escape,ui.Mods {},.Back)
+                    v.text_box("error","Couldn’t confirm the change. Check the account setting before sending.",.Fill,.Hug,normal)
+                    chip(mut v,colors,"close","Close   Esc",.Back)
+                }
+            }
+        }
+    }
+}

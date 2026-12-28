@@ -1,0 +1,75 @@
+namespace bloodmail
+
+test "split pages keep the active tab visible and give adjacent pages distinct targets" {
+    let widths:Vec<f32>=[70.0,80.0,90.0,60.0,80.0]
+    let full=split_page(widths,4,464.0)
+    assert full.start==0 && full.end==5 && !full.paged
+    let first=split_page(widths,0,277.0)
+    assert first.start==0 && first.end==2 && first.paged
+    let second=split_page(widths,first.end,277.0)
+    assert second.start==2 && second.end==4
+    let back=split_page(widths,second.start-1,277.0)
+    assert back.start==0 && back.end==2
+    let last=split_page(widths,4,277.0)
+    assert last.start==4 && last.end==5
+    let oversized=split_page([800.0,70.0],0,260.0)
+    assert oversized.start==0 && oversized.end==1
+    assert split_page([],0,0.0).end==0
+}
+
+@derive(Copy)
+struct SplitPage {start:u64=0,end:u64=0,paged:bool=false}
+
+const TAB_GAP:f32=21.0
+const TAB_CONTROLS:f32=106.0
+
+// Page boundaries depend only on the measured labels and available width.
+// Keyboard and pointer navigation therefore return to the same page.
+fn split_page(widths:Vec<f32>,selected:u64,available:f32)->SplitPage {
+    if widths.is_empty() {return SplitPage {}}
+    let total=0.0
+    for width in widths {total+=width+TAB_GAP}
+    if total-TAB_GAP<=available {return SplitPage {end:widths.len()}}
+    let page=SplitPage {paged:true}
+    let used=0.0
+    for i in 0..widths.len() {
+        if i>page.start && used+widths[i]>available-TAB_CONTROLS {
+            if selected<i {break}
+            page.start=i
+            used=0.0
+        }
+        used+=widths[i]+TAB_GAP
+        page.end=i+1
+    }
+    page
+}
+
+fn split_strip(s:State,mut v:ui.View<Msg>,available:f32,normal:ui.StyleId,muted:ui.StyleId,accent:ui.StyleId) {
+    let face=ui.Font.sized(14.0,0u8)
+    let widths=Vec.with_capacity<f32>(s.splits.len())
+    for i in 0..s.splits.len() {
+        widths.push(v.measure_text(s.splits[i].name,face)+7.0+v.measure_text("${s.counts[i]}",face))
+    }
+    let page=split_page(widths,s.split,available)
+    let colors=palette(s.pane.light)
+    if page.paged {
+        if page.start>0 {tool(mut v,colors,"previousSplits","chevron.left",.Tab(page.start-1))}
+        else {v.spacer("left",.Fixed(32.0),.Fixed(1.0))}
+    }
+    let room=if page.paged {available-TAB_CONTROLS}else{available}
+    v.row("strip",ui.Box {w:.Fill,h:.Fill,gap:TAB_GAP}) {mut v =>
+        for i in page.start..page.end {
+            let label=if s.split==i {normal}else{muted}
+            let width=std.num.min(room,widths[i])
+            v.col("tab$i",ui.Box {w:.Fixed(width),h:.Fill}) {mut v =>
+                v.on_click(.Tab(i))
+                v.row("text",ui.Box {w:.Fill,h:.Fill,align:.Center,gap:7.0}) {mut v =>
+                    v.text_box("name",s.splits[i].name,.Fill,.Fixed(19.0),label)
+                    v.text("n","${s.counts[i]}",muted)
+                }
+                if s.split==i {v.rect("underline",ui.Box {w:.Fill,h:.Fixed(2.0),style:accent})}
+            }
+        }
+    }
+    if page.paged && page.end<s.splits.len() {tool(mut v,colors,"nextSplits","chevron.right",.Tab(page.end))}
+}

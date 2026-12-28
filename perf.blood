@@ -1,0 +1,242 @@
+namespace bloodmail.bench
+
+const FIXTURE_TIME: u64 = 1_800_000_000_000
+
+fn fixture(count: u64) -> bloodmail.State {
+    let mail = bloodmail.Mailbox { owner: "benchmark", items: Vec.with_capacity<bloodmail.Message>(count) }
+    for i in 0..count {
+        let thread = i / 2
+        let sent = i % 2 == 1
+        let archived = thread % 10 == 9
+        let receipt = thread % 50 == 0
+        let user = thread % 137
+        let sender = "Customer $user <customer$user@example.com>"
+        let subject = if receipt { "Receipt for order $thread" } else { "Project $thread weekly status" }
+        let roles = Vec.new<str>()
+        if sent { roles.push("sent") }
+        else if !archived { roles.push("inbox") }
+        let message = bloodmail.Message {
+            id:"msg-$i", thread:"thread-$thread", subject:move subject,
+            sender: if sent { "Me <me@example.com>" } else { sender.clone() },
+            to: if sent { [sender.clone()] } else { ["me@example.com"] },
+            roles:move roles, read:sent || thread%3 != 0, starred:thread%7 == 0,
+            labels: if receipt { ["billing"] } else { ["updates"] }, has_files:receipt,
+            time: FIXTURE_TIME-i*300_000,
+            preview:"Please check the attached information and let me know what you think.",
+            text:"Here is the latest information for project $thread.\n\nPlease review the attached information before Thursday and send me your feedback. I will follow up after our team meeting.\n\nThank you,\nCustomer $user"
+        }
+        mail.items.push(move message)
+    }
+    bloodmail.State {
+        server:bloodmail.Server { account:"benchmark" }, mail:move mail, now:FIXTURE_TIME,
+        accounts:[bloodmail.Account { id:"benchmark", email:"me@example.com" }],
+        splits:[
+            bloodmail.Split { id:"all",name:"All" },
+            bloodmail.Split { id:"unread",name:"Unread",filters:[bloodmail.SplitFilter {kind:"UNREAD"}] },
+            bloodmail.Split { id:"starred",name:"Starred",filters:[bloodmail.SplitFilter {kind:"STARRED"}] },
+            bloodmail.Split { id:"other-inbox",name:"Other" }
+        ]
+    }
+}
+
+fn report(size: u64, operation: str, rows: u64, mut times: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Keep acquisition order for spotting pauses and rechecking the percentiles.
+    std.sys.Stdio.write_out("raw_ns $operation ${std.json.encode(times)}\n")?
+    times.sort()
+    let n=times.len()
+    let p50=times[(n-1)/2]
+    let p95=times[(n*95+99)/100-1]
+    std.sys.Stdio.write_out("messages=$size operation=$operation verified_rows=$rows samples=$n p50_ns=$p50 p95_ns=$p95\n")?
+}
+
+fn run(size: u64, samples: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state=fixture(size)
+    let inbox=Vec.with_capacity<u64>(samples)
+    let search=Vec.with_capacity<u64>(samples)
+    let open=Vec.with_capacity<u64>(samples)
+    let view=ui.View.new<bloodmail.Msg>(512,1240.0,780.0)
+    let expected=size*9/20
+    let results=size/100
+    for iteration in 0..samples+3 {
+        state.search=""
+        let tick = std.perf.now_ns()
+        bloodmail.filter_mail(mut state)
+        let inbox_ns = std.perf.now_ns()-tick
+        if state.visible.threads.len() != expected || state.counts[0] != expected { return false }
+
+        // Includes the actual reader declaration and cached body lookup, excludes GPU presentation.
+        let index=(iteration*997)%expected
+        let before_open=std.perf.now_ns()
+        bloodmail.open_thread(mut state,index)
+        view.begin()
+        bloodmail.draw(state,mut view)
+        let open_ns=std.perf.now_ns()-before_open
+        if state.selected != .Some(index) || state.server.seq != 0 ||
+            state.visible.threads[index].members.len() != 2 || !state.server.error.is_empty() { return false }
+
+        state.search="receipt"
+        let before_search = std.perf.now_ns()
+        bloodmail.filter_mail(mut state)
+        let search_ns = std.perf.now_ns()-before_search
+        if state.visible.threads.len() != results { return false }
+        if iteration >= 3 {
+            inbox.push(inbox_ns)
+            open.push(open_ns)
+            search.push(search_ns)
+        }
+    }
+    let rss = std.perf.peak_rss_bytes() ?? 0
+    std.sys.Stdio.write_out("messages=$size peak_rss_bytes=$rss\n")?
+    report(size,"inbox",expected,mut inbox)?
+    report(size,"cached_reader",2,mut open)?
+    report(size,"search",results,mut search)?
+    true
+}
+
+fn measure_contacts(size:u64,samples:u64)->bool needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let state=fixture(size)
+    state.writing=true
+    let first=Vec.with_capacity<u64>(samples)
+    let next=Vec.with_capacity<u64>(samples)
+    for iteration in 0..samples+3 {
+        state.book=.None
+        state.contacts=.None
+        state.draft.to="c"
+        let start=std.perf.now_ns()
+        bloodmail.suggest_contacts(mut state,.To)
+        let built=std.perf.now_ns()-start
+        let .Some(menu)=state.contacts else {return false}
+        if menu.rows.len()!=6 {return false}
+        state.draft.to="customer12"
+        let again=std.perf.now_ns()
+        bloodmail.suggest_contacts(mut state,.To)
+        let filtered=std.perf.now_ns()-again
+        let .Some(found)=state.contacts else {return false}
+        if found.rows.len()!=6 || found.rows[0].email!="customer12@example.com" {return false}
+        if iteration>=3 {first.push(built);next.push(filtered)}
+    }
+    report(size,"contact_first",6,mut first)?
+    report(size,"contact_filter",6,mut next)?
+    true
+}
+
+fn measure_groups(size:u64,samples:u64)->bool needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let state=fixture(size)
+    state.mail.grouping.groupBySender=true
+    // Use two incoming messages per thread so personal replies do not bypass sender grouping.
+    for i in 0..size {
+        state.mail.items[i].starred=false
+        if i%2==1 {
+            let sender=state.mail.items[i-1].sender.clone()
+            state.mail.items[i].sender=move sender
+            state.mail.items[i].roles=[]
+        }
+    }
+    let times=Vec.with_capacity<u64>(samples)
+    for iteration in 0..samples+3 {
+        let tick=std.perf.now_ns()
+        bloodmail.filter_mail(mut state)
+        let elapsed=std.perf.now_ns()-tick
+        if state.visible.threads.len()!=137 || state.counts[0]!=size*9/20 {return false}
+        let total=0u64
+        for t in state.visible.threads {total+=t.members.len()}
+        if total!=size*9/10 {return false}
+        if iteration>=3 {times.push(elapsed)}
+    }
+    report(size,"sender_groups",137,mut times)?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let size=std.num.parse_u64(std.sys.Env.arg(0) ?? "") ?? 0
+        let samples=std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0
+        if (size!=1000 && size!=10000 && size!=100000) || samples<1 || samples>10000 {
+            std.sys.Stdio.eprintln("Usage: benchmark 1000|10000|100000 samples")
+            return 2u8
+        }
+        if std.sys.Env.arg(2)==.Some("groups") {
+            if !(measure_groups(size,samples) ?? false) {return 1u8}
+            return 0u8
+        }
+        if std.sys.Env.arg(2)==.Some("contacts") {
+            if !(measure_contacts(size,samples) ?? false) {return 1u8}
+            return 0u8
+        }
+        let html_seed=std.sys.Env.arg(2)==.Some("seed-html")
+        let reader_seed=std.sys.Env.arg(2)==.Some("seed-reader")
+        let split_seed=std.sys.Env.arg(2)==.Some("seed-splits")
+        let combined_seed=std.sys.Env.arg(2)==.Some("seed-accounts")
+        let mixed_seed=std.sys.Env.arg(2)==.Some("seed-mixed")
+        let document_seed=mixed_seed || std.sys.Env.arg(2)==.Some("seed-document")
+        if document_seed || combined_seed || split_seed || reader_seed || html_seed || std.sys.Env.arg(2)==.Some("seed") {
+            let state=fixture(size)
+            if split_seed {
+                for name in ["Product feedback","Customer support","Travel receipts","Design reviews","Finance","Newsletters","Follow up","Hiring","Partners","Engineering","Launch checklist"] {
+                    state.splits.push(bloodmail.Split {id:name.clone(),name:name.clone(),filters:[bloodmail.SplitFilter {kind:"UNREAD"}]})
+                }
+            }
+            if reader_seed {
+                for i in 0..72 {
+                    let n=i/2
+                    let source="<h1>Project $n review</h1><p>Body for project $n, message $i.</p>"
+                    for j in 0..(2+n%5) {source.push("<p>Review item $j on the project $n agenda.</p>")}
+                    let blocks=bloodmail.html_blocks(source)
+                    state.mail.items[i].text=bloodmail.blocks_text(blocks)
+                    state.mail.items[i].blocks=move blocks
+                    state.mail.items[i].hydrated=true
+                }
+            }
+            if html_seed {
+                let source="<h1>Order summary</h1><p>Your order is ready for review.</p>"
+                for n in 1..13 {
+                    source.push("<h2>Shipment $n</h2><ol><li>Check the delivery address</li><li>Confirm the quantity</li></ol><p><a href=\"https://example.org/orders/$n\">Review shipment $n</a></p>")
+                }
+                let blocks=bloodmail.html_blocks(source)
+                if blocks.len()!=50 {return 1u8}
+                state.mail.items[0].text=bloodmail.blocks_text(blocks)
+                state.mail.items[0].blocks=move blocks
+                state.mail.items[0].hydrated=true
+            }
+            let srv=bloodmail.configure()
+            if srv.url!="http://localhost:1" || srv.cookie!="better-auth.session_token=synthetic-benchmark" { return 2u8 }
+            if combined_seed {
+                state.accounts.push(bloodmail.Account {id:"studio",email:"team@studio.example.com"})
+                srv.account="studio"
+                state.mail.owner=srv.account.clone()
+                let secondary:Vec<bloodmail.Account> = [state.accounts[1].clone(),state.accounts[0].clone()]
+                if !bloodmail.save_cache(srv,secondary,state.mail,state.splits,state.labels,[],state.sending) {return 1u8}
+                state.mail.owner="benchmark"
+            }
+            srv.account="benchmark"
+            let drafts=Vec.new<bloodmail.Draft>()
+            if document_seed {
+                let file=bloodmail.DraftFile {id:"one",filename:"Cover.png",size:12480,providerAttachmentId:.Some("provider"),disposition:"inline",contentId:.Some("Cover@example.com"),mimeType:"image/png"}
+                let draft=bloodmail.Draft {id:"document",messageId:"message",subject:"Launch review",to:"design@example.com"}
+                if std.sys.Env.arg(3) is .Some(path) {
+                    let bytes=bloodmail.read_attachment(path,true) ?? return 1u8
+                    if bloodmail.inline_mime(bytes.view_of())!=.Some("image/png") {return 1u8}
+                    file.size=bytes.view_of().len
+                    let source="data:image/png;base64,${std.enc.base64_str(bytes.view_of(),.Standard)}"
+                    draft.cached_images.push(bloodmail.CachedDraftImage {owner:"benchmark",message:"message",file:file.clone(),source})
+                }
+                draft.attachments.push(move file)
+                let content=if mixed_seed {
+                    "<b>Launch review</b><br>Read the <a href='https://example.com/brief'>design brief</a>.<ul><li><p>Confirm the venue</p></li><li><p>Check the guest list</p></li></ul><i>See you Friday</i>.<br>Alex"
+                }else{
+                    "<b>Launch review</b><br>Read the <a href='https://example.com/brief'>design brief</a> before <i>Friday</i>."
+                }
+                bloodmail.restore_identity(mut draft,bloodmail.IdentityBook {},"","<HTML><BODY>$content<BR /><IMG SRC='CID:Cover@example.com' /></BODY></HTML>")
+                if draft.sync is .Unsupported {return 1u8}
+                drafts.push(move draft)
+            }
+            if bloodmail.save_cache(srv,state.accounts,state.mail,state.splits,state.labels,drafts,state.sending) { return 0u8 }
+            return 1u8
+        }
+        if !(run(size,samples) ?? false) {
+            std.sys.Stdio.eprintln("Benchmark failed correctness checks")
+            return 1u8
+        }
+        0u8
+    }
+}

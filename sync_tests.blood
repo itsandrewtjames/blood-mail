@@ -1,0 +1,468 @@
+namespace bloodmail
+
+fn split_fixture() -> Mailbox {
+    let m = Message {
+        id: "m1", thread: "thread1", subject: "Invoice", sender: "Dana <dana@example.com>", preview: "",
+        roles: ["inbox"], read: true, starred: true, time: 1, labels: ["billing"], categories: ["CATEGORY_UPDATES"],
+        cc: ["Anna <anna@example.org>"], section: "focused"
+    }
+    Mailbox { items: [
+        m.clone(),
+        Message { id:"m2", read:false, starred:false, sender:"Alex <alex@other.org>", ..m.clone() },
+        Message { id:"m3", thread:"thread2", starred:false, section:"other", ..m.clone() },
+        Message { id:"m4", thread:"thread2", roles:["sent"], read:false, ..m.clone() }
+    ] }
+}
+
+test "configured tabs preserve order, exclusions, provider and default" {
+    let settings = std.json.decode<SplitSettings>(r#"{"layout":"compact","defaultSplitId":"u","splits":[{"id":"a","name":"All","filters":[],"matchAll":true,"hideFromAll":false},{"id":"u","name":"Unread","filters":[{"kind":"UNREAD","value":null}],"matchAll":true,"hideFromAll":true}]}"#)?
+    let gmail = split_tabs(settings.clone(),true)
+    let outlook = split_tabs(move settings,false)
+    assert gmail.len() == 3
+    assert preferred_split(gmail) == 1
+    assert outlook.len() == 2
+    let m = split_fixture()
+    let visible = select_threads(m.items,"inbox","",["thread1","thread2"])
+    assert split_count(visible,m,gmail,0,0) == 1
+    assert split_count(visible,m,gmail,1,0) == 1
+    assert split_count(visible,m,gmail,2,0) == 1
+    assert split_count(visible,m,outlook,0,0) == 2
+    apply_split(mut visible,m,gmail,2,["thread1","thread2"],0)
+    assert visible.threads.len() == 1
+    assert visible.threads[0].id == "thread2"
+    assert visible.targets.len() == 2
+    assert visible.targets[0] == 2
+}
+test "a split conjunction cannot match across different members of a thread" {
+    let mail = split_fixture()
+    let visible = select_threads(mail.items,"inbox","",[])
+    let tab = Split { id:"work", name:"Work", filters: [
+        SplitFilter { kind:"UNREAD" }, SplitFilter { kind:"STARRED" }
+    ] }
+    assert !matches_split(visible.threads[0],mail,tab,0)
+    tab.matchAll = false
+    assert matches_split(visible.threads[0],mail,tab,0)
+    assert !matches_split(visible.threads[1],mail,tab,0)
+}
+test "split filters match sender domain, Cc, labels, category, Outlook focus and exact age" {
+    let mail = split_fixture()
+    let m = mail.items[0]
+    assert split_condition(m,SplitFilter { kind:"TO", value:.Some("Anna@EXAMPLE.org") },0)
+    assert split_condition(m,SplitFilter { kind:"FROM", value:.Some("@EXAMPLE.COM") },0)
+    assert !split_condition(m,SplitFilter { kind:"FROM", value:.Some("@ample.com") },0)
+    assert split_condition(m,SplitFilter { kind:"LABEL", value:.Some("billing") },0)
+    assert split_condition(m,SplitFilter { kind:"CATEGORY", value:.Some("focused") },0)
+    assert split_condition(m,SplitFilter { kind:"CATEGORY", value:.Some("CATEGORY_UPDATES") },0)
+    let age = SplitFilter { kind:"OLDER_THAN", value:.Some("1w") }
+    assert !split_condition(m,age,604800001)
+    assert split_condition(m,age,604800002)
+}
+
+fn delta_server() -> Server {
+    Server { account: "a", url: "http://localhost:3000", cookie:"session=demo" }
+}
+
+fn delta_fixture() -> Mailbox {
+    let mail = split_fixture()
+    mail.owner = "a"
+    mail.positions.push(Position { streamId:"inbox", generation:"desktop", checkpoint:.Some("c1") })
+    move mail
+}
+
+fn delta_result(patches: str) -> str {
+    let pos = r#"{"streamId":"inbox","generation":"desktop","checkpoint":"c1"}"#
+    let next = r#"{"streamId":"inbox","generation":"desktop","checkpoint":"c2"}"#
+    "{\"requestId\":\"delta-0\",\"status\":\"page\",\"page\":{\"requestId\":\"delta-0\",\"session\":{\"accountId\":\"a\",\"generation\":\"desktop\"},\"from\":$pos,\"to\":$next,\"changes\":[$patches],\"roundComplete\":true}}"
+}
+
+test "an external insert and deletion commit with the checkpoint and update the split" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        let patches = r#"{"kind":"message_patch","key":{"accountId":"a","messageId":"new"},"reference":{"conversationId":"new-thread"},"fields":{"roles":["inbox"],"from":"Nina <nina@example.org>","subject":"New","receivedAtMs":200,"to":[],"cc":[],"labelIds":["billing"],"categoryIds":[]}},{"kind":"message_deleted","key":{"accountId":"a","messageId":"m2"}}"#
+        let result = delta_result(patches)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/changes/batch",200,"{\"results\":[$result]}")
+        assert sync_mail(mut server,mut mail)
+        assert mail.positions[0].checkpoint == .Some("c2")
+        assert mail.items.len() == 4
+        assert mail.items[0].subject == "New"
+        let view = select_threads(mail.items,"inbox","",[])
+        let tabs: Vec<Split> = [Split { id:"u", name:"Unread", filters:[SplitFilter { kind:"UNREAD" }] }]
+        apply_split(mut view,mail,tabs,0,[],0)
+        assert view.threads.len() == 1
+        assert view.threads[0].id == "new-thread"
+    }
+}
+
+test "a paused folder leaves all earlier updates and cursors untouched" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        mail.positions.push(Position { streamId:"sent", generation:"desktop", checkpoint:.Some("s1") })
+        let result = delta_result(r#"{"kind":"message_deleted","key":{"accountId":"a","messageId":"m1"}}"#)
+        let pause = r#"{"status":"paused","requestId":"delta-1","reason":"throttled","retryAfterMs":4500}"#
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/changes/batch",200,"{\"results\":[$result,$pause]}")
+        assert !sync_mail(mut server,mut mail)
+        assert server.error.contains("5s")
+        assert mail.positions[0].checkpoint == .Some("c1")
+        assert mail.items.len() == 4
+        assert !mail.items[0].removed
+    }
+}
+
+test "expired delta re-enumerates the folder and retires stale messages" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/changes/batch",200,r#"{"results":[{"status":"reset_required","requestId":"delta-0","scopeId":"inbox"}]}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/scopes",200,r#"{"scopes":[{"kind":"folder","id":"inbox","folderId":"inbox"}],"nextPage":null}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/bootstrap",200,r#"{"enumerationToken":"start","bootstrapId":"retry"}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/enumeration",200,r#"{"changes":[],"nextPage":null,"catchUpFrom":{"streamId":"inbox","generation":"desktop","checkpoint":"fresh"}}"#)
+        assert sync_mail(mut server,mut mail)
+        assert mail.items.is_empty()
+        assert mail.positions[0].checkpoint == .Some("fresh")
+        assert mail.owner == server.account
+    }
+}
+
+test "a stale delta or an account change cannot cross account boundaries" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = delta_fixture()
+        let result = delta_result("").replace("c1","bad")
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/changes/batch",200,"{\"results\":[$result]}")
+        assert !sync_mail(mut server,mut mail)
+        assert server.error.contains("checkpoint")
+        assert mail.positions[0].checkpoint == .Some("c1")
+        server.error = ""
+        server.account = "newAccount"
+        assert !sync_mail(mut server,mut mail)
+        assert mail.items.is_empty()
+        assert mail.positions.is_empty()
+    }
+}
+
+test "Gmail's default enumeration is supplemented with trash or spam only once" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = delta_server()
+        let mail = Mailbox {}
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/scopes",200,r#"{"scopes":[{"kind":"account","id":"primary","folderId":null}],"nextPage":null}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/bootstrap",200,r#"{"enumerationToken":"start","bootstrapId":"fresh"}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/enumeration",200,r#"{"changes":[],"nextPage":null,"catchUpFrom":{"streamId":"primary","generation":"desktop","checkpoint":"fresh"}}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/search",200,r#"{"matches":[{"accountId":"a","messageId":"junk"}],"nextPage":null}"#)
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,r#"{"changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"junk"},"reference":{"conversationId":"ads"},"fields":{"roles":["spam"],"from":"Tester","subject":"Deal","receivedAtMs":10,"to":[],"cc":[],"labelIds":[],"categoryIds":[]}}],"bodies":[{"key":{"accountId":"a","messageId":"junk"},"text":"Promo"}]}"#)
+        assert sync_mail(mut server,mut mail)
+        assert mail.items.len() == 1
+        assert mail.items[0].text == "Promo"
+        assert select_threads(mail.items,"inbox","",[]).threads.is_empty()
+        assert select_threads(mail.items,"spam","",[]).threads.len() == 1
+        assert server.seq == 6
+    }
+}
+
+test "a late old-folder removal cannot discard an Outlook move or its cached body" {
+    let mail = delta_fixture()
+    mail.items[0].scope = "inbox"
+    mail.items[0].text = "Stored message"
+    let moved = r#"{"changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"m1"},"reference":{"conversationId":"thread1"},"fields":{"folderId":"archive","roles":[],"read":true,"subject":"Invoice","receivedAtMs":1,"to":[],"cc":[],"labelIds":[],"categoryIds":[]}}]}"#
+    let left = r#"{"changes":[{"kind":"removed_from_scope","key":{"accountId":"a","messageId":"m1"},"scopeId":"inbox"}]}"#
+    let delta = Delta {}
+    assert stage_page(mut delta,mail,std.json.Cursor.new(moved),"a")?
+    assert stage_page(mut delta,mail,std.json.Cursor.new(left),"a")?
+    assert delta.updates.items.len() == 1
+    assert mail.items[0].scope == "inbox"
+    commit_delta(mut mail,move delta)
+    assert mail.items.len() == 4
+    assert mail.items[0].scope == "archive"
+    assert mail.items[0].text == "Stored message"
+}
+
+test "an empty provider page advances the cursor without building a message index" {
+    let mail = delta_fixture()
+    let delta = Delta {}
+    let result = delta_result("")
+    let position = mail.positions[0].clone()
+    let step = read_delta(mut delta,mail,std.json.Cursor.new(result),"a",mut position,"delta-0")?
+    assert step is .Done
+    assert delta.original.is_empty()
+    assert delta.updates.items.is_empty()
+    assert position.checkpoint == .Some("c2")
+}
+
+test "Gmail spam readback moves a conversation even when history omits the label change" {
+    provide {http.Client.Stub(.empty())} {
+        let mail=delta_fixture()
+        let server=delta_server()
+        mail.positions[0].streamId="primary"
+        let patch=r#"{"changes":[{"kind":"message_patch","key":{"accountId":"a","messageId":"m3"},"reference":{"conversationId":"thread2"},"fields":{"roles":["inbox","spam"],"from":"June","subject":"Proofs","read":false,"receivedAtMs":200,"to":[],"cc":[],"labelIds":["SPAM"],"categoryIds":[]}}]}"#
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,patch)
+        assert readback_spam(mut server,mut mail,["m3"])
+        let spam=select_threads(mail.items,"spam","",[])
+        assert spam.threads.len()==1
+        assert spam.unread==1
+        assert search_local(mail,"in:inbox",[]).unread==1
+        assert select_threads(mail.items,"inbox","",[]).threads.len()==1
+        assert mail.positions[0].checkpoint==.Some("c1")
+    }
+}
+
+test "timeout and throttling preserve the checkpoint for a successful retry" {
+    let server=delta_server()
+    let mail=delta_fixture()
+    let route="/api/mail/v1/accounts/a/changes/batch"
+    let snapshot=std.json.encode(mail)
+    provide {http.Client.Stub(.empty())} {
+        http.ClientStubCtrl.on_error(.Post,.Exact {path:route.clone()},.Timeout {phase:.Connect})
+        assert !sync_mail(mut server,mut mail)
+        assert !server.error.is_empty() && http.ClientStubCtrl.request_count()==1
+        assert std.json.encode(mail)==snapshot
+    }
+    server.error=""
+    provide {http.Client.Stub(.empty())} {
+        http.ClientStubCtrl.on_post(route,200,r#"{"results":[{"requestId":"delta-0","status":"paused","reason":"throttled","retryAfterMs":4500}]}"#)
+        assert !sync_mail(mut server,mut mail)
+        assert server.error.contains("5s") && http.ClientStubCtrl.request_count()==1
+        assert std.json.encode(mail)==snapshot
+    }
+    server.error=""
+    provide {http.Client.Stub(.empty())} {
+        let result=delta_result(r#"{"kind":"message_deleted","key":{"accountId":"a","messageId":"m2"}}"#)
+        http.ClientStubCtrl.on_post(route,200,"{\"results\":[$result]}")
+        assert sync_mail(mut server,mut mail)
+        assert mail.items.len()==3 && mail.positions[0].checkpoint==.Some("c2")
+        for m in mail.items {assert m.id!="m2"}
+    }
+}
+
+fn poll_fixture(s:State)->PollResult {
+    let mail=s.mail.clone()
+    mail.items[0].subject="Incoming update"
+    mail.positions[0].checkpoint=.Some("c2")
+    PollResult {owner:"a",base:0,sequence:1,mail:.Some(move mail),error:""}
+}
+
+test "periodic sync cannot replace edits after an account round trip or a newer read" {
+    let s=State {server:delta_server(),mail:delta_fixture()}
+    let phase=poll_transition(.Idle,.Start)
+    let old=poll_fixture(s)
+    phase=poll_transition(phase,.Invalidate)
+    s.server.account="b"
+    phase=poll_transition(phase,.Invalidate)
+    s.server.account="a"
+    assert poll_transition(phase,.Start) is .Discard
+    assert !apply_poll(mut s,phase,move old,20)
+    assert s.mail.positions[0].checkpoint==.Some("c1")
+    phase=poll_transition(poll_transition(phase,.Finish),.Start)
+    let snapshot=poll_fixture(s)
+    s.server.seq+=1
+    assert !apply_poll(mut s,phase,move snapshot,30)
+    assert s.mail.positions[0].checkpoint==.Some("c1")
+}
+
+test "periodic sync keeps the navigated thread and rejects a late failure while composing" {
+    let s=State {server:delta_server(),mail:delta_fixture(),cached:true}
+    filter_mail(mut s)
+    let reply=poll_fixture(s)
+    let phase=poll_transition(.Reading,.Navigate)
+    s.cursor=1
+    let anchor=list_anchor(s)
+    assert apply_poll(mut s,phase,move reply,50)
+    assert list_anchor(s).current==anchor.current && s.mail.positions[0].checkpoint==.Some("c2")
+    s.writing=true
+    let failure=PollResult {owner:"a",base:1,sequence:2,mail:.None,error:"Timeout"}
+    assert !apply_poll(mut s,.Reading,move failure,60)
+    assert !s.offline && s.server.error.is_empty()
+}
+
+test "manual refresh supersedes periodic reads and coalesces repeated requests" {
+    let s=State {server:delta_server(),mail:delta_fixture(),cached:true}
+    let phase=poll_transition(.Reading,.Request)
+    assert poll_transition(phase,.Request) is .Replace
+    assert !apply_poll(mut s,phase,poll_fixture(s),10)
+    phase=poll_transition(phase,.Finish)
+    assert phase is .Queued && poll_transition(phase,.Invalidate) is .Idle
+    phase=poll_transition(phase,.Start)
+    assert phase is .Manual && poll_transition(phase,.Request) is .Manual
+    let reply=poll_fixture(s)
+    reply.settings=.Some(PollSettings {scope:PollScope {splits:[Split {id:"all",name:"All"}],split:0},
+        accounts:[Account {id:"a",email:"a@example.test"}],labels:[],notice:"Updated"})
+    assert apply_poll(mut s,poll_transition(phase,.Navigate),move reply,20)
+    assert s.mail.positions[0].checkpoint==.Some("c2") && s.accounts.len()==1 && s.splits.len()==1 && s.notice=="Updated"
+    let failure=PollResult {owner:"a",base:1,sequence:2,mail:.None,error:"Timeout"}
+    assert !apply_poll(mut s,poll_transition(phase,.Invalidate),failure.clone(),30)
+    assert !s.offline
+    assert apply_poll(mut s,.Manual,move failure,40)
+    assert s.offline && s.accounts.len()==1 && s.mail.positions[0].checkpoint==.Some("c2")
+}
+
+test "receipt requires the same presented reader and skips missing bodies" {
+    let s=State {server:delta_server(),mail:split_fixture()}
+    s.mail.owner="a"
+    filter_mail(mut s)
+    let i=0u64
+    for j in 0..s.visible.threads.len() {if s.visible.threads[j].id=="thread1" {i=j}}
+    s.selected=.Some(i)
+    assert reader_target(s,i).is_none()
+    s.mail.items[1].text="Loaded"
+    s.read_after_frame=reader_target(s,i)
+    assert s.read_after_frame.is_some()
+    s.selected=.None
+    assert shown_reader(mut s).is_none()
+    s.selected=.Some(i)
+    s.read_after_frame=reader_target(s,i)
+    let .Some(target)=shown_reader(mut s) else {assert false;return}
+    assert target.ids.len()==1 && target.ids[0]=="m2" && shown_reader(mut s).is_none()
+    let phase=receipt_transition(.Idle,.Sent(target.clone()))
+    let wrong=target.clone()
+    wrong.owner="b"
+    assert receipt_transition(phase,.Done(wrong.clone())) is .Sending(_)
+    assert receipt_transition(phase,.Done(target.clone())) is .Idle
+    assert !confirm_read(mut s,ReadReply {target:move wrong,error:""})
+    assert !confirm_read(mut s,ReadReply {target:target.clone(),error:"timeout"})
+    assert !s.mail.items[1].read && !receipt_input(.Change("unread"))
+    assert receipt_input(.Commands) && receipt_input(.CommandQuery("switch"))
+    assert !receipt_input(.RunChoice(0)) && !receipt_input(.Account("b"))
+    let j=if i==0 {1u64}else{0u64}
+    s.selected=.Some(j)
+    assert confirm_read(mut s,ReadReply {target:target.clone(),error:""})
+    assert s.mail.items[1].read && !s.mail.items[3].read && s.selected==.Some(j)
+}
+
+test "a delayed body cannot mark a reopened conversation read or replace newer flags" {
+    let s=State {server:delta_server(),mail:split_fixture()}
+    s.mail.owner="a"
+    s.mail.items[0].text="Cached"
+    filter_mail(mut s)
+    let i=for j in 0..s.visible.threads.len() {if s.visible.threads[j].id=="thread1" {break j}}else{99u64}
+    open_thread(mut s,i,true)
+    assert s.reader_load is .Queued(true) && s.read_after_frame.is_none()
+    let .Some(job)=reader_job(s) else {assert false;return}
+    let result=job.clone()
+    assert result.mail.items.len()==1 && result.mail.items[0].id=="m2"
+    provide {http.Client.Stub(.empty())} {
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,r#"{"bodies":[{"key":{"accountId":"a","messageId":"m2"},"text":"Full message"}]}"#)
+        fetch_reader(mut result)
+        assert http.ClientStubCtrl.request_count()==1 && result.server.error.is_empty()
+    }
+    s.reader_load=.Loading("a","thread1",true)
+    dismiss_view(mut s)
+    open_thread(mut s,i,true)
+    assert !accept_reader(mut s,result.clone())
+    assert s.mail.items[1].text.is_empty() && s.read_after_frame.is_none()
+    s.reader_load=.Loading("a","thread1",true)
+    s.mail.items[1].starred=true
+    assert accept_reader(mut s,move result)
+    assert s.mail.items[1].starred && !s.mail.items[1].read && s.mail.items[1].text=="Full message"
+    assert shown_reader(mut s).is_some()
+    open_thread(mut s,i)
+    assert !loading_reader(s) && s.read_after_frame.is_none()
+}
+
+test "a foreign body fails the load without exposing partial content or acknowledging the thread" {
+    let s=State {server:delta_server(),mail:split_fixture()}
+    s.mail.owner="a"
+    filter_mail(mut s)
+    let i=for j in 0..s.visible.threads.len() {if s.visible.threads[j].id=="thread1" {break j}}else{99u64}
+    open_thread(mut s,i,true)
+    let .Some(job)=reader_job(s) else {assert false;return}
+    let result=job.clone()
+    s.reader_load=.Loading("a","thread1",true)
+    provide {http.Client.Stub(.empty())} {
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/hydration",200,r#"{"bodies":[{"key":{"accountId":"a","messageId":"m1"},"text":"Valid"},{"key":{"accountId":"b","messageId":"m2"},"text":"Foreign"}]}"#)
+        fetch_reader(mut result)
+    }
+    assert accept_reader(mut s,move result)
+    assert s.reader_load is .Failed && s.read_after_frame.is_none()
+    assert s.mail.items[0].text.is_empty() && s.mail.items[1].text.is_empty()
+    open_thread(mut s,i,true)
+    assert s.reader_load is .Queued(true)
+}
+
+test "a later inbox member retains the whole selected thread in first appearance order" {
+    let mail=split_fixture()
+    mail.items[0].roles=["sent"]
+    mail.items[1].thread="other"
+    mail.items[2].thread="thread1"
+    mail.items[3].roles=["trash"]
+    let p=select_threads(mail.items,"inbox","",["thread1"])
+    assert p.threads.len()==2 && p.threads[0].id=="thread1"
+    assert p.threads[0].members==[0,2] && p.targets==[0,2]
+    assert p.threads[1].id=="other" && p.threads[1].members==[1]
+}
+
+test "filtered rows retain first-seen order, complete membership and the right draft" {
+    let mail=split_fixture()
+    mail.items[0].roles=["sent"]
+    mail.items[1].roles=["sent"]
+    mail.items[2].roles=["sent"]
+    let last=mail.items[3].clone()
+    mail.items.push(Message {id:"next",thread:"next",roles:["inbox"],..last.clone()})
+    mail.items.push(Message {id:"later",roles:["inbox"],..last.clone()})
+    mail.items.push(Message {id:"reply",roles:["draft"],..last.clone()})
+    mail.items.push(Message {id:"hidden",thread:"thread1",roles:["draft"],..last.clone()})
+    let result=select_threads(mail.items,"inbox","",["thread2"])
+    assert result.threads.len()==2
+    assert result.threads[0].id=="thread2" && result.threads[0].members==[2u64,3u64,5u64]
+    assert result.threads[0].drafts==[6u64] && result.targets==[2u64,3u64,5u64]
+    assert result.threads[1].id=="next" && result.threads[1].drafts.is_empty()
+}
+
+test "grouped list offsets agree with the header height in compact and expanded views" {
+    let mail=split_fixture()
+    let now=1735862400000u64
+    mail.items[0].time=now-2*86400000
+    mail.items[2].time=now-6*86400000
+    let rows=select_threads(mail.items,"inbox","",[])
+    for expanded in [false,true] {
+        let stride=row_height(expanded)+1
+        let layout=compute_rows(time.TimeZone.utc(),mail,rows,expanded,now)
+        assert layout.total==42+2*stride
+        assert first_visible(layout,(42+stride).to_f32())==1
+        assert compute_rows(time.TimeZone.utc(),mail,rows,expanded,now+86400000).total==84+2*stride
+    }
+}
+
+test "periodic read behind a detached saved draft preserves the editor and rejects concurrent changes" {
+    let s=State {server:delta_server(),mail:delta_fixture(),cached:true,writing:true,detached:true,
+        draft:Draft {session:"original",body:"Still here",sync:.Saved}}
+    filter_mail(mut s)
+    assert !poll_list(s)
+    assert periodic_list(s)
+    let before=std.json.encode(s.draft)
+    let reply=poll_fixture(s)
+    assert !apply_poll(mut s,.Manual,reply.clone(),12)
+    assert !apply_poll(mut s,.Connecting,reply.clone(),12)
+    let failed=PollResult {owner:"a",base:0,sequence:1,mail:.None,error:"Timeout"}
+    assert !apply_poll(mut s,.Reading,move failed,13)
+    assert !s.offline && s.server.error.is_empty()
+    for sync in [DraftSync.Edited(1),DraftSync.Saving(2),DraftSync.Changed(2,3),DraftSync.Conflict,DraftSync.Review] {
+        s.draft.sync=sync
+        assert !periodic_list(s)
+        assert !apply_poll(mut s,.Reading,reply.clone(),14)
+    }
+    s.draft.sync=.Saved
+    assert !apply_poll(mut s,poll_transition(.Reading,.Invalidate),reply.clone(),15)
+    s.detached=false
+    assert !apply_poll(mut s,.Reading,reply.clone(),16)
+    s.detached=true
+    s.sending.status="accepted"
+    assert !apply_poll(mut s,.Reading,reply.clone(),17)
+    s.sending.status=""
+    assert apply_poll(mut s,.Reading,move reply,18)
+    assert s.mail.items[0].subject=="Incoming update"
+    assert s.mail.positions[0].checkpoint==.Some("c2")
+    assert s.writing && s.detached && std.json.encode(s.draft)==before
+}
+
+test "equal delivery times use conversation ID order across sync pages" {
+    let mail=Mailbox {}
+    let fixture=split_fixture()
+    let later=fixture.items[2].clone()
+    later.time=fixture.items[0].time
+    mail.items.push(move later)
+    let delta=Delta {}
+    delta.updates.items.push(fixture.items[0].clone())
+    commit_delta(mut mail,move delta)
+    assert mail.items[0].thread=="thread1"
+    assert mail.items[1].thread=="thread2"
+}

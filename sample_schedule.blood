@@ -1,0 +1,119 @@
+namespace bloodmail
+
+enum SamplePhase { Pending(Draft,u64,Option<u64>), Waiting(str,str,str,u64,u64) }
+struct SampleJob {id:str,phase:SamplePhase}
+@derive(Copy)
+enum SampleEvent { Tick, CancelSend, CancelReminder }
+@derive(Copy)
+enum SampleEffect { Keep, Restore, Deliver, Clear, Remind }
+
+fn sample_transition(phase:SamplePhase,event:SampleEvent,now:u64)->SampleEffect {
+    match phase {
+        .Pending(_,due,_)=>{
+            if now>=due {return .Deliver}
+            if event is .CancelSend {.Restore}else{.Keep}
+        }
+        .Waiting(_,_,_,_,due)=>{
+            if now>=due {return .Remind}
+            if event is .CancelReminder {.Clear}else{.Keep}
+        }
+    }
+}
+
+fn sample_time(at:u64)->str {
+    std.time.format_rfc3339(std.time.Timestamp {ns:at.to_i64()*1000000})
+}
+
+fn sample_scheduled(s:State)->Vec<Scheduled> {
+    let rows=Vec.new<Scheduled>()
+    let .Some(box)=s.sample else {return []}
+    for job in box.jobs {
+        match job.phase {
+            .Pending(d,at,reminder)=>rows.push(Scheduled {
+                id:job.id.clone(),subject:d.subject.clone(),to:d.to.clone(),sendAt:sample_time(at),status:"PENDING",
+                remindAt:if reminder is .Some(due) {sample_time(due)}else{""}
+            })
+            .Waiting(_,subject,to,sent,due)=>rows.push(Scheduled {
+                id:job.id.clone(),subject:subject.clone(),to:to.clone(),sendAt:sample_time(sent),sentAt:sample_time(sent),
+                status:"SENT",reminderStatus:"PENDING",remindAt:sample_time(due)
+            })
+        }
+    }
+    move rows
+}
+
+fn sample_schedule(mut s:State,id:str,now:u64,due:u64,reminder:Option<u64>)->bool {
+    if !sample_active(s) || !s.writing || id.is_empty() || s.sending.status=="accepted" {return false}
+    if due<=now || recipients(s.draft.to).is_empty() {return action_failed(mut s.server,"Choose a future time and a recipient")}
+    if reminder is .Some(at) && at<=due {return action_failed(mut s.server,"Choose a reminder after delivery")}
+    let box=s.sample.clone() ?? return false
+    for job in box.jobs {if job.id==id {return false}}
+    let d=std.mem.replace(mut s.draft,Draft {})
+    let old=d.id.clone()
+    if old.is_empty() {d.id=id.clone()}
+    else {
+        box.drafts.retain {item=>item.id!=old}
+        s.mail.items.retain {m=>m.id!=old || !m.roles.contains("draft")}
+    }
+    box.jobs.push(SampleJob {id:id.clone(),phase:.Pending(move d,due,reminder)})
+    s.sample=.Some(move box)
+    s.writing=false
+    filter_mail(mut s)
+    s.panel=.Scheduled(sample_scheduled(s))
+    s.notice="Scheduled in demo"
+    true
+}
+
+fn sample_step(mut s:State,id:str,event:SampleEvent,now:u64)->bool {
+    if !sample_active(s) {return false}
+    let box=s.sample.clone() ?? return false
+    let i=for i in 0..box.jobs.len() {if box.jobs[i].id==id {break i}}else{return false}
+    let job=box.jobs.remove(i) ?? return false
+    let effect=sample_transition(job.phase,event,now)
+    if effect is .Keep {return false}
+    if job.phase is .Pending(d,_,reminder) {
+        if effect is .Restore {
+            s.sample=.Some(move box)
+            store_sample_draft(mut s,d.clone(),now)
+            s.notice="Cancelled and restored to Drafts"
+        } else {
+            let thread=d.threadId.clone() ?? id.clone()
+            if reminder is .Some(at) {
+                box.jobs.push(SampleJob {id:id.clone(),phase:.Waiting(thread.clone(),d.subject.clone(),d.to.clone(),now,at)})
+            }
+            s.sample=.Some(move box)
+            let m=sample_message(Message {
+                id:id.clone(),thread:move thread,sender:s.accounts[0].email.clone(),subject:d.subject.clone(),
+                files:sample_parts(d),has_files:!d.attachments.is_empty(),preview:"",roles:["sent"],time:now,read:true,starred:false,hydrated:true,
+                to:recipients(d.to),cc:recipients(d.cc),bcc:recipients(d.bcc)
+            },"",signed_html(d))
+            sample_publish(mut s,move m,"")
+            s.notice="Scheduled message added to demo Sent"
+        }
+    } else if job.phase is .Waiting(thread,_,_,sent,_) {
+        s.sample=.Some(move box)
+        s.notice="Reminder cancelled"
+        if effect is .Remind {
+            let replied=for m in s.mail.items {
+                if m.thread==thread && m.time>sent && !m.roles.contains("sent") && !m.roles.contains("draft") {break true}
+            }else{false}
+            if !replied {
+                for m in mut s.mail.items {if m.id==id && !m.roles.contains("inbox") {m.roles.push("inbox")}}
+                let anchor=list_anchor(s)
+                filter_mail(mut s)
+                restore_anchor(mut s,anchor)
+                s.notice="Follow up in demo Inbox"
+            } else {s.notice="Reply received"}
+        }
+    }
+    if s.panel is .Scheduled(_) {s.panel=.Scheduled(sample_scheduled(s))}
+    true
+}
+
+fn sample_tick(mut s:State,now:u64)->bool {
+    let .Some(box)=s.sample else {return false}
+    let id=for job in box.jobs {
+        if !(sample_transition(job.phase,.Tick,now) is .Keep) {break job.id.clone()}
+    }else{return false}
+    sample_step(mut s,id,.Tick,now)
+}

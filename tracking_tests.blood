@@ -1,0 +1,63 @@
+namespace bloodmail
+
+fn tracking_fixture()->State {
+    let s=State {server:Server {account:"a"},writing:true,now:500}
+    s.accounts=[Account {id:"a",email:"me@example.com"}]
+    s.mail.owner="a"
+    s.mail.identity=IdentityBook {owner:"a",loaded:450,tracking:.Some(false)}
+    s.draft.body="Keep this text"
+    s
+}
+
+test "an account change or stale preference cancels the review before any write" {
+    let s=tracking_fixture()
+    review_tracking(mut s,true)
+    assert s.panel is .Tracking(_)
+    s.server.account="b"
+    confirm_tracking(mut s)
+    assert s.panel is .Mail && s.mail.identity.tracking==.Some(false)
+    s.server.account="a"
+    review_tracking(mut s,true)
+    s.mail.identity.tracking=.Some(true)
+    confirm_tracking(mut s)
+    assert s.panel is .Mail
+    s.offline=true
+    review_tracking(mut s,false)
+    assert s.panel is .Mail
+}
+
+test "open tracking requires an exact receipt, and never edits or sends the draft" {
+    let s=tracking_fixture()
+    review_tracking(mut s,true)
+    confirm_tracking(mut s)
+    let .Tracking(p)=s.panel.clone() else {assert false;return}
+    assert p.phase is .Queued
+    assert !tracking_matches(r#"{"id":"b","sentMessageOpenTrackingEnabled":true}"#,p.change)
+    assert !tracking_matches(r#"{"id":"a","sentMessageOpenTrackingEnabled":false}"#,p.change)
+    assert !tracking_matches("{}",p.change)
+    assert tracking_matches(r#"{"id":"a","sentMessageOpenTrackingEnabled":true}"#,p.change)
+    assert !finish_tracking(mut s,p.change,true)
+    s.panel=.Tracking(TrackingPanel {change:p.change.clone(),phase:.Waiting})
+    assert finish_tracking(mut s,p.change,true)
+    assert !finish_tracking(mut s,p.change,false)
+    assert s.mail.identity.tracking==.Some(true) && s.panel is .Commands(_)
+    assert s.writing && s.draft.body=="Keep this text" && s.sending.status.is_empty()
+}
+
+test "a failed or late preference write never asserts a setting for a different account" {
+    let s=tracking_fixture()
+    review_tracking(mut s,true)
+    let .Tracking(first)=s.panel.clone() else {assert false;return}
+    review_tracking(mut s,true)
+    let .Tracking(second)=s.panel.clone() else {assert false;return}
+    s.panel=.Tracking(TrackingPanel {change:second.change.clone(),phase:.Waiting})
+    assert !finish_tracking(mut s,first.change,true)
+    assert finish_tracking(mut s,second.change,false)
+    assert s.mail.identity.tracking.is_none() && !fresh_identity(s)
+    assert s.draft.body=="Keep this text"
+    s.panel=.Tracking(TrackingPanel {change:first.change.clone(),phase:.Waiting})
+    s.mail.owner="b"
+    s.mail.identity=IdentityBook {owner:"b",tracking:.Some(false)}
+    assert finish_tracking(mut s,first.change,true)
+    assert s.mail.identity.tracking==.Some(false)
+}

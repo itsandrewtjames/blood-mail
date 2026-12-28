@@ -1,0 +1,166 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ProviderContact {emailAddress:str,name:Option<str> = .None}
+@derive(std.Json)
+struct DirectoryPage {contacts:Vec<ProviderContact>,reconnectRequired:bool}
+
+struct Lookup {account:str,field:RecipientField,query:str}
+struct DirectoryJob {server:Server,lookup:Lookup}
+enum DirectoryReply { Results(DirectoryPage), Disabled, Unavailable }
+struct DirectoryResult {lookup:Lookup,reply:DirectoryReply}
+
+enum Directory { Idle, Waiting(Lookup,u64), Loading(Lookup), Done, Reconnect(str), Disabled(str) }
+
+fn clear_directory(mut s:State) {
+    match s.directory {
+        .Reconnect(account) | .Disabled(account) => {if account!=s.server.account {s.directory=.Idle}}
+        _ => s.directory=.Idle
+    }
+}
+
+fn schedule_lookup(mut s:State,field:RecipientField) {
+    clear_directory(mut s)
+    if s.offline || !(s.directory is .Idle) {return}
+    let value=recipient_value(s.draft,field)
+    let needle=fold(value[fragment_start(value)..value.len()].trim())
+    if needle.is_empty() || needle.len()>200 || needle.contains("\n") || needle.contains("\r") {return}
+    s.directory=.Waiting(Lookup {account:s.server.account.clone(),field,query:move needle},s.now+150)
+}
+
+fn lookup_contacts(mut job:DirectoryJob)->DirectoryReply needs {http.Client} {
+    job.server.error=""
+    let data=request(mut job.server,"/api/user/contacts?query=${url_part(job.lookup.query)}","GET","")
+    if job.server.error.starts_with("HTTP 404 ") {return .Disabled}
+    let page=std.json.decode<DirectoryPage>(data) ?? return .Unavailable
+    .Results(move page)
+}
+
+enum LookupJob { Access(Server,SharedCheck), Team(Server,TeamJob), Tracking(Server,TrackingChange), Snippet(Server,Snippet), Search(ProviderSearch), Logos(Server,LogoJob), Translate(Server,TranslationInput), Meeting(Server,ReaderKey,MeetingRequest), Bodies(BodyJob), Opens(Server,OpenTicket), Reasons(Server,ReaderKey), Filter(Server,str,FilterRequest), Directory(DirectoryJob), Identity(Server,str,u64) }
+enum LookupResult { Access(SharedReceipt), Team(TeamResult), Tracking(TrackingChange,bool), Snippet(str,SnippetResult), Search(SearchReply), Logos(LogoJob), Translate(TranslationResult), Meeting(ReaderKey,MeetingState), Bodies(BodyResult), Opens(OpenTicket,OpenPhase), Reasons(ReasonResult), Filter(FilterResult), Directory(DirectoryResult), Identity(IdentityBook) }
+
+fn directory_worker(requests:std.sync.Channel<LookupJob>,results:std.sync.Channel<LookupResult>) needs {http.Client} {
+    loop {
+        let job=requests.recv() ?? return
+        let result=match job {
+            .Snippet(server,item)=>{
+                let owner=server.account.clone()
+                LookupResult.Snippet(move owner,post_snippet(move server,item))
+            }
+            .Search(task)=>LookupResult.Search(run_search(move task))
+            .Logos(server,logos)=>{
+                fetch_logos(mut server,mut logos)
+                LookupResult.Logos(move logos)
+            }
+            .Bodies(task)=>{
+                let owner=task.server.account.clone()
+                let hits=body_hits(mut task) ?? .None
+                LookupResult.Bodies(BodyResult {owner:move owner,hits:move hits})
+            }
+            .Translate(server,input)=>{
+                let translations=fetch_translation(mut server,input)
+                LookupResult.Translate(TranslationResult {input:move input,translations:move translations})
+            }
+            .Meeting(server,key,operation)=>{
+                let phase=fetch_meeting(mut server,key,operation)
+                LookupResult.Meeting(move key,move phase)
+            }
+            .Tracking(server,change)=>{
+                let saved=save_tracking(mut server,change)
+                LookupResult.Tracking(move change,saved)
+            }
+            .Opens(server,ticket)=>{
+                let phase=fetch_opens(mut server,ticket.key)
+                LookupResult.Opens(move ticket,move phase)
+            }
+            .Access(server,check)=>{
+                let outcome=check_shared(mut server,check)
+                LookupResult.Access(SharedReceipt {check:move check,outcome:move outcome})
+            }
+            .Team(server,job)=>{
+                let phase=team_fetch(mut server,job)
+                LookupResult.Team(TeamResult {key:move job.key,token:move job.token,phase:move phase})
+            }
+            .Reasons(server,key)=>{
+                let items=fetch_reasons(mut server,key)
+                LookupResult.Reasons(ReasonResult {key:move key,items:move items})
+            }
+            .Filter(server,email,op)=>{
+                let outcome=perform_filter(mut server,email,op)
+                LookupResult.Filter(FilterResult {owner:server.account.clone(),email:email.clone(),operation:op,outcome})
+            }
+            .Identity(server,primary,now)=>LookupResult.Identity(fetch_identity(move server,primary,now))
+            .Directory(search)=>{
+                let reply=lookup_contacts(mut search)
+                LookupResult.Directory(DirectoryResult {lookup:move search.lookup,reply:move reply})
+            }
+        }
+        let _=results.try_send(move result)
+    }
+}
+
+fn merge_page_contacts(mut s:State,field:RecipientField,contacts:Vec<ProviderContact>) {
+    let seen=Set.new<str>()
+    for account in s.accounts {seen.insert(fold(account.email))}
+    let rows=Vec.new<Contact>()
+    let cursor=0u64
+    if s.contacts is .Some(menu) {
+        rows=menu.rows.clone()
+        cursor=menu.cursor
+        for row in rows {seen.insert(fold(row.email))}
+    }
+    for text in [s.draft.to.clone(),s.draft.cc.clone(),s.draft.bcc.clone()] {
+        for token in recipients(text) {seen.insert(fold(address(token)))}
+    }
+    let before=rows.len()
+    for item in contacts {
+        if rows.len()>=6 {break}
+        let name=item.name ?? ""
+        if name.contains("<") || name.contains(">") || item.emailAddress.contains("<") || item.emailAddress.contains(">") {continue}
+        add_contact(mut rows,mut seen,"$name <${item.emailAddress}>")
+    }
+    if rows.len()==before {return}
+    let value=recipient_value(s.draft,field)
+    s.contacts=.Some(ContactMenu {field,prefix:recipient_prefix(value),rows:move rows,cursor,provider:true})
+}
+
+fn accept_directory(mut s:State,move result:DirectoryResult)->bool {
+    let .Loading(active)=s.directory else {return false}
+    let q=result.lookup
+    if q.account!=active.account || q.field!=active.field || q.query!=active.query {return false}
+    if !s.writing || s.offline || s.mail.owner!=q.account || s.server.account!=q.account {s.directory=.Idle;return false}
+    s.directory=.Done
+    match result.reply {
+        .Disabled=>s.directory=.Disabled(q.account.clone())
+        .Unavailable=>{}
+        .Results(page)=>{
+            if page.reconnectRequired {s.directory=.Reconnect(q.account.clone())}
+            else {merge_page_contacts(mut s,q.field,page.contacts)}
+        }
+    }
+    true
+}
+
+fn start_directory(mut s:State,now:u64,requests:std.sync.Channel<LookupJob>)->bool {
+    if start_shared_check(mut s,now,requests) || dispatch_tracking(mut s,requests) {return true}
+    if s.snippet_save is .Queued(owner,item) {
+        if s.offline || owner!=s.server.account || owner!=s.mail.owner {s.snippet_save=.Idle}
+        else if requests.try_send(.Snippet(s.server.clone(),item.clone())) is .Ok(_) {
+            s.snippet_save=.Saving(owner.clone())
+            return true
+        }
+    }
+    if dispatch_search(mut s,requests) {return true}
+    if start_body_search(mut s,requests) {return true}
+    if start_team(mut s,requests) || start_translation(mut s,requests) || start_meeting(mut s,requests) || start_opens(mut s,requests) || start_reasons(mut s,requests) || start_filter(mut s,requests) {return true}
+    if !s.offline && sender_pending(s) && !s.accounts.is_empty() && s.accounts[0].id==s.server.account {
+        return requests.try_send(.Identity(s.server.clone(),s.accounts[0].email.clone(),now)) is .Ok(_)
+    }
+    let .Waiting(q,due)=s.directory else {return false}
+    if now<due || !s.writing || s.offline || s.server.account!=q.account || s.mail.owner!=q.account {return false}
+    if requests.try_send(.Directory(DirectoryJob {server:s.server.clone(),lookup:q.clone()})) is .Ok(_) {
+        s.directory=.Loading(q.clone())
+        return true
+    }
+    false
+}

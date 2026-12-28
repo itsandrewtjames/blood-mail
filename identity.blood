@@ -1,0 +1,280 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Sender {email:str,name:Option<str> = .None,isDefault:bool=false,signature:Option<str> = .None}
+@derive(std.Json)
+struct Senders {sentMessageOpenTrackingEnabled:Option<bool> = .None,addresses:Vec<Sender>}
+@derive(std.Json)
+struct Signature {id:str,name:str,signatureHtml:str}
+@derive(std.Json)
+struct Signatures {signatureHtml:str="",footerHtml:str="",signatures:Vec<Signature> = []}
+@derive(std.Json)
+struct IdentityBook {tracking:Option<bool> = .None,snippets:Vec<Snippet> = [],owner:str="",loaded:u64=0,addresses:Vec<Sender> = [],signatures:Signatures=Signatures {}}
+
+@derive(Copy)
+enum IdentityAction { ReviewTracking(bool), ConfirmTracking, Open, Sender(u64), Sign(u64), None, Default, Preview }
+
+fn safe_sender(email:str)->bool {
+    if email.is_empty() || email.len()>254 {return false}
+    let at=email.find("@") ?? return false
+    if at==0 || at+1>=email.len() || email[at+1..email.len()].contains("@") {return false}
+    for i in 0..email.len() {
+        let c=email.byte(i)
+        if c<=32 || c==127 || c==34 || c==44 || c==59 || c==60 || c==62 {return false}
+    }
+    true
+}
+
+fn sender_header(item:Sender)->str {
+    let name=item.name ?? ""
+    if name.is_empty() || name==item.email || name.contains("\n") || name.contains("\r") {return item.email.clone()}
+    let escaped=name.replace("\\","\\\\").replace("\"","\\\"")
+    "\"$escaped\" <${item.email}>"
+}
+
+@derive(std.Json)
+struct SenderRequest {targets:Vec<str>,all:bool,initial_to:str,initial_cc:str}
+
+fn fresh_identity(s:State)->bool {
+    s.mail.identity.owner==s.server.account && s.mail.identity.loaded>0 && s.now<s.mail.identity.loaded+300000
+}
+
+fn load_identity(mut s:State) needs {http.Client} {
+    if s.accounts.is_empty() || s.server.account!=s.accounts[0].id || s.offline || fresh_identity(s) {return}
+    s.mail.identity=fetch_identity(s.server.clone(),s.accounts[0].email,s.now)
+}
+
+fn fetch_identity(move service:Server,primary:str,now:u64)->IdentityBook needs {http.Client} {
+    let book=IdentityBook {owner:service.account.clone()}
+    service.error=""
+    let senders=request(mut service,"/api/user/send-as","GET","")
+    service.error=""
+    let signatures=request(mut service,"/api/user/signature","GET","")
+    service.error=""
+    let saved=request(mut service,"/api/user/snippets","GET","")
+    let data=std.json.decode<SavedSnippets>(saved) ?? SavedSnippets {snippets:[]}
+    book.snippets=move data.snippets
+    let complete=true
+    let list=std.json.decode<Senders>(senders) ?? {complete=false;Senders {addresses:[]}}
+    list.addresses.retain {a=>safe_sender(a.email)}
+    let known=for a in list.addresses {if fold(a.email)==fold(primary) {break true}} else {false}
+    if !known {list.addresses.push(Sender {email:primary.clone()})}
+    book.tracking=list.sentMessageOpenTrackingEnabled
+    book.addresses=move list.addresses
+    book.signatures=std.json.decode<Signatures>(signatures) ?? {complete=false;Signatures {}}
+    book.loaded=if complete {now}else{0u64}
+    move book
+}
+
+fn preferred_sender(book:IdentityBook,targets:Vec<str>,primary:str)->Option<u64> {
+    for target in targets {
+        let key=fold(address(target).trim())
+        for i in 0..book.addresses.len() {if fold(book.addresses[i].email)==key {return .Some(i)}}
+    }
+    let fallback:Option<u64> = .None
+    for i in 0..book.addresses.len() {
+        if book.addresses[i].isDefault {return .Some(i)}
+        if fold(book.addresses[i].email)==fold(primary) {fallback=.Some(i)}
+    }
+    fallback
+}
+
+fn default_signature(d:Draft,book:IdentityBook)->str {
+    for item in book.addresses {
+        if fold(item.email)==fold(address(d.sender)) && !item.isDefault {
+            if item.signature is .Some(html) && !html.trim().is_empty() {return html.clone()}
+        }
+    }
+    book.signatures.signatureHtml.clone()
+}
+
+fn use_sender(mut d:Draft,book:IdentityBook,index:u64) {
+    if index>=book.addresses.len() {return}
+    d.sender=sender_header(book.addresses[index])
+    if d.signature_id=="default" {d.signature_html=default_signature(d,book)}
+}
+
+fn begin_sender(mut s:State,targets:Vec<str>,all:bool) {
+    if s.accounts.is_empty() || s.server.account!=s.accounts[0].id {return}
+    if !s.offline && !fresh_identity(s) {
+        s.draft.sender_request=.Some(SenderRequest {targets:targets.clone(),all,initial_to:s.draft.to.clone(),initial_cc:s.draft.cc.clone()})
+    } else if s.mail.identity.owner==s.server.account {
+        sign_new(mut s.draft,s.mail.identity,targets,s.accounts[0].email)
+    }
+}
+
+fn sign_new(mut d:Draft,book:IdentityBook,targets:Vec<str>,primary:str) {
+    d.signature_id="default"
+    d.footer_html=book.signatures.footerHtml.clone()
+    if preferred_sender(book,targets,primary) is .Some(i) {use_sender(mut d,book,i)}
+    else {d.signature_html=book.signatures.signatureHtml.clone()}
+}
+
+fn sender_pending(s:State)->bool {
+    if s.writing {return s.draft.sender_request.is_some()}
+    if s.minimized is .Some(d) {return d.sender_request.is_some()}
+    false
+}
+
+fn accept_identity(mut s:State,move book:IdentityBook)->bool {
+    if !sender_pending(s) || s.offline || s.accounts.is_empty() || book.owner!=s.server.account || book.owner!=s.mail.owner || book.owner!=s.accounts[0].id {return false}
+    let d=if s.writing {s.draft.clone()}else{s.minimized.clone() ?? return false}
+    let .Some(pending)=d.sender_request else {return false}
+    let primary=s.accounts[0].email
+    if d.replyId is .Some(id) && pending.initial_to==d.to && pending.initial_cc==d.cc {
+        for m in s.mail.items {
+            if m.id!=id {continue}
+            let (to,cc)=reply_as(m,primary,pending.all,book.addresses)
+            d.to=move to
+            d.cc=move cc
+            break
+        }
+    }
+    let targets=pending.targets.clone()
+    d.sender_request=.None
+    sign_new(mut d,book,targets,primary)
+    store_editor(mut s,move d)
+    if book.loaded==0 {s.notice="Some sender settings could not load"}
+    s.mail.identity=move book
+    if s.panel is .Commands(menu) && menu.kind is .Snippets {
+        s.panel=.Commands(snippet_menu(s,menu.query))
+    }
+    if s.panel is .Commands(menu) && menu.kind is .Identity {
+        s.panel=.Commands(identity_menu(s,menu.query))
+    }
+    true
+}
+
+fn signature_markup(d:Draft)->str {
+    if d.signature_html.is_empty() && d.footer_html.is_empty() {return ""}
+    "<br><br><div data-smartmail=\"gmail_signature\">${d.signature_html}${d.footer_html}</div>"
+}
+
+fn signed_html(d:Draft)->str {
+    "${styled_html(d)}${body_image_html(d.body_cids)}${signature_markup(d)}"
+}
+
+fn compose_tracking(s:State)->str {
+    if sample_active(s) {return ""}
+    if s.offline || !fresh_identity(s) || s.mail.owner!=s.server.account || s.server.account.is_empty() {return "Open tracking unavailable"}
+    match s.mail.identity.tracking {
+        .Some(enabled)=>if enabled {"Open tracking on"}else{"Open tracking off"}
+        .None=>"Open tracking unavailable"
+    }
+}
+
+fn identity_menu(s:State,q:str)->Menu {
+    if s.draft.sender_request.is_some() {return Menu {kind:.Identity,query:q.clone()}}
+    let choices=Vec.new<Choice>()
+    let book=s.mail.identity
+    for i in 0..book.addresses.len() {
+        let item=book.addresses[i]
+        let current=fold(item.email)==fold(address(s.draft.sender))
+        choices.push(Choice {title:"From ${item.email}",hint:if current {"Selected"}else{short(item.name ?? "",21)},action:.Identity(.Sender(i))})
+    }
+    if !default_signature(s.draft,book).is_empty() {
+        choices.push(Choice {title:"Default signature",hint:if s.draft.signature_id=="default" {"Selected"}else{""},action:.Identity(.Default)})
+    }
+    for i in 0..book.signatures.signatures.len() {
+        let item=book.signatures.signatures[i]
+        if item.id=="default" {continue}
+        choices.push(Choice {title:"Signature · ${item.name}",hint:if s.draft.signature_id==item.id {"Selected"}else{""},action:.Identity(.Sign(i))})
+    }
+    choices.push(Choice {title:"No signature",hint:if s.draft.signature_html.is_empty() {"Selected"}else{""},action:.Identity(.None)})
+    if editable_tracking(s) is .Some(enabled) {
+        choices.push(Choice {title:if enabled {"Turn off open tracking"}else{"Turn on open tracking"},hint:"Account setting",action:.Identity(.ReviewTracking(!enabled))})
+    }
+    filtered_menu(.Identity,q,move choices)
+}
+
+fn identity_action(mut s:State,action:IdentityAction) {
+    if !s.writing {return}
+    match action {
+        .ReviewTracking(enabled)=>{review_tracking(mut s,enabled);return}
+        .ConfirmTracking=>return
+        .Open => {s.panel=.Commands(identity_menu(s,""));return}
+        .Preview => {s.show_signature=!s.show_signature;return}
+        .Sender(i)=>use_sender(mut s.draft,s.mail.identity,i)
+        .Sign(i)=>{
+            if i>=s.mail.identity.signatures.signatures.len() {return}
+            let item=s.mail.identity.signatures.signatures[i]
+            s.draft.signature_id=item.id.clone()
+            s.draft.signature_html=item.signatureHtml.clone()
+            s.show_signature=true
+        }
+        .Default=>{
+            s.draft.signature_id="default"
+            s.draft.signature_html=default_signature(s.draft,s.mail.identity)
+            s.show_signature=true
+        }
+        .None=>{s.draft.signature_id="";s.draft.signature_html="";s.show_signature=false}
+    }
+    s.draft.sync=transition_save(s.draft.sync,.Edit(s.now))
+}
+
+// Reuse only markup that matches a known signature for this account. Anything
+// else remains editable message text, including arbitrary HTML from other clients.
+fn restore_identity(mut d:Draft,book:IdentityBook,header:str,source:str) {
+    for sender in book.addresses {
+        if fold(sender.email)==fold(address(header).trim()) {d.sender=sender_header(sender);break}
+    }
+    if !source.contains("<") {return}
+    let markup=document_body(source)
+    if !markup.contains("data-smartmail=\"gmail_signature\"") {
+        if !import_message_body(mut d,markup) {d.sync=.Unsupported}
+        return
+    }
+    let candidates=book.signatures.signatures.clone()
+    candidates.push(Signature {id:"default",name:"Default",signatureHtml:default_signature(d,book)})
+    candidates.push(Signature {id:"",name:"",signatureHtml:""})
+    for item in candidates {
+        let suffix=signature_markup(Draft {signature_html:item.signatureHtml.clone(),footer_html:book.signatures.footerHtml.clone()})
+        if suffix.is_empty() || !markup.trim().ends_with(suffix) {continue}
+        let html_text=markup.trim()
+        if !import_message_body(mut d,html_text[0..html_text.len()-suffix.len()].clone()) {break}
+        d.signature_id=item.id.clone()
+        d.signature_html=item.signatureHtml.clone()
+        d.footer_html=book.signatures.footerHtml.clone()
+        return
+    }
+    d.sync=.Unsupported
+}
+
+fn displayed_sender(s:State)->str {
+    if s.draft.sender_request.is_some() {"Loading…"}else if !s.draft.sender.is_empty() {address(s.draft.sender)}else if !s.accounts.is_empty() {s.accounts[0].email.clone()}else{""}
+}
+
+fn identity_controls(s:State,colors:Palette,mut v:ui.View<Msg>) {
+    let sender=displayed_sender(s)
+    let style=v.style(ui.Style {hover_bg:.Some(color(colors.hover)),radius:6.0})
+    v.row("sender",ui.Box {w:.Fill,h:.Fixed(28.0),align:.Center,pad:ui.Insets.xy(6.0,0.0),gap:5.0,style}) {mut v =>
+        v.on_click(.Identity(.Open))
+        v.text_box("name","From $sender",.Fill,.Fixed(17.0),font(mut v,colors.secondary,12.5,false))
+        symbol(mut v,"more","chevron.down",colors.secondary)
+    }
+}
+
+fn signature_view(s:State,colors:Palette,width:f32,mut v:ui.View<Msg>) {
+    let label=if s.draft.signature_html.is_empty() {"Footer"}else{"Signature"}
+    let preview=s.signature_display
+    if s.show_signature && !preview.parts.is_empty() {
+        let height=16.0+22.0*preview.parts.len().to_f32()
+        for logo in preview.logos {height+=logo.size.h-19.0}
+        height=std.num.min(128.0,height)
+        v.scroll("signatureText",ui.Box {w:.Fill,h:.Fixed(height),gap:3.0,pad:ui.Insets.all(6.0),style:surface(mut v,colors.hover,6.0)}) {mut v =>
+            let normal=font(mut v,colors.text,14.0,false)
+            let muted=font(mut v,colors.secondary,13.0,false)
+            let styles=body_styles(mut v,colors,normal,muted)
+            for i in 0..preview.parts.len() {
+                let logo=for img in preview.logos {if img.block==i {break Option.Some(img)}}else{Option.None}
+                if logo is .Some(img) {picture_view(mut v,i,preview.parts[i].link,img.size,img.id)}
+                else {render_text_block(mut v,preview.parts[i],i,colors,styles,width)}
+            }
+        }
+    }
+    v.row("signature",ui.Box {h:.Fixed(28.0),gap:6.0,align:.Center}) {mut v =>
+        chip(mut v,colors,"preview",if s.show_signature {"Hide $label"}else{"Show $label"},.Identity(.Preview))
+        v.space()
+        chip(mut v,colors,"edit","Change",.Identity(.Open))
+    }
+}

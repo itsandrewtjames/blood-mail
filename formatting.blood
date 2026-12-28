@@ -1,0 +1,490 @@
+namespace bloodmail
+
+const BOLD:u64=1
+const ITALIC:u64=2
+const UNDERLINE:u64=4
+const STRIKE:u64=8
+
+// Sorted non-overlapping UTF-8 byte intervals. Plain text occupies the gaps.
+@derive(Copy,std.Json)
+struct FormatRun {start:u64,end:u64,style:u64}
+
+fn append_style(mut runs:Vec<FormatRun>,a:u64,b:u64,bits:u64) {
+    if a>=b || bits==0 {return}
+    let n=runs.len()
+    if n>0 && runs[n-1].end==a && runs[n-1].style==bits {runs[n-1].end=b;return}
+    runs.push(FormatRun {start:a,end:b,style:bits})
+}
+
+fn common_style(runs:Vec<FormatRun>,a:u64,b:u64)->u64 {
+    let cursor=a
+    let bits=15u64
+    for r in runs {
+        if r.end<=cursor {continue}
+        if r.start>cursor {return 0}
+        bits=bits & r.style
+        cursor=r.end
+        if cursor>=b {return bits}
+    }
+    0
+}
+
+fn changed_styles(runs:Vec<FormatRun>,a:u64,b:u64,flag:u64)->Vec<FormatRun> {
+    let next=Vec.new<FormatRun>()
+    let add=(common_style(runs,a,b) & flag)==0
+    let cursor=a
+    for r in runs {
+        append_style(mut next,r.start,std.num.min(a,r.end),r.style)
+        if r.end<=a {continue}
+        if add {append_style(mut next,cursor,std.num.min(b,r.start),flag)}
+        let style=if flag==0 {0u64}else if add {r.style | flag}else{r.style & (15u64-flag)}
+        append_style(mut next,std.num.max(a,r.start),std.num.min(b,r.end),style)
+        cursor=std.num.max(cursor,r.end)
+        append_style(mut next,std.num.max(b,r.start),r.end,r.style)
+    }
+    if add {append_style(mut next,cursor,b,flag)}
+    move next
+}
+
+fn replace_styles(mut d:Draft,a:u64,b:u64,size:u64,style:u64) {
+    edit_links(mut d,a,b,size)
+    if d.formats.is_empty() && style==0 {return}
+    let next=Vec.new<FormatRun>()
+    for r in d.formats {append_style(mut next,r.start,std.num.min(a,r.end),r.style)}
+    append_style(mut next,a,a+size,style)
+    for r in d.formats {
+        if r.end>b {append_style(mut next,a+size+(std.num.max(b,r.start)-b),a+size+(r.end-b),r.style)}
+    }
+    d.formats=move next
+}
+
+fn styled_html(d:Draft)->str {
+    if d.table is .Some(layout) {return table_html(d,layout)}
+    for kind in d.lists {if kind!=0 {return list_html(d)}}
+    let cursor=SpanCursor {}
+    styled_range(d,mut cursor,0,d.body.len())
+}
+
+fn styled_range(d:Draft,mut cursor:SpanCursor,start:u64,end:u64)->str {
+    if d.formats.is_empty() && d.links.is_empty() {return message_html(d.body[start..end].clone())}
+    let html=""
+    let pos=start
+    let active:Option<u64> = .None
+    while pos<end {
+        let part=draft_span(d,mut cursor,pos)
+        part.end=std.num.min(part.end,end)
+        if part.end<=pos || d.body.floor_char_boundary(part.end)!=part.end {return message_html(d.body[start..end].clone())}
+        if active!=part.link {
+            if active.is_some() {html.push("</a>")}
+            if part.link is .Some(i) {
+                let url=web_link(d.links[i].url)
+                if url.is_empty() {return message_html(d.body[start..end].clone())}
+                let escaped=message_html(url).replace("\"","&quot;")
+                html.push("<a href=\"$escaped\">")
+            }
+            active=part.link
+        }
+        let r=FormatRun {start:pos,end:part.end,style:part.bits}
+        if (r.style & BOLD)!=0 {html.push("<strong>")}
+        if (r.style & ITALIC)!=0 {html.push("<em>")}
+        if (r.style & UNDERLINE)!=0 {html.push("<u>")}
+        if (r.style & STRIKE)!=0 {html.push("<s>")}
+        html.push(message_html(d.body[r.start..r.end].clone()))
+        if (r.style & STRIKE)!=0 {html.push("</s>")}
+        if (r.style & UNDERLINE)!=0 {html.push("</u>")}
+        if (r.style & ITALIC)!=0 {html.push("</em>")}
+        if (r.style & BOLD)!=0 {html.push("</strong>")}
+        pos=r.end
+    }
+    if active.is_some() {html.push("</a>")}
+    move html
+}
+
+struct InlineTag {name:str,previous:u64}
+
+fn emphasis_bit(name:str)->u64 {
+    match name {
+        "strong" | "b"=>BOLD
+        "em" | "i"=>ITALIC
+        "u"=>UNDERLINE
+        "s" | "strike" | "del"=>STRIKE
+        _=>0
+    }
+}
+
+struct DraftAttributes {bits:u64,href:str=""}
+
+// The reader can ignore extra attributes. An editable draft must survive a save.
+fn draft_attributes(attrs:str,link:bool,inherited:u64)->Option<DraftAttributes> {
+    let result=DraftAttributes {bits:inherited}
+    let seen=Vec.new<str>()
+    let i=0u64
+    while i<attrs.len() {
+        let start=i
+        while i<attrs.len() && attrs.byte(i)>32 && attrs.byte(i)!=61 {i+=1}
+        let key=fold(attrs[start..i])
+        if key.is_empty() || seen.contains(key) {return .None}
+        seen.push(key.clone())
+        while i<attrs.len() && attrs.byte(i)<=32 {i+=1}
+        if i==attrs.len() || attrs.byte(i)!=61 {return .None}
+        i+=1
+        while i<attrs.len() && attrs.byte(i)<=32 {i+=1}
+        if i==attrs.len() {return .None}
+        let quote=attrs.byte(i)
+        if quote!=34 && quote!=39 {return .None}
+        i+=1
+        let begin=i
+        while i<attrs.len() && attrs.byte(i)!=quote {i+=1}
+        if i==attrs.len() {return .None}
+        let raw=attrs[begin..i].clone()
+        i+=1
+        if i<attrs.len() && attrs.byte(i)>32 {return .None}
+        while i<attrs.len() && attrs.byte(i)<=32 {i+=1}
+        match key {
+            "style"=>result.bits=draft_css(fold(raw),inherited) ?? return .None
+            "dir"=>{if fold(raw)!="ltr" {return .None}}
+            "href"=>{
+                if !link {return .None}
+                let url=html.decode_entities(raw)
+                for j in 0..url.len() {if url.byte(j)<=32 {return .None}}
+                result.href=web_link(url)
+            }
+            "target"=>{if !link || fold(raw)!="_blank" {return .None}}
+            "rel"=>{
+                if !link {return .None}
+                for word in std.text.split_whitespace(fold(raw)) {
+                    if word!="noopener" && word!="noreferrer" && word!="nofollow" {return .None}
+                }
+            }
+            _=>return .None
+        }
+    }
+    if link && result.href.is_empty() {return .None}
+    .Some(move result)
+}
+
+fn draft_css(style:str,inherited:u64)->Option<u64> {
+    let bits=inherited
+    for declaration in style.split(";") {
+        if declaration.trim().is_empty() {continue}
+        let colon=declaration.find(":") ?? return .None
+        let value=declaration[colon+1..declaration.len()].trim()
+        match declaration[0..colon].trim() {
+            "font-weight"=>{
+                if value=="bold" || value=="700" || value=="800" || value=="900" {bits=bits | BOLD}
+                else if value=="normal" || value=="400" {bits-=bits & BOLD}
+                else {return .None}
+            }
+            "font-style"=>{
+                if value=="italic" {bits=bits | ITALIC}
+                else if value=="normal" {bits-=bits & ITALIC}
+                else {return .None}
+            }
+            "text-decoration" | "text-decoration-line"=>{
+                if value=="none" {bits-=bits & (UNDERLINE | STRIKE);continue}
+                for word in std.text.split_whitespace(value) {
+                    if word=="underline" {bits=bits | UNDERLINE}
+                    else if word=="line-through" {bits=bits | STRIKE}
+                    else {return .None}
+                }
+            }
+            _=>return .None
+        }
+    }
+    .Some(bits)
+}
+
+// Rebuild supported markup from escaped text and styles. Never forward provider attributes.
+fn import_body(mut d:Draft,markup:str)->bool {
+    if markup.trim().starts_with("<table>") {return import_table(mut d,markup)}
+    if markup.contains("<blockquote>") || markup.contains("<ol>") || markup.contains("<ol start=") || markup.contains("<ul>") {return import_lists(mut d,markup)}
+    import_styles(mut d,markup)
+}
+
+fn import_styles(mut d:Draft,markup:str)->bool {
+    let text=""
+    let styles=Vec.new<FormatRun>()
+    let stack=Vec.new<InlineTag>()
+    let links=Vec.new<DraftLink>()
+    let href=""
+    let anchor=0u64
+    let bits=0u64
+    let first=true
+    let block_end=false
+    let block_start=false
+    let placeholder=false
+    for part in markup.split("<") {
+        let pos=0u64
+        if !first {
+            let end=part.find(">") ?? return false
+            pos=end+1
+            let original=part[0..end].trim()
+            let tag=fold(original)
+            if placeholder {
+                if tag!="/div" && tag!="/p" {text.push("\n")}
+                placeholder=false
+            }
+            if tag=="br" || tag=="br/" || tag=="br /" {
+                if block_end {text.push("\n");block_end=false}
+                placeholder=block_start && pos==part.len()
+                if !placeholder {
+                    let at=text.len()
+                    text.push("\n")
+                    append_style(mut styles,at,text.len(),bits)
+                }
+                block_start=false
+            } else if tag.starts_with("/") {
+                let frame=stack.pop() ?? return false
+                if tag[1..tag.len()]!=frame.name {return false}
+                if frame.name=="a" {
+                    if anchor<text.len() {links.push(DraftLink {start:anchor,end:text.len(),url:href.clone()})}
+                    href=""
+                }
+                bits=frame.previous
+                if frame.name=="p" || frame.name=="div" {block_end=true;block_start=false}
+            } else {
+                if stack.len()>=64 {return false}
+                let split=0u64
+                while split<original.len() && original.byte(split)>32 {split+=1}
+                let name=fold(original[0..split])
+                let flag=emphasis_bit(name)
+                if flag==0 && name!="a" && name!="p" && name!="div" && name!="span" {return false}
+                if name=="p" || name=="div" {
+                    if block_end || (!text.is_empty() && !text.ends_with("\n")) {text.push("\n")}
+                    block_end=false
+                    block_start=true
+                }
+                stack.push(InlineTag {name:name.clone(),previous:bits})
+                let attrs=draft_attributes(original[split..original.len()].trim(),name=="a",bits | flag) ?? return false
+                bits=attrs.bits
+                if name=="a" {
+                    if !href.is_empty() || links.len()>=256 {return false}
+                    href=move attrs.href
+                    if block_end {text.push("\n");block_end=false}
+                    anchor=text.len()
+                }
+            }
+        }
+        first=false
+        let raw=part[pos..part.len()].clone()
+        if raw.is_empty() || ((block_start || block_end) && raw.trim().is_empty()) {continue}
+        if block_end {text.push("\n");block_end=false}
+        block_start=false
+        let start=text.len()
+        text.push(html.decode_entities(raw))
+        append_style(mut styles,start,text.len(),bits)
+    }
+    if !stack.is_empty() {return false}
+    d.links=move links
+    d.body=move text
+    d.formats=move styles
+    true
+}
+
+fn line_start(lines:Vec<ui.TextField>,i:u64)->u64 {
+    let offset=0u64
+    for n in 0..i {offset+=lines[n].value.len()+1}
+    offset
+}
+
+fn editor_style(s:State,i:u64)->u64 {
+    if i>=s.lines.len() {return 0}
+    if s.body_range is .Some(range) {return common_style(s.draft.formats,range.start(),range.end())}
+    let line=s.lines[i]
+    let a=line.selection.start()
+    let b=line.selection.end()
+    let pos=line_start(s.lines,i)
+    if a!=b {return common_style(s.draft.formats,pos+a,pos+b)}
+    if i==s.active_line && s.typing_style is .Some(bits) {return bits}
+    if a>0 {return common_style(s.draft.formats,pos+a-1,pos+a)}
+    common_style(s.draft.formats,pos,pos+1)
+}
+
+fn set_format(mut s:State,flag:u64) {
+    let i=s.active_line
+    if !s.writing || i>=s.lines.len() {return}
+    let pos=line_start(s.lines,i)
+    let a=pos+s.lines[i].selection.start()
+    let b=pos+s.lines[i].selection.end()
+    if s.body_range is .Some(range) {a=range.start();b=range.end()}
+    if a==b {
+        let current=editor_style(s,i)
+        s.typing_style=.Some(if flag==0 {0u64}else{current ^ flag})
+    } else {
+        body_checkpoint(mut s)
+        if flag==0 {s.draft.links.retain {link=>link.end<=a || link.start>=b}}
+        s.draft.formats=changed_styles(s.draft.formats,a,b,flag)
+        s.typing_style=.None
+    }
+    s.requested_focus=.Some(i)
+}
+
+fn edit_field(mut s:State,i:u64,c:ui.FieldChange) {
+    if i>=s.lines.len() {return}
+    if c.basis is .Some(rev) && rev!=s.lines[i].rev {return}
+    if s.draft.table.is_some() && (c.text.contains("\n") || c.text.contains("\r")) {
+        s.server.error="Paste a single line into each cell"
+        return
+    }
+    if s.writing && s.active_line<s.lines.len() {
+        if c.operation is .Undo || c.operation is .Redo {restore_body(mut s,c.operation is .Redo);return}
+        if c.operation is .Select {s.history.group=.None}
+        else {
+            let size=s.lines[i].value.len()
+            if c.selection.end()>size {return}
+            if c.selection.empty() && s.body_range.is_none() {
+                if c.operation is .Backspace && c.selection.caret==0 {return}
+                if c.operation is .ForwardDelete && c.selection.caret==size {return}
+                if c.operation is .Cut {return}
+            }
+            if (c.operation is .Type || c.operation is .Paste || c.operation is .Commit) && c.text.is_empty() {return}
+            track_body_change(mut s,i,c)
+            defer {
+                let active=s.active_line
+                if active<s.lines.len() {
+                    s.history.group=.Some(BodyGroup {action:c.operation,line:active,caret:s.lines[active].selection.caret,at:c.time_ns})
+                }
+            }
+            apply_body_field(mut s,i,c)
+            return
+        }
+    }
+    apply_body_field(mut s,i,c)
+}
+
+priv fn apply_body_field(mut s:State,i:u64,c:ui.FieldChange) {
+    if s.body_range is .Some(range) {
+        if i==s.active_line {
+            match c.operation {
+                .Type | .Commit | .Paste => {if !c.text.is_empty() {replace_body_range(mut s,range,c.text)};return}
+                .Cut | .Backspace | .ForwardDelete => {replace_body_range(mut s,range,"");return}
+                _=>{}
+            }
+        }
+        clear_body_range(mut s)
+    }
+    if i!=s.active_line {s.typing_style=.None}
+    s.active_line=i
+    if c.operation is .Select {
+        let _=s.lines[i].apply_change(c)
+        s.typing_style=.None
+        return
+    }
+    let start=line_start(s.lines,i)
+    let size=s.lines[i].value.len()
+    let a=c.selection.start()
+    let b=c.selection.end()
+    if b>size || s.lines[i].value.floor_char_boundary(a)!=a || s.lines[i].value.floor_char_boundary(b)!=b {return}
+    if a!=s.lines[i].selection.start() || b!=s.lines[i].selection.end() {
+        s.typing_style=.None
+        s.lines[i].select(c.selection.anchor,c.selection.caret)
+    }
+    let inserted=start+a
+    let old_end=start+b
+    let old_size=s.draft.body.len()
+    let style=if a<b {common_style(s.draft.formats,start+a,start+b)}else{editor_style(s,i)}
+    if (c.operation is .Paste || c.operation is .Commit) && (c.text.contains("\n") || c.text.contains("\r")) {
+        let text=c.text.replace("\r\n","\n").replace("\r","\n")
+        let before=s.lines[i].value[0..a].clone()
+        let after=s.lines[i].value[b..size].clone()
+        replace_styles(mut s.draft,start+a,start+b,text.len(),style)
+        let n=i
+        s.lines[i]=ui.TextField {value:move before}
+        for line in text.split("\n") {
+            if n>i {
+                s.lines.insert(n,ui.TextField {}) ?? return
+                if i<s.draft.lists.len() {
+                    let kind=continuation(s.draft.lists[i])
+                    s.draft.lists.insert(n,kind) ?? return
+                }
+            }
+            s.lines[n].value.push(line)
+            n+=1
+        }
+        let last=n-1
+        let caret=s.lines[last].value.len()
+        s.lines[last].value.push(after)
+        s.lines[last].select(caret,caret)
+        s.requested_focus=.Some(last)
+        s.active_line=last
+    } else {
+        let history=c.operation is .Undo || c.operation is .Redo
+        let prev=if history {s.lines[i].value.clone()}else{""}
+        if !(s.lines[i].apply_change(c) is .Changed) {return}
+        let next=s.lines[i].value
+        let left=std.num.min(a,s.lines[i].selection.start())
+        let right=std.num.min(size-b,next.len()-s.lines[i].selection.end())
+        if history {
+            left=0
+            while left<size && left<next.len() && prev.byte(left)==next.byte(left) {left+=1}
+            left=prev.floor_char_boundary(left)
+            right=0
+            while right<size-left && right<next.len()-left && prev.byte(size-right-1)==next.byte(next.len()-right-1) {right+=1}
+            while right>0 && prev.floor_char_boundary(size-right)!=size-right {right-=1}
+        }
+        inserted=start+left
+        old_end=start+size-right
+        replace_styles(mut s.draft,start+left,start+size-right,next.len()-left-right,style)
+    }
+    s.draft.body=body_text(s.lines)
+    complete_urls(mut s.draft,inserted,s.draft.body.len()-(old_size-old_end),c.operation is .Paste)
+}
+
+fn edit_paragraph(mut s:State,i:u64,split:bool) {
+    if s.body_range is .Some(range) {body_checkpoint(mut s);replace_body_range(mut s,range,if split {"\n"}else{""});return}
+    if s.draft.table.is_some() {
+        if split && i+1<s.lines.len() {s.requested_focus=.Some(i+1)}
+        return
+    }
+    if i>=s.lines.len() {return}
+    if list_kind(s.draft,i)!=0 && (!split || s.lines[i].value.is_empty()) {
+        if list_depth(s.draft.lists[i])>0 {s.active_line=i;shift_list(mut s,false)}
+        else {body_checkpoint(mut s);unlist(mut s.draft,i)}
+        s.requested_focus=.Some(i)
+        return
+    }
+    if !split && i==0 {return}
+    body_checkpoint(mut s)
+    let pos=line_start(s.lines,i)
+    let boundary=pos+s.lines[i].selection.start()
+    if split {
+        replace_styles(mut s.draft,pos+s.lines[i].selection.start(),pos+s.lines[i].selection.end(),1,0)
+        if i<s.draft.lists.len() {
+            let kind=continuation(s.draft.lists[i])
+            s.draft.lists.insert(i+1,kind) ?? return
+        }
+        split_line(mut s.lines,i)
+        s.active_line=i+1
+    } else {
+        replace_styles(mut s.draft,pos-1,pos,0,0)
+        if i<s.draft.lists.len() {let _=s.draft.lists.remove(i) ?? return}
+        join_line(mut s.lines,i)
+        s.active_line=i-1
+    }
+    s.typing_style=.None
+    s.draft.body=body_text(s.lines)
+    if split {complete_urls(mut s.draft,boundary,boundary+1,false)}
+    s.requested_focus=.Some(s.active_line)
+}
+
+fn document_body(source:str)->str {
+    let text=source.trim()
+    if !text.starts_with("<") {return source.clone()}
+    let first=text.find(">") ?? return source.clone()
+    let opening=fold(text[0..first+1])
+    if opening!="<html>" && opening!="<!doctype html>" && opening!="<body>" && opening!="<head>" {return source.clone()}
+    if opening=="<!doctype html>" {text=text[first+1..text.len()].trim()}
+    if fold(text).starts_with("<html>") && fold(text).ends_with("</html>") {
+        text=text[6..text.len()-7].trim()
+    }
+    if fold(text).starts_with("<head>") {
+        let meta_end=text[6..text.len()].find(">") ?? return source.clone()
+        let meta=fold(text[6..7+meta_end].trim())
+        if meta!="<meta charset=\"utf-8\">" && meta!="<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">" {return source.clone()}
+        text=text[7+meta_end..text.len()].trim()
+        if !fold(text).starts_with("</head>") {return source.clone()}
+        text=text[7..text.len()].trim()
+    }
+    if !fold(text).starts_with("<body>") || !fold(text).ends_with("</body>") {return source.clone()}
+    text[6..text.len()-7].clone()
+}

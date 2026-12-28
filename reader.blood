@@ -1,0 +1,292 @@
+namespace bloodmail
+
+// The mailbox stores newest first. The reader numbers messages from the oldest.
+fn reader_member(members:Vec<u64>,position:u64)->u64 {
+    members[members.len()-1-position]
+}
+
+fn fold_history(mut s:State,index:u64,initial:bool) {
+    s.folded.clear()
+    let thread=s.visible.threads[index]
+    // A saved reply can belong to an older message in the thread.
+    if initial && !thread.drafts.is_empty() {return}
+    for i in 1..thread.members.len() {
+        let m=s.mail.items[thread.members[i]]
+        if !initial || (m.read && !m.roles.contains("draft")) {s.folded.push(m.id.clone())}
+    }
+}
+
+fn focus_search_match(mut s:State,index:u64,plan:MailSearch,combined:bool,remote:ThreadHits=ThreadHits {}) {
+    if !plan.problem.is_empty() || plan.terms.is_empty() {return}
+    let members=s.visible.threads[index].members
+    let best=0u64
+    for i in 0..members.len() {
+        let message=s.mail.items[members[i]]
+        if !combined {
+            if !matches_query(message,plan) {continue}
+            s.focus=members.len()-1-i
+            break
+        }
+        // Combined filters can match different replies. Prefer the most matching
+        // content fields, keeping the newest reply on a tie.
+        let score=0u64
+        let hits=remote.messages.lookup(message.id) ?? []
+        for position in 0..plan.terms.len() {
+            let term=plan.terms[position]
+            if term.exclude {continue}
+            match term.field {
+                "from" | "subject" | "to" | "cc" | "body" | "filename" | "any" | "has" => {
+                    if hits.contains(position) || matches_term(message,term) {score+=1}
+                }
+                _=>{}
+            }
+        }
+        if score>best {best=score;s.focus=members.len()-1-i}
+    }
+    let id=s.mail.items[reader_member(members,s.focus)].id.clone()
+    s.folded.retain {key=>key!=id}
+}
+
+fn flip_message(mut ids:Vec<str>,id:str) {
+    if ids.contains(id) {ids.retain {key=>key!=id}}
+    else {ids.push(id.clone())}
+}
+
+fn toggle_content(mut s:State,n:u64,quotes:bool) {
+    let .Some(i)=s.selected else {return}
+    let members=s.visible.threads[i].members
+    if n>=members.len() {return}
+    s.focus=n
+    let item=s.mail.items[reader_member(members,n)]
+    if quotes {
+        for block in item.blocks {
+            if block.quoted {flip_message(mut s.revealed,item.id);return}
+        }
+    } else {flip_message(mut s.folded,item.id)}
+}
+
+fn reader_italics(s:State)->bool {
+    let row=s.selected ?? return false
+    if row>=s.visible.threads.len() {return false}
+    for member in s.visible.threads[row].members {
+        for block in s.mail.items[member].blocks {
+            for run in block.formats {if (run.style & ITALIC)!=0 {return true}}
+        }
+    }
+    false
+}
+
+fn render_body(s:State,item:Message,n:u64,width:f32,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let shown=s.revealed.contains(item.id)
+    let normal=font(mut v,colors.text,14.0,false)
+    let muted=font(mut v,colors.secondary,13.0,false)
+    if item.blocks.is_empty() {
+        if item.text.is_empty() {
+            if item.hydrated {
+                if item.files.is_empty() {v.text("empty","This message has no text.",muted)}
+                return
+            }
+            v.text_box("preview",item.preview,.Fill,.Hug,normal)
+            if loading_reader(s) {v.text("loading","Loading message…",muted)}
+            if s.reader_load is .Failed && s.selected is .Some(index) {chip(mut v,colors,"retry","Retry loading message",.Open(index))}
+            if s.offline {v.text("offline","Preview only · Reconnect for the full message.",muted)}
+        } else {reader_text(mut v,"body",item.text.trim(),normal,.Some(reader_part(s,item,n,0)))}
+        return
+    }
+    let styles=body_styles(mut v,colors,normal,muted)
+    let columns=item.blocks[0].table_columns
+    if columns>0 && columns<=8 && item.blocks.len()%columns==0 && width>=columns.to_f32()*94.0 {
+        let cell_width=width/columns.to_f32()-20.0
+        v.col("table",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+            for row in 0..item.blocks.len()/columns {
+                v.row("row$row",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+                    for column in 0..columns {
+                        let i=row*columns+column
+                        let block=item.blocks[i]
+                        let tint=if block.kind is .Strong {colors.divider}else{colors.hover}
+                        v.col("cell$i",ui.Box {w:.Fill,h:.Hug,pad:ui.Insets.all(8.0),style:surface(mut v,tint,4.0)}) {mut v =>
+                            if block.text.is_empty() {v.text("blank"," ",styles.normal)}
+                            else {render_block_line(mut v,block,i,colors,styles,cell_width,.Some(reader_part(s,item,n,i+1)))}
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    let disclosure=false
+    for i in 0..item.blocks.len() {
+        let block=item.blocks[i]
+        if block.quoted {
+            if !disclosure {
+                chip(mut v,colors,"history",if shown {"Hide quoted text"}else{"Show quoted text"},.Quote(n))
+                disclosure=true
+            }
+            if !shown {continue}
+        }
+        if block.picture is .Some(pic) {
+            if cid_source(pic.src) && cid_file(item,pic.src).is_some() {
+                if s.offline {v.text("offlineImage$i","Reconnect to load image",muted)}
+                else {chip(mut v,colors,"loadImage$i","Load image",.LoadPicture(n,i))}
+                if block.text.is_empty() {continue}
+            }
+            if draw_picture(s,item.id,i,pic,block,mut v) {continue}
+            if block.text.is_empty() {v.text("missing$i","Image unavailable",muted);continue}
+        }
+        render_text_block(mut v,block,i,colors,styles,width,.Some(reader_part(s,item,n,i+1)))
+    }
+}
+
+@derive(Copy)
+struct BodyStyles {normal:ui.StyleId,muted:ui.StyleId,link:ui.StyleId,heading:ui.StyleId,subheading:ui.StyleId,strong:ui.StyleId}
+
+fn body_styles(mut v:ui.View<Msg>,colors:Palette,normal:ui.StyleId,muted:ui.StyleId)->BodyStyles {
+    let link=font(mut v,colors.accent,14.0,true)
+    let heading=font(mut v,colors.text,23.0,true)
+    let subheading=font(mut v,colors.text,17.0,true)
+    let strong=font(mut v,colors.text,14.0,true)
+    BodyStyles {normal,muted,link,heading,subheading,strong}
+}
+
+fn render_text_block(mut v:ui.View<Msg>,block:BodyBlock,i:u64,colors:Palette,styles:BodyStyles,width:f32,part:Option<ReaderPart> = .None) {
+    if block.indent==0 {render_block_line(mut v,block,i,colors,styles,width,part);return}
+    let left=std.num.min(block.indent,MAX_LEVEL).to_f32()*22.0
+    v.col("nested$i",ui.Box {w:.Fill,pad:ui.Insets {left}}) {mut v =>
+        render_block_line(mut v,block,i,colors,styles,width-left,part)
+    }
+}
+
+fn render_block_line(mut v:ui.View<Msg>,block:BodyBlock,i:u64,colors:Palette,styles:BodyStyles,width:f32,part:Option<ReaderPart> = .None) {
+    let style=match block.kind {
+        .Heading => styles.heading
+        .Subheading => styles.subheading
+        .Strong => styles.strong
+        .Code => styles.muted
+        _ => styles.normal
+    }
+    let formatted=width>=72.0 && (!block.formats.is_empty() || !block.links.is_empty()) && block.formats.len()<=256 && block.text.len()<=16384
+    if !block.link.is_empty() {
+        v.row("link$i",ui.Box {gap:7.0,align:.Center}) {mut v =>
+            v.on_click(.ReviewLink(block.link.clone()))
+            symbol(mut v,"arrow","arrow.up.right",colors.accent)
+            v.text_box("label",block.text,.Fill,.Hug,styles.link)
+        }
+    } else if block.quoted {
+        v.row("quote$i",ui.Box {gap:12.0}) {mut v =>
+            v.rect("rule",ui.Box {w:.Fixed(2.0),h:.Fill,style:surface(mut v,colors.secondary,1.0)})
+            if formatted && !block.links.is_empty() {formatted_reader_text(mut v,"text",block,width-14.0,colors,part)}
+            else {reader_text(mut v,"text",block.text,styles.muted,part)}
+        }
+    } else if block.kind is .Bullet {
+        v.row("bullet$i",ui.Box {gap:9.0}) {mut v =>
+            v.text("dot","•",styles.link)
+            if formatted {formatted_reader_text(mut v,"text",block,width-22.0,colors,part)}
+            else {reader_text(mut v,"text",block.text,styles.normal,part)}
+        }
+    } else if formatted && (block.kind is .Paragraph || !block.links.is_empty()) {
+        formatted_reader_text(mut v,"part$i",block,width,colors,part)
+    } else {
+        reader_text(mut v,"part$i",block.text,style,part)
+    }
+    if !formatted {
+        for j in 0..block.links.len() {
+            let dest=block.links[j]
+            chip(mut v,colors,"link$i-$j",short(block.text[dest.start..dest.end].clone(),48),.ReviewLink(dest.url.clone()))
+        }
+    }
+}
+
+fn confirm_external(mut s:State) needs {ui.desktop.Host} {
+    let .Link(dest)=s.panel else {return}
+    let url=web_link(dest)
+    if url.is_empty() || url!=dest {s.server.error="Unsupported link";return}
+    ui.desktop.open_url(url) catch {ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl {..} | ui.desktop.Error.InvalidInput {..} | ui.desktop.Error.Failed {..} => {
+        s.server.error="Could not open the link"
+        return
+    }}
+    s.panel=.Mail
+}
+
+fn toggle_headers(mut s:State,n:u64) {
+    let .Some(i)=s.selected else {return}
+    let members=s.visible.threads[i].members
+    if n>=members.len() {return}
+    let id=s.mail.items[reader_member(members,n)].id.clone()
+    s.focus=n
+    s.folded.retain {key=>key!=id}
+    s.headers=if s.headers==id {""}else{id.clone()}
+}
+
+fn sent_by_me(m:Message,own:str)->bool {
+    !own.is_empty() && fold(address(m.sender).trim())==fold(own.trim())
+}
+
+fn header_line(mut v:ui.View<Msg>,key:str,label:str,value:str,colors:Palette) {
+    if value.is_empty() {return}
+    v.row(key,ui.Box {gap:10.0}) {mut v =>
+        v.text_box("label",label,.Fixed(46.0),.Fixed(18.0),font(mut v,colors.secondary,13.0,true))
+        v.text_box("value",value,.Fill,.Hug,font(mut v,colors.text,13.0,false))
+    }
+}
+
+fn show_headers(mut v:ui.View<Msg>,m:Message,own:str,colors:Palette) {
+    v.col("addresses",ui.Box {gap:7.0,pad:ui.Insets.xy(13.0,11.0),style:surface(mut v,colors.background,8.0)}) {mut v =>
+        header_line(mut v,"sender","From",m.sender,colors)
+        if !m.reply_to.is_empty() {header_line(mut v,"reply-to","Reply to",std.text.join(m.reply_to,", "),colors)}
+        header_line(mut v,"to","To",std.text.join(m.to,", "),colors)
+        header_line(mut v,"cc","Cc",std.text.join(m.cc,", "),colors)
+        if m.roles.contains("sent") && sent_by_me(m,own) {
+            header_line(mut v,"bcc","Bcc",std.text.join(m.bcc,", "),colors)
+        }
+    }
+}
+
+fn add_visible_recipients(mut list:Vec<str>,mut seen:Set<str>,values:Vec<str>) {
+    for value in values {
+        let email=address(value).trim().clone()
+        let key=fold(email)
+        if email.is_empty() || seen.contains(key) {continue}
+        seen.insert(key.clone())
+        list.push(email.clone())
+    }
+}
+
+// A sent-only conversation has no incoming sender to reply to. Keep the
+// original visible recipients in their fields and never promote a blind copy.
+fn reply_as(m:Message,own:str,all:bool,aliases:Vec<Sender>)->(str,str) {
+    let seen=Set.new<str>()
+    seen.insert(fold(own.trim()))
+    for alias in aliases {seen.insert(fold(alias.email))}
+    let to=Vec.new<str>()
+    let cc=Vec.new<str>()
+    if seen.contains(fold(address(m.sender).trim())) {
+        add_visible_recipients(mut to,mut seen,m.to)
+        if to.is_empty() && !m.to.is_empty() {to.push(own.clone())}
+    } else if !m.reply_to.is_empty() {
+        add_visible_recipients(mut to,mut seen,m.reply_to)
+        seen.insert(fold(address(m.sender).trim()))
+        if to.is_empty() {return ("","")}
+    } else {
+        add_visible_recipients(mut to,mut seen,[m.sender.clone()])
+    }
+    if all {
+        add_visible_recipients(mut cc,mut seen,m.cc)
+        add_visible_recipients(mut cc,mut seen,m.to)
+        if to.is_empty() && !cc.is_empty() {to.push(cc.remove(0) ?? return ("",""))}
+    }
+    (std.text.join(to,", "),std.text.join(cc,", "))
+}
+
+@derive(Eq)
+struct ReaderKey {owner:str,thread:str,message:str}
+
+fn reader_key(s:State,n:u64)->Option<ReaderKey> {
+    let i=s.selected ?? return .None
+    if s.writing || s.server.account.is_empty() || s.server.account!=s.mail.owner || i>=s.visible.threads.len() {return .None}
+    let members=s.visible.threads[i].members
+    if n>=members.len() {return .None}
+    let m=s.mail.items[reader_member(members,n)]
+    if m.removed || m.id.is_empty() || m.id.contains(",") {return .None}
+    .Some(ReaderKey {owner:s.server.account.clone(),thread:m.thread.clone(),message:m.id.clone()})
+}

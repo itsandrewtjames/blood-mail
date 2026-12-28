@@ -1,0 +1,22 @@
+namespace bloodmail
+
+test "label colors accept provider hex and absent or malformed colors use the theme fallback" {
+    assert label_rgb("#E74C3C",0)==0xe74c3c
+    assert label_rgb("#c9daf8",0)==0xc9daf8
+    assert label_rgb("#gg0000",5)==5
+    let label=std.json.decode<Label>(r#"{"id":"a","name":"Atlas","type":"user","color":null}"#)?
+    assert tag_color(label,7)==7
+}
+
+test "saving a label keeps the active label by id and the checked selection across provider sorting" {
+    provide {http.Client.Stub(.empty())} {
+        let s=State {server:action_server(),labels:[Label {id:"z",name:"Zoo",r#type:.None}],label:.Some(0),checked:["thread"]}
+        save_tag(mut s,LabelEditor {name:" zoo ",original:.None})
+        assert http.ClientStubCtrl.request_count()==0
+        http.ClientStubCtrl.on_post("/api/labels/create",200,r#"{"label":{"id":"a","name":"Atlas"}}"#)
+        http.ClientStubCtrl.on_get("/api/labels",200,r#"{"labels":[{"id":"i","name":"Inbox","type":"system"},{"id":"a","name":"Atlas","type":"user"},{"id":"z","name":"Zoo","type":"user"}]}"#)
+        save_tag(mut s,LabelEditor {name:"Atlas",original:.None})
+        assert s.labels.len()==2 && s.label==.Some(1) && s.panel is .Labels(0)
+        assert s.checked.len()==1 && s.checked[0]=="thread"
+    }
+}

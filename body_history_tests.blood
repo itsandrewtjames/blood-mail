@@ -1,0 +1,60 @@
+namespace bloodmail
+
+test "undo of a paragraph replacement restores the range without rolling back provider state" {
+    let s=State {server:Server {},writing:true}
+    assert import_styles(mut s.draft,"<strong>Café</strong><br><a href=\"https://example.org\">二</a>")
+    load_editor(mut s)
+    let original=styled_html(s.draft)
+    select_body(mut s,s.draft.body.len(),0)
+    for key in ["A","B","C"] {
+        edit_field(mut s,0,ui.FieldChange {operation:.Type,text:key.clone(),selection:s.lines[0].selection,time_ns:100})
+    }
+    assert s.draft.body=="ABC"
+    s.draft.revision="saved-revision"
+    edit_field(mut s,0,ui.FieldChange {operation:.Undo,selection:s.lines[0].selection})
+    assert styled_html(s.draft)==original && s.body_range.is_some() && s.active_line==0
+    assert s.draft.revision=="saved-revision"
+    edit_field(mut s,0,ui.FieldChange {operation:.Redo,selection:s.lines[0].selection})
+    assert s.draft.body=="ABC" && s.lines.len()==1 && s.lines[0].selection.caret==3
+}
+
+test "undo and redo preserve ordered lists and discard abandoned changes" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"one\ntwo",lists:[2,2]}}
+    load_editor(mut s)
+    select_body(mut s,0,7)
+    edit_field(mut s,1,ui.FieldChange {operation:.Paste,text:"three\nfour\nfive",selection:s.lines[1].selection})
+    edit_field(mut s,2,ui.FieldChange {operation:.Undo,selection:s.lines[2].selection})
+    assert s.draft.body=="one\ntwo" && s.draft.lists.len()==2
+    edit_field(mut s,1,ui.FieldChange {operation:.Type,text:"new",selection:s.lines[1].selection})
+    edit_field(mut s,0,ui.FieldChange {operation:.Redo,selection:s.lines[0].selection})
+    assert s.draft.body=="new"
+    s.draft=Draft {body:"Next draft"}
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Undo,selection:s.lines[0].selection})
+    assert s.draft.body=="Next draft"
+}
+
+test "undo stacks evict the oldest edit and drop history across an oversized snapshot" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    for n in 0..70 {
+        edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:s.lines[0].selection,text:"x",time_ns:n*1000000000})
+    }
+    assert s.history.past.entries.len()==64
+    for _ in 0..70 {restore_body(mut s,false)}
+    assert s.draft.body=="xxxxxx" && s.history.past.bytes==0
+    let old=body_snapshot(s)
+    old.bytes=ui.FIELD_HISTORY_BYTES+1
+    remember_body(mut s.history.future,move old)
+    assert s.history.future.entries.len()==0 && s.history.future.bytes==0
+}
+
+test "backspace at the left boundary does not erase redo" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:s.lines[0].selection,text:"h"})
+    restore_body(mut s,false)
+    edit_field(mut s,0,ui.FieldChange {operation:.Backspace,selection:s.lines[0].selection})
+    restore_body(mut s,true)
+    assert s.draft.body=="h"
+}

@@ -1,0 +1,194 @@
+namespace bloodmail
+
+@derive(Copy)
+struct SignatureLogo {block:u64,id:ui.ImageId,size:ui.Size}
+struct SignatureDisplay {parts:Vec<BodyBlock> = [],logos:Vec<SignatureLogo> = [],omitted:bool=false}
+struct SignatureCache {
+    offline:bool=false,unconfirmed:bool=false,body:bool=false,
+    signature:str="",footer:str="",display:SignatureDisplay=SignatureDisplay {},
+    owner:str="",message:str="",files:Vec<DraftFile> = [],epoch:u64=0,
+    pending:Vec<LogoPart> = []
+}
+struct LogoPart {block:u64,file:DraftFile,source:str=""}
+struct LogoJob {body:bool=false,epoch:u64,message:str,parts:Vec<LogoPart>}
+
+fn signature_file(files:Vec<DraftFile>,src:str)->Option<DraftFile> {
+    if !cid_source(src) {return .None}
+    let match_file:Option<DraftFile> = .None
+    for file in files {
+        if file.contentId!=.Some(src[4..src.len()].clone()) {continue}
+        if match_file.is_some() || file.disposition!="inline" || file.size==0 || file.size>INLINE_LIMIT {return .None}
+        if file.mimeType!="image/png" && file.mimeType!="image/jpeg" {return .None}
+        if (file.providerAttachmentId ?? "").is_empty() {return .None}
+        match_file=.Some(file.clone())
+    }
+    move match_file
+}
+
+@derive(std.Json)
+struct CachedDraftImage {owner:str,message:str,file:DraftFile,source:str}
+
+fn prune_logos(mut d:Draft,owner:str) {
+    let i=d.cached_images.len()
+    while i>0 {
+        i-=1
+        let image=d.cached_images[i]
+        if image.owner!=owner || image.message!=d.messageId || !d.attachments.contains(image.file) {
+            let _=d.cached_images.remove(i) ?? return
+        }
+    }
+}
+
+fn remember_logo(mut s:State,file:DraftFile,source:str) {
+    prune_logos(mut s.draft,s.server.account)
+    for i in 0..s.draft.cached_images.len() {
+        if s.draft.cached_images[i].file==file {
+            s.draft.cached_images[i].source=source.clone()
+            return
+        }
+    }
+    // Each of the body and signature displays can show three validated images.
+    if s.draft.cached_images.len()>=6 {let _=s.draft.cached_images.remove(0) ?? return}
+    s.draft.cached_images.push(CachedDraftImage {owner:s.server.account.clone(),message:s.draft.messageId.clone(),file:file.clone(),source:source.clone()})
+}
+
+fn cached_logo(s:State,file:DraftFile)->Option<str> {
+    if !s.offline || !confirmed_logo_source(s) {return .None}
+    for image in s.draft.cached_images {
+        if image.owner==s.server.account && image.message==s.draft.messageId && image.file==file {
+            return .Some(image.source.clone())
+        }
+    }
+    .None
+}
+
+fn signature_current(s:State,cache:SignatureCache)->bool {
+    if cache.offline!=s.offline || cache.unconfirmed!=s.draft.files_unconfirmed {return false}
+    if !s.writing || cache.owner!=s.server.account || cache.message!=s.draft.messageId || cache.files!=s.draft.attachments {return false}
+    if cache.body {return !s.draft.body_cids.is_empty() && cache.signature==body_image_html(s.draft.body_cids)}
+    s.show_signature && cache.signature==s.draft.signature_html && cache.footer==s.draft.footer_html
+}
+
+fn can_load_logos(s:State)->bool {
+    !s.offline && confirmed_logo_source(s)
+}
+
+fn confirmed_logo_source(s:State)->bool {
+    !s.draft.files_unconfirmed && !s.draft.messageId.is_empty() && !s.server.account.is_empty() && s.mail.owner==s.server.account
+}
+
+fn start_logos(s:State,mut cache:SignatureCache,requests:std.sync.Channel<LookupJob>)->bool {
+    if cache.pending.is_empty() || !can_load_logos(s) || !signature_current(s,cache) {return false}
+    let job=LogoJob {body:cache.body,epoch:cache.epoch,message:cache.message.clone(),parts:cache.pending.clone()}
+    if requests.try_send(.Logos(s.server.clone(),move job)) is .Ok(_) {
+        cache.pending.clear()
+        return true
+    }
+    false
+}
+
+fn fetch_logos(mut server:Server,mut job:LogoJob) needs {http.Client} {
+    for i in 0..job.parts.len() {
+        let file=job.parts[i].file
+        let id=file.providerAttachmentId ?? continue
+        let bytes=download_attachment(mut server,job.message,id,INLINE_LIMIT)
+        if server.error.is_empty() && bytes.len()==file.size {
+            job.parts[i].source="data:${file.mimeType};base64,${std.enc.base64_str(bytes,.Standard)}"
+        }
+    }
+}
+
+fn add_logo(mut display:SignatureDisplay,i:u64,pic:InlinePicture,src:str,mut window:ui.Window)->bool needs {ui.WindowHost} {
+    let img=embedded_image(src) ?? return false
+    let id=window.upload_image(img.pixels,img.w.to_u64(),img.h.to_u64())
+    if id.is_none() {return false}
+    let size=picture_size(pic,img.w.to_f32(),img.h.to_f32(),160.0,48.0)
+    display.logos.push(SignatureLogo {block:i,id,size})
+    true
+}
+
+fn accept_logos(mut s:State,mut cache:SignatureCache,move job:LogoJob,mut window:ui.Window)->bool needs {ui.WindowHost} {
+    if job.message!=cache.message || job.epoch!=cache.epoch || !can_load_logos(s) || !signature_current(s,cache) {return false}
+    for part in job.parts {
+        let pic=cache.display.parts[part.block].picture ?? continue
+        if add_logo(mut cache.display,part.block,pic.clone(),part.source,mut window) {
+            remember_logo(mut s,part.file,part.source)
+        }else{
+            cache.display.omitted=true
+            if cache.display.parts[part.block].text.is_empty() {cache.display.parts[part.block].text="Image unavailable"}
+        }
+    }
+    if cache.body {s.body_display=cache.display.clone()}else{s.signature_display=cache.display.clone()}
+    true
+}
+
+fn embedded_source(src:str)->bool {
+    src.len()<=524288 && (src.starts_with("data:image/png;base64,") || src.starts_with("data:image/jpeg;base64,"))
+}
+
+fn embedded_image(src:str)->Option<image.Image> {
+    if !embedded_source(src) {return .None}
+    let png=src.starts_with("data:image/png;base64,")
+    let start=if png {22u64}else{23u64}
+    let bytes:[u8]=src
+    let data=std.enc.base64_decode_vec(bytes[start..bytes.len],.Standard) ?? return .None
+    if data.len()<8 {return .None}
+    if png {
+        if data[0]!=137 || data[1]!=80 || data[2]!=78 || data[3]!=71 {return .None}
+    }else if data[0]!=255 || data[1]!=216 || data[2]!=255 {return .None}
+    let img=image.decode(data,image.Caps {max_pixels:1048576,max_chunks:2048}) ?? return .None
+    if img.w==0 || img.h==0 {return .None}
+    .Some(move img)
+}
+
+// The window owns the textures even if switching accounts replaces the whole application state.
+fn release_signature(mut cache:SignatureCache,mut window:ui.Window) needs {ui.WindowHost} {
+    for logo in cache.display.logos {window.release_image(logo.id)}
+    cache=SignatureCache {body:cache.body,epoch:cache.epoch+1}
+}
+
+fn prepare_signature(mut s:State,mut cache:SignatureCache,mut window:ui.Window)->bool needs {ui.WindowHost} {
+    let visible=if cache.body {!s.draft.body_cids.is_empty()}else{s.show_signature && (!s.draft.signature_html.is_empty() || !s.draft.footer_html.is_empty())}
+    if !s.writing || !visible {
+        if cache.signature.is_empty() && cache.footer.is_empty() {return false}
+        release_signature(mut cache,mut window)
+        if cache.body {s.body_display=SignatureDisplay {}}else{s.signature_display=SignatureDisplay {}}
+        return true
+    }
+    if signature_current(s,cache) {return false}
+    release_signature(mut cache,mut window)
+    cache.offline=s.offline
+    cache.unconfirmed=s.draft.files_unconfirmed
+    cache.owner=s.server.account.clone()
+    cache.message=s.draft.messageId.clone()
+    cache.files=s.draft.attachments.clone()
+    let markup=if cache.body {
+        cache.signature=body_image_html(s.draft.body_cids)
+        cache.signature.clone()
+    }else{
+        cache.signature=s.draft.signature_html.clone()
+        cache.footer=s.draft.footer_html.clone()
+        signature_markup(s.draft)
+    }
+    let reader=parse_blocks(markup,.Signature)
+    cache.display.parts=move reader.parts
+    for i in 0..cache.display.parts.len() {
+        let .Some(pic)=std.mem.replace(mut cache.display.parts[i].picture,.None) else {continue}
+        if cache.display.logos.len()+cache.pending.len()<3 {
+            if add_logo(mut cache.display,i,pic,pic.src,mut window) {continue}
+            if signature_file(cache.files,pic.src) is .Some(file) {
+                if sample_active(s) && sample_image_source(file.id,file.size) is .Some(src) && add_logo(mut cache.display,i,pic,src,mut window) {continue}
+                if cached_logo(s,file) is .Some(source) && add_logo(mut cache.display,i,pic,source,mut window) {continue}
+                if can_load_logos(s) {
+                    cache.pending.push(LogoPart {block:i,file:move file})
+                    cache.display.parts[i].picture=.Some(move pic)
+                    continue
+                }
+            }
+        }
+        cache.display.omitted=true
+        if cache.display.parts[i].text.is_empty() {cache.display.parts[i].text="Image unavailable"}
+    }
+    if cache.body {s.body_display=cache.display.clone()}else{s.signature_display=cache.display.clone()}
+    true
+}

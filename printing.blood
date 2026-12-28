@@ -1,0 +1,141 @@
+namespace bloodmail
+
+@derive(Copy)
+enum PrintAction { Open, Save, Choose, Confirm }
+enum PrintStage { Preview, Ready(str), Status(str) }
+struct PrintPage {name:str,text:str,stage:PrintStage=.Preview}
+
+fn printable(value:str,multiline:bool)->str {
+    let result=""
+    for ch in value.chars() {
+        if multiline && ch==10 {result.push("\n")}
+        else if ch<32 || (ch>=127 && ch<=159) {result.push(" ")}
+        else {result.push_char(ch)}
+    }
+    result.trim()
+}
+
+fn print_page(m:Message,stamp:str,quotes:bool)->Option<PrintPage> {
+    if m.removed || m.roles.contains("draft") {return .None}
+    let subject=printable(m.subject,false)
+    if subject.is_empty() {subject="No subject"}
+    let lines:Vec<str>=[subject.clone(),"","From: ${printable(m.sender,false)}","Date: $stamp"]
+    if !m.to.is_empty() {lines.push("To: ${printable(std.text.join(m.to,", "),false)}")}
+    if !m.cc.is_empty() {lines.push("Cc: ${printable(std.text.join(m.cc,", "),false)}")}
+    for f in m.files {lines.push("Attachment: ${printable(f.filename,false)}")}
+    lines.push("")
+    if m.blocks.is_empty() {
+        if m.text.is_empty() {return .None}
+        lines.push(printable(m.text,true))
+    } else {
+        for block in m.blocks {
+            if block.quoted && !quotes {continue}
+            let label=printable(block.text,true)
+            if block.picture.is_some() {label="[Image: $label]"}
+            if block.kind is .Bullet {label="• $label"}
+            if block.quoted {label="> ${label.replace("\n","\n> ")}"}
+            lines.push(move label)
+        }
+    }
+    if lines[lines.len()-1].is_empty() {return .None}
+    let text=std.text.join(lines,"\n")
+    if text.len()>262144 {return .None}
+    let name=original_name(subject)
+    .Some(PrintPage {name:"${name[0..name.len()-4]}.pdf",text:move text})
+}
+
+fn print_process(program:str,move args:Vec<str>,input:[u8],limit:u64)->Option<Vec<u8>> needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command(program)
+    cmd.args=move args
+    cmd.timeout_ns=10000000000
+    cmd.env=.Some(["PATH=/usr/bin:/usr/sbin:/bin","LC_ALL=C"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    let out=std.bytes.Bytes.new()
+    let failure:Option<std.sys.IoError>=try {
+        child.write_all(input)?
+        child.close_stdin()
+        while out.len()<=limit {
+            if child.read_stdout_within(mut out,10000000000)?==0 {break}
+        }
+        .None
+    } catch {e=>.Some(e)}
+    if failure is .Some(e) {child.abort();fail e}
+    if out.len()>limit {child.abort();return .None}
+    let status=child.close_exit()?
+    if status!=(std.sys.Exit.Code {code:0u8}) {return .None}
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn print_pdf(text:str)->Option<Vec<u8>> needs {std.sys.Process} {
+    let data=print_process("/usr/sbin/cupsfilter",[
+        "-i","text/plain","-m","application/pdf",
+        "-o","page-left=48","-o","page-right=48","-o","page-top=48","-o","page-bottom=48","-"
+    ],text,16777216) ?? return .None
+    let .Some(bytes)=move data else {return .None}
+    if bytes.len()<8 || !std.bytes.eq(bytes.slice(0,5),"%PDF-") {return .None}
+    .Some(move bytes)
+}
+
+fn default_queue(output:str)->Option<str> {
+    let prefix="system default destination: "
+    if !output.starts_with(prefix) {return .None}
+    let queue=output[prefix.len()..output.len()].trim()
+    if queue.is_empty() || queue.starts_with("-") || queue.len()>127 {return .None}
+    for ch in queue.chars() {
+        if !std.text.is_alphanumeric(ch) && ch!=45 && ch!=95 && ch!=46 {return .None}
+    }
+    .Some(move queue)
+}
+
+fn prepare_print(mut s:State) {
+    if s.writing || !(s.panel is .Mail) {return}
+    let .Some(row)=s.selected else {return}
+    if row>=s.visible.threads.len() {return}
+    let members=s.visible.threads[row].members
+    if s.focus>=members.len() {return}
+    let m=s.mail.items[reader_member(members,s.focus)]
+    let stamp=mail_date(s.zone,m.time,"%b %d, %Y %H:%M")
+    let .Some(page)=print_page(m,stamp,s.revealed.contains(m.id)) else {
+        s.notice="Print needs a loaded message with visible text up to 256 KB"
+        return
+    }
+    s.panel=.Print(move page)
+}
+
+fn print_action(mut s:State,action:PrintAction) needs {std.sys.Process,std.sys.Env,std.sys.Fs,ui.desktop.Host} {
+    let .Print(page)=s.panel else {return}
+    if action is .Open {return}
+    if action is .Save {
+        let .Some(pdf)=print_pdf(page.text) else {s.notice="Could not create PDF";return}
+        s.notice=save_bytes(page.name,pdf,"message.pdf")
+        return
+    }
+    if std.os.args().contains("--headless-render") {s.notice="Printing disabled during tests";return}
+    if action is .Choose {
+        let result=print_process("/usr/bin/lpstat",["-d"],"",4096) ?? .None
+        let .Some(data)=result else {s.notice="Set a default printer in System Settings";return}
+        let .Some(queue)=default_queue(std.text.from_utf8_lossy(data)) else {s.notice="No default printer found";return}
+        s.panel=.Print(PrintPage {stage:.Ready(move queue),..page.clone()})
+        return
+    }
+    let .Ready(queue)=page.stage else {return}
+    let .Some(pdf)=print_pdf(page.text) else {s.notice="Could not create PDF";return}
+    let sent=print_process("/usr/bin/lp",["-d",queue.clone(),"-t","Blood Mail","-"],pdf,4096) ?? .None
+    let status=if sent.is_some() {"Submitted to $queue"}else{"Check the printer queue before retrying"}
+    s.panel=.Print(PrintPage {stage:.Status(move status),..page.clone()})
+}
+
+fn print_view(page:PrintPage,mut v:ui.View<Msg>,colors:Palette) {
+    v.row("actions",ui.Box {w:.Fill,align:.Center,gap:10.0}) {mut v =>
+        v.text("title","Print message",font(mut v,colors.text,22.0,true))
+        v.space()
+        chip(mut v,colors,"save","Save PDF   ⌘ S",.Print(.Save))
+        if page.stage is .Preview {chip(mut v,colors,"print","Check default printer",.Print(.Choose))}
+        if page.stage is .Ready(queue) {chip(mut v,colors,"confirm","Print to $queue",.Print(.Confirm))}
+    }
+    let note=if page.stage is .Status(status) {status.clone()}else{"Text preview · Attachments and images are listed only."}
+    v.text_box("note",note,.Fill,.Hug,font(mut v,colors.secondary,13.0,false))
+    v.col("paper",ui.Box {w:.Fill,pad:ui.Insets.all(28.0),style:surface(mut v,0xffffff,6.0)}) {mut v =>
+        v.text_box("message",page.text,.Fill,.Hug,v.style(ui.Style {color:.Some(color(0x202020)),font:ui.Font.sized(14.0,ui.FACE_MONO)}))
+    }
+}

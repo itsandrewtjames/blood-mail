@@ -1,0 +1,253 @@
+namespace bloodmail
+
+struct SearchForm {
+    place:str="", picking:bool=false, combined:Option<Menu> = .None, account:str="",
+    terms:str="", sender:str="", recipient:str="", subject:str="", without:str="",
+    filename:str="", after:str="", before:str="", unread:bool=false, starred:bool=false, files:bool=false
+}
+
+enum FilterAction {
+    Open, Locations, Location(str), Account(str), Terms(str), Sender(str), Recipient(str), Subject(str), Without(str), Filename(str), After(str), Before(str),
+    Unread, Starred, Files, Clear, Run
+}
+
+fn search_form(query:str,move combined:Option<Menu>)->SearchForm {
+    let f=SearchForm {combined:move combined}
+    let .Some(tokens)=search_tokens(query) else {f.terms=query.clone();return move f}
+    let remaining=Vec.new<str>()
+    // Only the last positive in: operator sets the candidate mailbox.
+    let last_place=tokens.len()
+    for i in 0..tokens.len() {
+        if fold(tokens[i]).starts_with("in:") {last_place=i}
+    }
+    for i in 0..tokens.len() {
+        let token=tokens[i]
+        let parsed=MailSearch {}
+        add_search_term(mut parsed,fold(token),[],f.combined.is_some())
+        if !parsed.problem.is_empty() || parsed.terms.is_empty() ||
+            (parsed.terms[0].field=="in" && i!=last_place) || !restore_filter(mut f,token,parsed.terms[0]) {
+            remaining.push(token.clone())
+        }
+    }
+    f.terms=std.text.join(remaining," ")
+    move f
+}
+
+fn restore_filter(mut f:SearchForm,token:str,term:SearchTerm)->bool {
+    if term.exclude && term.field!="any" {return false}
+    let start=if term.field=="any" {if term.exclude {1u64}else{0u64}}else{(token.find(":") ?? 0)+1}
+    let raw=token[start..token.len()]
+    let v=if term.phrase && raw.len()>=2 && raw.ends_with("\"") {raw[1..raw.len()-1].clone()}else{raw.clone()}
+    if v.is_empty() || v.trim()!=v || v.contains("\"") {return false}
+    if term.field=="from" && f.sender.is_empty() {f.sender=move v}
+    else if term.field=="to" && f.recipient.is_empty() {f.recipient=move v}
+    else if term.field=="subject" && f.subject.is_empty() {f.subject=move v}
+    else if term.field=="filename" && f.filename.is_empty() {f.filename=move v}
+    else if term.field=="account" && f.account.is_empty() {f.account=move v}
+    else if term.field=="after" && f.after.is_empty() {f.after=move v}
+    else if term.field=="before" && f.before.is_empty() {f.before=move v}
+    else if term.field=="in" && f.place.is_empty() {f.place=term.value.clone()}
+    else if term.field=="has" && term.value=="attachment" {f.files=true}
+    else if term.field=="is" && term.value=="unread" {f.unread=true}
+    else if term.field=="is" && term.value=="starred" {f.starred=true}
+    else if term.exclude && f.without.is_empty() {f.without=move v}
+    else {return false}
+    true
+}
+
+fn mailbox_title(place:str,combined:bool)->str {
+    match place {
+        "all"=>"All Mail"
+        "inbox"=>"Inbox"
+        "archive"=>"Archive"
+        "sent"=>"Sent"
+        "drafts"=>"Drafts"
+        "starred"=>"Starred"
+        "spam"=>"Spam"
+        "trash"=>"Trash"
+        "anywhere"=>"Anywhere"
+        _=>if combined {"Inbox"}else{"All Mail"}
+    }
+}
+
+fn advanced_query(f:SearchForm)->str {
+    let q=f.terms.trim().clone()
+    if f.combined.is_some() && !f.account.trim().is_empty() {q.push(" account:\"${f.account.trim()}\"")}
+    if !f.sender.trim().is_empty() {q.push(" from:\"${f.sender.trim()}\"")}
+    if !f.recipient.trim().is_empty() {q.push(" to:\"${f.recipient.trim()}\"")}
+    if !f.subject.trim().is_empty() {q.push(" subject:\"${f.subject.trim()}\"")}
+    if !f.without.trim().is_empty() {q.push(" -\"${f.without.trim()}\"")}
+    if !f.filename.trim().is_empty() {q.push(" filename:\"${f.filename.trim()}\"")}
+    if !f.after.trim().is_empty() {q.push(" after:${f.after.trim()}")}
+    if !f.before.trim().is_empty() {q.push(" before:${f.before.trim()}")}
+    if !f.place.is_empty() {q.push(" in:${f.place}")}
+    if f.unread {q.push(" is:unread")}
+    if f.starred {q.push(" is:starred")}
+    if f.files {q.push(" has:attachment")}
+    q.trim().clone()
+}
+
+fn advanced_problem(f:SearchForm,q:str)->str {
+    for value in [f.account.clone(),f.sender.clone(),f.recipient.clone(),f.subject.clone(),f.without.clone(),f.filename.clone()] {
+        if value.contains("\"") {return "Remove quotation marks from individual filters"}
+    }
+    for value in [f.after.clone(),f.before.clone()] {
+        if value.trim().is_empty() {continue}
+        let _=std.time.parse_date(value.trim().replace("/","-")) catch { std.Malformed { .. } => {return "Use a YYYY-MM-DD date"} }
+    }
+    let plan=parse_filters(q,[],f.combined.is_some())
+    if !plan.problem.is_empty() {return plan.problem.clone()}
+    let start:u64=0
+    for term in plan.terms {
+        if term.field=="after" && !term.exclude && term.date_ms>start {start=term.date_ms}
+    }
+    for term in plan.terms {
+        if term.field=="before" && !term.exclude && term.date_ms<=start && start>0 {return "Before must be later than After"}
+    }
+    ""
+}
+
+fn cancel_combined_filters(mut s:State)->bool {
+    if s.panel is .Advanced(form) && form.combined is .Some(previous) {
+        s.panel=.Commands(previous.clone())
+        return true
+    }
+    false
+}
+
+fn edit_filters(mut s:State,move action:FilterAction)->Option<str> {
+    if action is .Open {
+        if s.panel is .Commands(menu) && menu.kind is .Combined {
+            if s.combined.online is .Waiting(_,_) || s.combined.online is .Queued(_) {return .None}
+            s.panel=.Advanced(search_form(menu.query,.Some(menu.clone())))
+        }else{s.panel=.Advanced(search_form(s.search,.None))}
+        return .None
+    }
+    if s.panel is .Advanced(current) {
+        let f=current.clone()
+        match action {
+            .Open => {}
+            .Clear => f=SearchForm {combined:current.combined.clone()}
+            .Locations => f.picking=!f.picking
+            .Location(q) => {f.place=move q;f.picking=false}
+            .Account(q) => f.account=move q
+            .Terms(q) => f.terms=move q
+            .Sender(q) => f.sender=move q
+            .Recipient(q) => f.recipient=move q
+            .Subject(q) => f.subject=move q
+            .Without(q) => f.without=move q
+            .Filename(q) => f.filename=move q
+            .After(q) => f.after=move q
+            .Before(q) => f.before=move q
+            .Unread => f.unread=!f.unread
+            .Starred => f.starred=!f.starred
+            .Files => f.files=!f.files
+            .Run => {
+                let q=advanced_query(f)
+                if advanced_problem(f,q).is_empty() {
+                    if f.combined.is_some() {
+                        s.panel=.Commands(combined_menu(mut s.combined,q))
+                        return .None
+                    }
+                    s.panel=.Mail
+                    return .Some(move q)
+                }
+            }
+        }
+        s.panel=.Advanced(move f)
+    }
+    .None
+}
+
+fn advanced_view(f:SearchForm,c:Palette,mut v:ui.View<Msg>) {
+    let field=ui.FieldSpec {h:.Fixed(36.0),style:v.style(ui.Style {bg:.Some(color(c.card)),color:.Some(color(c.text)),radius:8.0,border:.Some(color(c.border)),border_w:1.0,font:ui.Font.sized(15.0,0u8),pad:ui.Insets.xy(12.0,5.0)})}
+    v.text("title",if f.combined.is_some() {"Search across accounts"}else{"Advanced search"},font(mut v,c.text,22.0,true))
+    v.row("terms-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Search terms",font(mut v,c.secondary,14.0,false))}
+        v.field("terms","Words or operators",f.terms,field,filter_terms)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    if f.combined.is_some() {
+        v.row("account-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+            v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Account",font(mut v,c.secondary,14.0,false))}
+            v.field("account","Email address or part of it",f.account,field,filter_account)
+            v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+        }
+    }
+    v.row("sender-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","From",font(mut v,c.secondary,14.0,false))}
+        v.field("sender","Name or address",f.sender,field,filter_sender)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("recipient-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","To",font(mut v,c.secondary,14.0,false))}
+        v.field("recipient","Name or address",f.recipient,field,filter_recipient)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("subject-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Subject",font(mut v,c.secondary,14.0,false))}
+        v.field("subject","Exact phrase",f.subject,field,filter_subject)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("without-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Exclude",font(mut v,c.secondary,14.0,false))}
+        v.field("without","Word or phrase",f.without,field,filter_without)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("filename-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Filename",font(mut v,c.secondary,14.0,false))}
+        v.field("filename","Attachment name",f.filename,field,filter_filename)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("after-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","After",font(mut v,c.secondary,14.0,false))}
+        v.field("after","YYYY-MM-DD",f.after,field,filter_after)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("before-row",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+        v.col("label",ui.Box {w:.Fixed(108.0)}) {mut v => v.text("text","Before",font(mut v,c.secondary,14.0,false))}
+        v.field("before","YYYY-MM-DD",f.before,field,filter_before)
+        v.on_key(.Enter,ui.Mods {},.Advanced(.Run))
+    }
+    v.row("filters",ui.Box {gap:10.0}) {mut v =>
+        chip(mut v,c,"unread",if f.unread {"✓ Unread"}else{"Unread"},.Advanced(.Unread))
+        chip(mut v,c,"star",if f.starred {"✓ Starred"}else{"Starred"},.Advanced(.Starred))
+        chip(mut v,c,"files",if f.files {"✓ Has attachment"}else{"Has attachment"},.Advanced(.Files))
+        let place=mailbox_title(f.place,f.combined.is_some())
+        chip(mut v,c,"place","In $place  ▾",.Advanced(.Locations))
+    }
+    if f.picking {
+        let choices=["all","inbox","archive","sent","drafts","starred","spam","trash","anywhere"]
+        let columns=if v.width()>=1060.0 {9u64}else{3u64}
+        for row in 0..choices.len()/columns {
+            v.row("places$row",ui.Box {gap:8.0}) {mut v =>
+                for i in 0..columns {
+                    let place=choices[row*columns+i]
+                    let title=mailbox_title(place,false)
+                    let active=title==mailbox_title(f.place,f.combined.is_some())
+                    chip(mut v,c,place,if active {"✓ $title"}else{title.clone()},.Advanced(.Location(place.clone())))
+                }
+            }
+        }
+    }
+    let q=advanced_query(f)
+    let problem=advanced_problem(f,q)
+    let preview=if !q.is_empty() {q.clone()}else if f.combined.is_some() {"Combined inbox"}else{"All mail"}
+    v.text("preview",if problem.is_empty() {preview}else{problem},font(mut v,c.secondary,14.0,false))
+    v.row("actions",ui.Box {gap:10.0}) {mut v =>
+        if problem.is_empty() {chip(mut v,c,"run","Search   ⌘ ↵",.Advanced(.Run))}
+        chip(mut v,c,"clear","Clear filters",.Advanced(.Clear))
+        chip(mut v,c,"cancel","Cancel",.Back)
+    }
+}
+
+fn filter_terms(move q:str)->Msg {.Advanced(.Terms(move q))}
+fn filter_sender(move q:str)->Msg {.Advanced(.Sender(move q))}
+fn filter_recipient(move q:str)->Msg {.Advanced(.Recipient(move q))}
+fn filter_subject(move q:str)->Msg {.Advanced(.Subject(move q))}
+fn filter_without(move q:str)->Msg {.Advanced(.Without(move q))}
+fn filter_filename(move q:str)->Msg {.Advanced(.Filename(move q))}
+fn filter_after(move q:str)->Msg {.Advanced(.After(move q))}
+fn filter_before(move q:str)->Msg {.Advanced(.Before(move q))}
+
+fn filter_account(move q:str)->Msg {.Advanced(.Account(move q))}

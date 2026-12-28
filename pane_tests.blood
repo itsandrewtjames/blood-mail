@@ -1,0 +1,66 @@
+namespace bloodmail
+
+test "clamp a split layout without changing the preferred width on a narrow display" {
+    assert pane_width(960.0,400.0)==0.0
+    assert pane_width(1040.0,400.0)==280.0
+    assert pane_width(1240.0,400.0)==400.0
+    assert pane_width(1440.0,650.0)==500.0
+    assert pane_width(1240.0,2.0)==274.0
+    assert pane_index(-1.0,20)==0 && pane_index(76.9,20)==0
+    assert pane_index(77.0,20)==1 && pane_index(100000.0,20)==20
+}
+
+test "reading pane position survives restart and is isolated by account and session" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=delta_server()
+        assert !load_pane(server).expanded && load_pane(server).mode is .List && !load_pane(server).light
+        assert store_pane(server,ReadingPane {expanded:true,mode:.Pinned,light:true,collapsed:true,width:387.0})
+        let restored=load_pane(server)
+        assert restored.expanded && restored.mode is .Pinned && restored.light && restored.collapsed && restored.width==387.0
+        server.account="b"
+        assert !load_pane(server).expanded && load_pane(server).mode is .List && !load_pane(server).light
+        server.account="a"
+        server.cookie="different"
+        assert !load_pane(server).expanded && load_pane(server).mode is .List && !load_pane(server).light
+    }
+}
+
+test "expanded previews move row boundaries and keep the focused conversation visible" {
+    let s=State {server:Server {},mail:split_fixture()}
+    filter_mail(mut s)
+    let compact=s.layout.clone()
+    assert compact.offsets.len()==2
+    s.pane.expanded=true
+    filter_mail(mut s)
+    assert s.layout.offsets[1]==compact.offsets[1]+24
+    assert s.layout.total==compact.total+48
+    assert first_visible(s.layout,compact.offsets[1].to_f32())==0
+    assert first_visible(s.layout,s.layout.offsets[1].to_f32())==1
+    assert keep_visible(s.layout,1,100.0,0.0)==s.layout.total.to_f32()-100.0
+}
+
+test "page through complete pane rows after resize and clamp at either edge" {
+    assert pane_page(0,40,780.0,true)==9
+    assert pane_page(9,40,780.0,false)==0
+    assert pane_page(9,40,530.0,true)==15
+    assert pane_page(15,40,530.0,false)==9
+    assert pane_page(38,40,780.0,true)==39
+    assert pane_page(4,40,780.0,false)==0
+    assert pane_page(0,2,70.0,true)==1
+    assert pane_page(0,0,780.0,true)==0
+}
+
+test "a pinned list waits for explicit selection and survives leaving the reader" {
+    let s=saved_state()
+    filter_mail(mut s)
+    assert s.selected.is_none() && !split_reader(s,1240.0)
+    s.pane.mode=.Pinned
+    assert split_reader(s,1240.0) && !split_reader(s,960.0)
+    open_thread(mut s,0)
+    assert s.selected.is_some() && split_reader(s,1240.0)
+    dismiss_view(mut s)
+    assert s.selected.is_none() && split_reader(s,1240.0)
+    s.pane.mode=.Reader
+    assert !split_reader(s,1240.0)
+}

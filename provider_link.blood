@@ -1,0 +1,44 @@
+namespace bloodmail
+
+struct ProviderLink { title:str, url:str }
+
+fn provider_link(s:State)->Option<ProviderLink> {
+    if s.writing || s.accounts.is_empty() || s.server.account.is_empty() || s.server.account!=s.mail.owner {return .None}
+    let account=s.accounts[0]
+    if account.id!=s.server.account {return .None}
+    let .Some(open)=s.selected else {return .None}
+    if open>=s.visible.threads.len() {return .None}
+    let thread=s.visible.threads[open]
+    for index in thread.members {
+        if index>=s.mail.items.len() {return .None}
+        let m=s.mail.items[index]
+        if m.removed || m.roles.contains("draft") {continue}
+        if m.thread!=thread.id || m.id.is_empty() {return .None}
+        if account.account.provider=="google" && !account.email.is_empty() {
+            let url="https://mail.google.com/mail/u/?authuser=${url_part(account.email)}#all/${url_part(m.id)}"
+            if web_link(url)!=url {return .None}
+            return .Some(ProviderLink {title:"Open in Gmail",url:move url})
+        }
+        if account.account.provider=="microsoft" {
+            let .Some(url)=m.external_url else {return .None}
+            if !url.starts_with("https://outlook.office.com/") && !url.starts_with("https://outlook.office365.com/") && !url.starts_with("https://outlook.live.com/") {return .None}
+            if web_link(url)!=url {return .None}
+            return .Some(ProviderLink {title:"Open in Outlook",url:url.clone()})
+        }
+        return .None
+    }
+    .None
+}
+
+fn provider_key(mut s:State,now:u64) {
+    if s.provider_prefix is .Some(start) && now>=start && now-start<=900 {
+        s.provider_prefix=.None
+        review_provider(mut s)
+    }else{s.provider_prefix=.Some(now)}
+}
+
+fn review_provider(mut s:State) {
+    if !(s.panel is .Mail) {return}
+    let .Some(link)=provider_link(s) else {s.notice="Provider link unavailable";return}
+    s.panel=.Link(link.url.clone())
+}

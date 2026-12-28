@@ -1,0 +1,114 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ServerProfile {origin:str="",port:str="34210"}
+
+enum SetupAction { Edit, Origin(str), Port(str), Save }
+
+fn guided_launch(mode:str,args:Vec<str>)->bool needs {std.sys.Env} {
+    mode.is_empty() && std.sys.Env.var("BLOOD_MAIL_URL").is_none() && std.sys.Env.var("BLOOD_MAIL_RUN").is_none() &&
+        !args.contains("--headless-render") && !args.contains("--https") && !args.contains("--keychain") && !args.contains("--memory-credentials")
+}
+
+fn profile_folder()->str needs {std.sys.Env} {
+    if std.sys.Env.var("BLOOD_MAIL_RUN") is .Some(path) {return path.clone()}
+    if !guided_launch(std.sys.Env.var("BLOOD_MAIL_MODE") ?? "",std.os.args()) {return ""}
+    let home=std.sys.Env.var("HOME") ?? return ""
+    if !home.starts_with("/") || home=="/" {return ""}
+    std.path.join(home,"Library/Application Support/Blood Mail")
+}
+
+fn valid_profile(folder:str,p:ServerProfile)->bool {
+    folder.starts_with("/") && folder!="/" && https_origin(p.origin) && login_port(p.port).is_some()
+}
+
+fn read_profile(folder:str)->Option<ServerProfile> needs {std.sys.Fs} {
+    if !folder.starts_with("/") || folder=="/" {return .None}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder,"server.json"),1024) ?? return .None
+    let p=std.json.decode<ServerProfile>(data.to_str() ?? "") ?? return .None
+    if !valid_profile(folder,p) {return .None}
+    .Some(move p)
+}
+
+fn save_profile(folder:str,p:ServerProfile)->bool needs {std.sys.Fs} {
+    if !valid_profile(folder,p) {return false}
+    std.sys.Fs.make_dir_all(folder) ?? return false
+    let data=std.bytes.of_str(std.json.encode(p))
+    std.sys.Fs.write_atomic(std.path.join(folder,"server.json"),data.view_of()) ?? return false
+    true
+}
+
+fn profile_server(p:ServerProfile)->Server needs {std.sys.Env,ui.desktop.CredentialHost} {
+    let server=load_desktop_session(p.origin,profile_folder(),"",true)
+    server.setup_port=p.port.clone()
+    move server
+}
+
+fn reload_server(server:Server)->Server needs {std.sys.Fs,std.sys.Env,ui.desktop.CredentialHost} {
+    if server.setup_port.is_empty() {return configure_desktop()}
+    profile_server(ServerProfile {origin:server.url.clone(),port:server.setup_port.clone()})
+}
+
+fn guided_start()->State needs {ui.desktop.CredentialHost,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,http.Client} {
+    let p=read_profile(profile_folder()) ?? return State {server:Server {},panel:.Setup(ServerProfile {}),offline:true}
+    load_session(profile_server(p),.CachedFirst)
+}
+
+fn edit_setup(mut s:State,action:SetupAction) needs {ui.desktop.CredentialHost,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,http.Client} {
+    if action is .Edit {
+        if !(s.panel is .Welcome) || s.server.setup_port.is_empty() {return}
+        let p=ServerProfile {origin:s.server.url.clone(),port:s.server.setup_port.clone()}
+        s=State {server:Server {},panel:.Setup(move p),offline:true}
+        return
+    }
+    let .Setup(form)=s.panel else {return}
+    let p=form.clone()
+    s.notice=""
+    match action {
+        .Edit=>return
+        .Origin(value)=>p.origin=value.clone()
+        .Port(value)=>p.port=value.clone()
+        .Save=>{
+            p.origin=fold(p.origin.trim())
+            if p.origin.ends_with("/") {p.origin=p.origin[0..p.origin.len()-1].clone()}
+            p.port=p.port.trim().clone()
+            if !https_origin(p.origin) {s.notice="Enter an HTTPS server address without a path.";return}
+            if login_port(p.port).is_none() {s.notice="Choose a port from 1024 to 65535.";return}
+            if !save_profile(profile_folder(),p) {s.notice="Could not save settings. Check folder permissions.";return}
+            s=load_session(profile_server(p),.CachedFirst)
+            return
+        }
+    }
+    s.panel=.Setup(move p)
+}
+
+fn setup_view(form:ServerProfile,notice:str,mut v:ui.View<Msg>) {
+    let c=palette(false)
+    let hint=font(mut v,c.secondary,15.0,false)
+    let label=font(mut v,c.text,15.0,true)
+    let field=ui.FieldSpec {h:.Fixed(44.0),style:v.style(ui.Style {bg:.Some(color(c.card)),color:.Some(color(c.text)),radius:8.0,border:.Some(color(c.border)),border_w:1.0,font:ui.Font.sized(16.0,0u8),pad:ui.Insets.xy(12.0,5.0)})}
+    let button=v.style(ui.Style {bg:.Some(color(c.brand)),color:.Some(color(0x19191d)),radius:9.0,pad:ui.Insets.xy(16.0,8.0),font:ui.Font.sized(16.0,1u8)})
+    v.col("setup",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,style:surface(mut v,c.background,0.0)}) {mut v =>
+        v.col("form",ui.Box {w:.Fixed(432.0),gap:14.0}) {mut v =>
+            v.row("brand",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                symbol(mut v,"mark","drop.fill",c.brand)
+                v.text("name","Blood Mail",label)
+                v.text("release","ALPHA",font(mut v,c.brand,12.0,true))
+            }
+            v.text("heading","Connect to Inbox Zero",font(mut v,c.text,28.0,true))
+            v.text("description","Use a test account on a server you trust.",hint)
+            v.text("address-label","Server address",label)
+            v.field("address","https://mail.example.org",form.origin,field,setup_origin)
+            v.on_key(.Enter,ui.Mods {},.Setup(.Save))
+            v.text("port-label","Callback port",label)
+            v.field("port","34210",form.port,field,setup_port)
+            v.on_key(.Enter,ui.Mods {},.Setup(.Save))
+            v.text("help","Use the port configured by your server administrator.",hint)
+            v.button_box("save","Continue",.Fixed(432.0),.Fixed(44.0),button,.Setup(.Save))
+            if !notice.is_empty() {v.text("status",notice,font(mut v,c.brand,15.0,false))}
+        }
+    }
+}
+
+fn setup_origin(move value:str)->Msg {.Setup(.Origin(move value))}
+fn setup_port(move value:str)->Msg {.Setup(.Port(move value))}

@@ -1,0 +1,120 @@
+namespace bloodmail
+
+fn ordered_account_ids(s:State)->Vec<str> {
+    // Keep the active account first in the mailbox snapshot regardless of its position here.
+    let ids=Vec.new<str>()
+    for id in s.account_order {
+        if ids.contains(id) {continue}
+        for account in s.accounts {
+            if account.id==id {ids.push(id.clone());break}
+        }
+    }
+    for account in s.accounts {
+        if !ids.contains(account.id) {ids.push(account.id.clone())}
+    }
+    move ids
+}
+
+fn account_menu(s:State,query:str)->Menu {
+    let choices=Vec.new<Choice>()
+    for id in ordered_account_ids(s) {
+        for account in s.accounts {
+            if account.id!=id {continue}
+            let hint=if account.account.disconnectedAt.is_some() {"Disconnected"}else if account.id==s.server.account {"Current"}else{""}
+            choices.push(Choice {title:account.email.clone(),hint,action:.Account(account.id.clone())})
+            break
+        }
+    }
+    filtered_menu(.Accounts,query,move choices)
+}
+
+fn reorder_account(mut s:State,down:bool) needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Commands(menu)=s.panel else {return}
+    if !(menu.kind is .Accounts) || !menu.query.is_empty() {return}
+    let i=menu.index
+    if i>=menu.choices.len() || (down && i+1==menu.choices.len()) || (!down && i==0) {return}
+    let next=if down {i+1}else{i-1}
+    let ids=Vec.new<str>()
+    for choice in menu.choices {
+        let .Account(id)=choice.action else {return}
+        ids.push(id.clone())
+    }
+    let moved=ids[i].clone()
+    ids[i]=ids[next].clone()
+    ids[next]=move moved
+    if !store_order(s.server,ids) {s.notice="Cannot save account order";return}
+    s.account_order=move ids
+    let updated=account_menu(s,"")
+    updated.index=next
+    s.panel=.Commands(move updated)
+}
+
+fn store_order(server:Server,ids:Vec<str>)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Some(ctx)=cache_context(server) else {return false}
+    defer std.mem.volatile_zero(mut ctx.key)
+    cache_put(ctx,"account-order",std.json.encode(ids))
+}
+
+fn restore_snapshot(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    if cache_context(s.server) is .Some(ctx) {
+        defer std.mem.volatile_zero(mut ctx.key)
+        if cache_get(ctx,"account-order") is .Some(data) {
+            s.account_order=std.json.Cursor.new(data.view_of()).decode<Vec<str>>() ?? []
+        }
+    }
+    let .Some(cache)=load_cache(s.server) else {return}
+    s.server.account=cache.mail.owner.clone()
+    s.accounts=move cache.accounts
+    s.mail=move cache.mail
+    s.splits=move cache.splits
+    s.split=preferred_split(s.splits)
+    s.labels=move cache.labels
+    s.sending=move cache.sending
+    if !cache.drafts.is_empty() {
+        let d=cache.drafts[0].clone()
+        d.sync=transition_save(d.sync,.Restart(s.now))
+        let resumable=d.upload.is_none() && !d.files_unconfirmed && !d.attachment_failed &&
+            (d.sync is .Idle || d.sync is .Saved || d.sync is .Edited(_))
+        if cache.minimized && resumable && !pending_delivery(s.sending) {
+            s.minimized=.Some(move d)
+        }else{
+            s.draft=move d
+            s.writing=s.sending.status!="accepted" && s.sending.status!="uncertain"
+        }
+    }
+    s.cached=true
+    filter_mail(mut s)
+}
+
+fn switch_account(mut s:State,id:str) needs {http.Client,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    s.panel=.Mail
+    if id==s.server.account {return}
+    if s.sending.status=="accepted" || s.sending.status=="uncertain" {
+        s.notice="Check pending send before switching accounts"
+        return
+    }
+    let index=s.accounts.len()
+    for i in 0..s.accounts.len() {if s.accounts[i].id==id {index=i;break}}
+    if index==s.accounts.len() {s.notice="Account no longer connected";return}
+    let candidate=State {zone:s.zone.clone(),server:Server {store:s.server.store.clone(),graph_origin:s.server.graph_origin.clone(),
+        url:s.server.url.clone(),cookie:s.server.cookie.clone(),account:id.clone()},now:s.now,offline:s.offline}
+    restore_snapshot(mut candidate)
+    if s.offline {
+        if !candidate.cached {s.notice="Connect to load this account first";return}
+        // Use the current roster even when the destination snapshot predates an account change.
+        candidate.accounts=s.accounts.clone()
+        candidate.accounts[0]=s.accounts[index].clone()
+        candidate.accounts[index]=s.accounts[0].clone()
+    } else {
+        reconnect(mut candidate)
+        if !candidate.server.error.is_empty() {s.server.error=candidate.server.error.clone();return}
+    }
+    // Pin the displayed slots before the active mailbox moves to index zero.
+    let ids=ordered_account_ids(s)
+    if candidate.account_order!=ids {
+        if !store_order(candidate.server,ids) {candidate.notice="Account order could not be saved"}
+        candidate.account_order=move ids
+    }
+    restore_pane(mut candidate)
+    s=move candidate
+}

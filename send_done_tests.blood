@@ -1,0 +1,48 @@
+namespace bloodmail
+
+test "archive transfers exactly once after confirmation in the same mailbox" {
+    let s=sample_state()
+    s.mail=split_fixture()
+    s.mail.owner="sample"
+    s.mail.items[0].roles=["sent"]
+    s.draft.replyId=.Some("m1")
+    s.draft.threadId=.Some("thread1")
+    let ids=done_targets(s)
+    assert ids.len()==1 && ids[0]=="m2"
+    let edit=LocalEdit {id:"archive-id",owner:"sample",action:"archive",ids:move ids}
+    let send=PendingSend {id:"send-id",account:"sample",archive:.Some(edit.clone())}
+    for status in ["prepared","accepted","uncertain","failed","cancelled"] {
+        send.status=status.clone()
+        assert release_archive(mut send,"sample").is_none()
+    }
+    send.status="confirmed"
+    let pending=std.json.decode<PendingSend>(std.json.encode(send))?
+    assert release_archive(mut pending,"foreign").is_none()
+    let .Some(action)=release_archive(mut pending,"sample") else {assert false;return}
+    assert action.id=="archive-id" && action.ids==edit.ids
+    assert release_archive(mut pending,"sample").is_none()
+}
+
+test "undo preserves the original thread and a later arrival survives sending and archiving" {
+    let s=sample_state()
+    s.mail=split_fixture()
+    s.mail.owner="sample"
+    s.draft.replyId=.Some("m1")
+    s.draft.threadId=.Some("thread1")
+    let edit=LocalEdit {id:"done",owner:"sample",action:"archive",ids:done_targets(s)}
+    assert edit.ids.len()==2
+    assert sample_send(mut s,"cancel",1)
+    s.sending.archive=.Some(edit.clone())
+    assert sample_finish(mut s,"cancel",2,true)
+    assert done_targets(s).len()==2 && s.writing
+    assert sample_send(mut s,"send",10)
+    s.sending.archive=.Some(edit.clone())
+    s.mail.items[2].thread="thread1"
+    assert !sample_finish(mut s,"cancel",5010,false)
+    assert sample_finish(mut s,"send",5010,false)
+    for m in s.mail.items {
+        if m.id=="m3" {assert m.roles.contains("inbox")}
+        if edit.ids.contains(m.id) {assert !m.roles.contains("inbox")}
+    }
+    assert s.mail.items[0].roles.contains("sent")
+}

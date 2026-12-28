@@ -1,0 +1,25 @@
+namespace bloodmail
+
+test "badge follows the active inbox across combined search and session lock" {
+    let s=saved_state()
+    s.visible.unread=7
+    s.combined.unread=12
+    s.panel=.Commands(Menu {kind:.Combined,query:"meeting"})
+    assert inbox_badge(s)==12
+    s.panel=.Mail
+    assert inbox_badge(s)==7
+    s.panel=.Locked
+    assert inbox_badge(s)==0
+    s.panel=.SignedOut
+    assert inbox_badge(s)==0
+}
+
+test "badge skips unchanged frames and clears on zero" {
+    provide {ui.desktop.Host.Memory,std.sys.Host} {
+        let previous:Option<u64> = .None
+        sync_badge(mut previous,3,false)
+        sync_badge(mut previous,3,false)
+        sync_badge(mut previous,0,false)
+        assert ui.desktop.MemoryDesktopCtrl.badge_history()==[.Some("3"),.None]
+    }
+}

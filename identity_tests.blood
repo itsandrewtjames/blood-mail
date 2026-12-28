@@ -1,0 +1,185 @@
+namespace bloodmail
+
+test "reply all uses the addressed alias and omits all the owner's senders" {
+    let book=IdentityBook {addresses:[Sender {email:"me@example.com",isDefault:true},Sender {email:"team@example.com",name:.Some("Team"),signature:.Some("<b>Team</b>")}]}
+    let message=delta_fixture().items[0].clone()
+    message.to=["Team <TEAM@example.com>","person@example.com"]
+    message.cc=["me@example.com","team@example.com","copy@example.com"]
+    let (to,cc)=reply_as(message,"me@example.com",true,book.addresses)
+    assert to=="dana@example.com" && cc=="copy@example.com, person@example.com"
+    let .Some(index)=preferred_sender(book,message.to,"me@example.com") else {assert false;return}
+    assert index==1
+    let d=Draft {signature_id:"default"}
+    use_sender(mut d,book,index)
+    assert d.sender=="\"Team\" <team@example.com>" && d.signature_html=="<b>Team</b>"
+}
+
+test "signed body round trips without duplicating markup or trusting unknown sender headers" {
+    let book=IdentityBook {addresses:[Sender {email:"me@example.com"}],signatures:Signatures {signatureHtml:"<b>Regards</b>",footerHtml:"<p>Footer</p>"}}
+    let d=Draft {sender:"me@example.com",body:"1 < 2 & 3\nnext line",signature_html:book.signatures.signatureHtml.clone(),footer_html:book.signatures.footerHtml.clone()}
+    let saved=signed_html(d)
+    let reopened=Draft {}
+    restore_identity(mut reopened,book,"Me <me@example.com>",saved)
+    assert reopened.body==d.body && signed_html(reopened)==saved && reopened.sender==d.sender
+    let untrusted=Draft {body:"existing"}
+    restore_identity(mut untrusted,book,"other@example.com",saved.replace("Regards","Unrecognized"))
+    assert untrusted.sender.is_empty() && untrusted.signature_html.is_empty() && untrusted.body=="existing"
+    assert !safe_sender("one@example.com\r\nBcc: injected@example.com")
+}
+
+test "draft save, send and scheduled delivery serialize the same sender and rich signature" {
+    let d=Draft {to:"guest@example.com",sender:"team@example.com",body:"Hello",signature_html:"<b>Team</b>",id:"draft",session:"s",revision:"r"}
+    for scheduled in [true,false] {
+        let payload=draft_content(d,scheduled)
+        let c=std.json.Cursor.new(payload)
+        assert c.str_or("from","")?==d.sender
+        assert c.str_or("messageHtml","")?==signed_html(d)
+    }
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed,std.sys.Clock.Fixed} {
+        let server=action_server()
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"draft","messageId":"mid"}"#)
+        let pending=prepare_send(mut server,mut d,5000)
+        let intent=std.json.Cursor.new(pending.operation).field("intent")?
+        assert intent.str_or("from","")?==d.sender
+        assert intent.str_or("html","")?==signed_html(d)
+    }
+}
+
+test "late identity results preserve edits and cannot sign a different account's draft" {
+    let s=saved_state()
+    s.writing=true
+    s.offline=false
+    s.draft=Draft {to:"initial@example.com",replyId:.Some("m1"),sync:.Edited(1)}
+    begin_sender(mut s,["team@example.com"],true)
+    assert sender_pending(s) && !draft_due(s.draft,9999)
+    s.draft.to="edited@example.com"
+    s.draft.body="Already typing"
+    let book=IdentityBook {owner:"a",loaded:10,addresses:[Sender {email:"team@example.com"}]}
+    assert !accept_identity(mut s,IdentityBook {owner:"b"})
+    assert sender_pending(s)
+    assert accept_identity(mut s,book.clone())
+    assert s.draft.to=="edited@example.com" && s.draft.body=="Already typing"
+    assert s.draft.sender=="team@example.com" && draft_due(s.draft,9999)
+    assert !accept_identity(mut s,move book)
+}
+
+test "signature media ignores hidden markup and rejects external or invalid image sources" {
+    let markup=r#"<script><img src="data:image/png;base64,YQ=="></script><!-- <img src="x"> --><img src="https://example.com/logo.png"><img src="cid:photo"><img src="data:image/svg+xml;base64,YQ=="><img src="data:image/png;base64,broken">"#
+    let parsed=parse_blocks(markup,.Signature)
+    assert parsed.parts.len()==4
+    for block in parsed.parts {
+        assert block.picture.is_some()
+        if block.picture is .Some(pic) {assert embedded_image(pic.src).is_none()}
+    }
+    assert parse_blocks(markup,.Ignore).parts.is_empty()
+    assert embedded_image("data:image/png;base64,YQ==").is_none()
+}
+
+test "signature preview retains styled lines and safe links beyond the summary length" {
+    let d=Draft {signature_html:r#"<strong>Customer experience</strong><br>Contact our office for bookings and changes to existing reservations.<br><a href="https://example.com/support">Support</a>"#,
+        footer_html:r#"<div><a href="javascript:void(0)">Footer</a></div><style>hidden</style>"#}
+    let parsed=parse_blocks(signature_markup(d),.Signature)
+    assert parsed.parts.len()==4
+    assert parsed.parts[0].kind is .Strong
+    assert parsed.parts[1].text.ends_with("reservations.")
+    assert parsed.parts[2].link=="https://example.com/support"
+    assert parsed.parts[3].text=="Footer" && parsed.parts[3].link.is_empty()
+}
+
+test "signature pictures preserve order, link, alt text and aspect ratio" {
+    let parsed=parse_blocks(r#"First<a href="https://example.com/"><img width="36" height="40" alt="Team" src="data:image/png;base64,YQ=="></a>Last"#,.Signature)
+    assert parsed.parts.len()==3
+    assert parsed.parts[0].text=="First" && parsed.parts[2].text=="Last"
+    let block=parsed.parts[1]
+    assert block.link=="https://example.com/" && block.text=="Team"
+    assert block.picture.is_some()
+    if block.picture is .Some(pic) {
+        let size=picture_size(pic,144.0,72.0,160.0,48.0)
+        assert size.w==36.0 && size.h==18.0
+    }
+}
+
+test "signature images require one exact inline part and a confirmed draft" {
+    let file=DraftFile {id:"logo",filename:"logo.png",providerAttachmentId:.Some("abc"),disposition:"inline",size:5,contentId:.Some("team"),mimeType:"image/png"}
+    assert signature_file([file.clone()],"cid:team").is_some()
+    assert signature_file([file.clone()],"cid:Team").is_none()
+    assert signature_file([file.clone(),file.clone()],"cid:team").is_none()
+    assert signature_file([DraftFile {disposition:"attachment",..file.clone()}],"cid:team").is_none()
+    assert signature_file([DraftFile {size:INLINE_LIMIT+1,..file.clone()}],"cid:team").is_none()
+    assert signature_file([DraftFile {mimeType:"image/svg+xml",..file.clone()}],"cid:team").is_none()
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},writing:true,show_signature:true,draft:Draft {messageId:"msg",attachments:[file.clone()]}}
+    let cache=SignatureCache {owner:"a",message:"msg",files:[file.clone()]}
+    assert can_load_logos(s) && signature_current(s,cache)
+    s.server.account="b"
+    assert !can_load_logos(s) && !signature_current(s,cache)
+    s.server.account="a"
+    s.draft.files_unconfirmed=true
+    assert !can_load_logos(s)
+    s.draft.attachments.clear()
+    assert !signature_current(s,cache)
+}
+
+test "inline signature downloads use the draft message and verify byte count" {
+    provide {http.Client.Stub(.empty())} {
+        let file=DraftFile {id:"logo",filename:"logo.png",providerAttachmentId:.Some("part"),disposition:"inline",size:3,contentId:.Some("team"),mimeType:"image/png"}
+        let server=action_server()
+        let job=LogoJob {epoch:1,message:"msg",parts:[LogoPart {block:1,file:file.clone()},LogoPart {block:2,file:DraftFile {size:4,..file.clone()}}]}
+        http.ClientStubCtrl.on_bytes(.Get,.Target("/api/mail/v1/accounts/a/attachment-content?messageId=msg&attachmentId=part"),200,[1u8,2u8,3u8])
+        fetch_logos(mut server,mut job)
+        assert job.parts[0].source=="data:image/png;base64,AQID"
+        assert job.parts[1].source.is_empty()
+    }
+}
+
+test "the composer never infers tracking consent from an old or foreign identity" {
+    let s=State {server:Server {account:"a"},now:1000}
+    s.mail.owner="a"
+    s.mail.identity=IdentityBook {owner:"a",loaded:980}
+    let legacy=std.json.decode<Senders>(r#"{"addresses":[]}"#)?
+    assert legacy.sentMessageOpenTrackingEnabled.is_none()
+    assert compose_tracking(s)=="Open tracking unavailable"
+    let current=std.json.decode<Senders>(r#"{"addresses":[],"sentMessageOpenTrackingEnabled":false}"#)?
+    s.mail.identity.tracking=current.sentMessageOpenTrackingEnabled
+    assert compose_tracking(s)=="Open tracking off"
+    s.mail.identity.tracking=.Some(true)
+    assert compose_tracking(s)=="Open tracking on"
+    s.mail.owner="b"
+    assert compose_tracking(s)=="Open tracking unavailable"
+    s.mail.owner="a"
+    s.offline=true
+    assert compose_tracking(s)=="Open tracking unavailable"
+    s.offline=false
+    s.now=301000
+    assert compose_tracking(s)=="Open tracking unavailable"
+}
+
+test "draft preview bytes are local to the account message and exact MIME part" {
+    let file=DraftFile {id:"logo",filename:"logo.png",providerAttachmentId:.Some("abc"),disposition:"inline",size:5,contentId:.Some("team"),mimeType:"image/png"}
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},writing:true,draft:Draft {messageId:"msg",attachments:[file.clone()],body_cids:["team"]}}
+    let source="data:image/png;base64,AQIDBAU="
+    remember_logo(mut s,file,source)
+    remember_logo(mut s,file,source)
+    assert s.draft.cached_images.len()==1
+    let saved=std.json.encode(s.draft)
+    assert saved.contains(source)
+    assert !draft_content(s.draft,false).contains(source)
+    assert !draft_content(s.draft,true).contains(source)
+    s.draft=std.json.decode<Draft>(saved)?
+    s.offline=true
+    assert cached_logo(s,file)==.Some(source.clone())
+    s.server.account="b"
+    s.mail.owner="b"
+    assert cached_logo(s,file).is_none()
+    s.server.account="a"
+    s.mail.owner="a"
+    s.draft.files_unconfirmed=true
+    assert cached_logo(s,file).is_none()
+    s.draft.files_unconfirmed=false
+    s.draft.messageId="replacement"
+    assert cached_logo(s,file).is_none()
+    s.draft.messageId="msg"
+    s.draft.attachments[0].providerAttachmentId=.Some("new")
+    assert cached_logo(s,s.draft.attachments[0]).is_none()
+    prune_logos(mut s.draft,s.server.account)
+    assert s.draft.cached_images.is_empty()
+}

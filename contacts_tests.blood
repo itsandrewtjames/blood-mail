@@ -1,0 +1,41 @@
+namespace bloodmail
+
+test "contact suggestions ignore untrusted folders, own identities and other inboxes" {
+    let m=Message {id:"m",thread:"t",sender:"Mira Patel <mira@example.com>",roles:["inbox"],subject:"",preview:"",read:true,starred:false,time:1}
+    let s=State {writing:true,server:Server {account:"a"},accounts:[Account {id:"a",email:"me@example.com"}],draft:Draft {to:"mi"}}
+    s.mail=Mailbox {owner:"a",items:[
+        m.clone(),
+        Message {sender:"MIRA@example.com",..m.clone()},
+        Message {sender:"Fake <mira@bad.example>",roles:["spam"],..m.clone()},
+        Message {sender:"draft@example.com",roles:["draft"],..m.clone()},
+        Message {sender:"me@example.com",roles:["sent"],to:["Other <other@example.com>"],cc:["cc@example.com"],..m.clone()},
+        Message {sender:"mira@example.com\r\nBcc:spoof@example.com",..m.clone()}
+    ]}
+    suggest_contacts(mut s,.To)
+    let .Some(menu)=s.contacts else {assert false;return}
+    assert menu.rows.len()==1 && menu.rows[0].name=="Mira Patel"
+    let .Some(book)=s.book else {assert false;return}
+    assert book.entries.len()==3
+    s.server.account="b"
+    suggest_contacts(mut s,.To)
+    assert s.contacts.is_none()
+    s.mail=Mailbox {owner:"b"}
+    suggest_contacts(mut s,.To)
+    assert s.contacts.is_none()
+}
+
+test "choosing a recipient replaces only the last fragment and excludes every selected address" {
+    let entries=Vec.new<Contact>()
+    let seen=Set.new<str>()
+    for name in ["Jo <jo@example.com>","Jocelyn <jocelyn@example.com>","María Jones <maria@example.com>"] {
+        add_contact(mut entries,mut seen,name)
+    }
+    let s=State {server:Server {},writing:true,draft:Draft {to:"JO@example.com",cc:"jocelyn@example.com",bcc:"first@example.com, jo"}}
+    s.contacts=contact_menu(ContactBook {owner:"a",entries:move entries},s.draft,.Bcc)
+    let .Some(menu)=s.contacts else {assert false;return}
+    assert menu.rows.len()==1
+    choose_contact(mut s,0)
+    assert s.draft.bcc=="first@example.com, maria@example.com"
+    assert s.draft.to=="JO@example.com" && s.draft.cc=="jocelyn@example.com"
+    assert s.contacts.is_none()
+}

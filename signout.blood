@@ -1,0 +1,82 @@
+namespace bloodmail
+
+@derive(Copy,std.Json)
+struct SignOutReceipt {success:bool}
+
+fn session_prefix(ctx:CacheContext)->str {
+    "mail-${std.enc.hex_32(std.crypto.hmac_sha256(ctx.key,"session-files"))}-"
+}
+
+fn erase_session_files(ctx:CacheContext)->bool needs {std.sys.Fs} {
+    let prefix=session_prefix(ctx)
+    let entries=std.sys.Fs.list(ctx.folder) ?? return false
+    let ok=true
+    for entry in entries {
+        if !entry.name.starts_with(prefix) || !(entry.name.ends_with(".bmc") || entry.name.ends_with(".bmc.new")) {continue}
+        std.sys.Fs.remove(std.path.join(ctx.folder,entry.name)) catch {std.sys.IoError {..}=>{ok=false}}
+    }
+    ok
+}
+
+fn check_signout(s:State)->str needs {std.sys.Env,std.sys.Fs} {
+    if s.writing || s.minimized.is_some() || pending_delivery(s.sending) || !s.mail.edits.is_empty() {return "Finish pending work first"}
+    for a in s.accounts {
+        let problem=saved_work(s.server,a.id)
+        if !problem.is_empty() {return problem}
+    }
+    ""
+}
+
+fn sign_out(mut s:State) needs {std.sys.Env,std.sys.Fs,http.Client,ui.desktop.CredentialHost} {
+    if !(s.panel is .SignOut) {return}
+    s.panel=.Mail
+    s.notice=check_signout(s)
+    if !s.notice.is_empty() {return}
+    let .Some(ctx)=cache_context(s.server) else {s.notice="Cannot locate session";return}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let file=std.path.join(ctx.folder,"session.json")
+    if s.server.store is .Fixture && (std.sys.Env.var("BLOOD_MAIL_AUTH") ?? "")!=file {s.notice="Cannot clear external session";return}
+    let local_only=s.offline
+    if !local_only {
+        let response=request(mut s.server,"/api/auth/sign-out","POST",r#"{"disableRedirect":true}"#)
+        let receipt=std.json.decode<SignOutReceipt>(response) ?? SignOutReceipt {success:false}
+        if !receipt.success {s.notice="Sign-out failed. Try again.";return}
+    }
+    let cleared=true
+    if s.server.store is .Fixture {
+        std.sys.Fs.remove(file) catch {std.sys.IoError {..}=>{cleared=false}}
+    }
+    if !erase_session_files(ctx) {cleared=false}
+    let slot=match s.server.store {.Protected(id,_)=>id.clone(),_=>""}
+    finish_cleanup(mut s,Cleanup {slot:slot.clone(),local_only,cleared})
+}
+
+struct Cleanup {slot:str, local_only:bool, cleared:bool}
+
+fn finish_cleanup(mut s:State,move pending:Cleanup) needs {ui.desktop.CredentialHost} {
+    s=State {server:Server {},panel:.SignedOut,offline:true}
+    if !pending.slot.is_empty() && !erase_desktop_session(pending.slot) {
+        s.panel=.Cleanup(move pending)
+        return
+    }
+    if pending.local_only {s.notice="Offline sign-out cleared this Mac. The server session may still be active."}
+    if !pending.cleared {s.notice="Some local files could not be removed."}
+}
+
+fn signed_out_view(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(false)
+    let title=font(mut v,colors.text,25.0,true)
+    let hint=font(mut v,colors.secondary,15.0,false)
+    v.col("signed-out",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,gap:16.0,style:surface(mut v,colors.background,0.0)}) {mut v =>
+        symbol(mut v,"mark","drop.fill",colors.brand)
+        if s.panel is .Cleanup(_) {
+            v.key(.Enter,ui.Mods {},.Refresh)
+            v.text("title","Finish signing out",title)
+            v.text("status","Allow Keychain access to remove the saved sign-in.",hint)
+            chip(mut v,colors,"retry","Try again    ↵",.Refresh)
+        } else {
+            v.text("title","Signed out of Blood Mail",title)
+            v.text("status",if s.notice.is_empty() {"Restart Blood Mail to sign in again."}else{s.notice},hint)
+        }
+    }
+}

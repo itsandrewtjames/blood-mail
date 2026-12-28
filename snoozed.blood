@@ -1,0 +1,111 @@
+namespace bloodmail
+
+const SNOOZED:u64=8
+const WAKE_API:str="/api/user/snoozed-threads"
+
+@derive(std.Json)
+struct Reminder {threadId:str,scheduledFor:str,status:str}
+@derive(std.Json)
+struct Reminders {threads:Vec<Reminder>}
+@derive(std.Json)
+struct WakeRequest {threadIds:Vec<str>}
+@derive(std.Json)
+struct DelayRequest {threadIds:Vec<str>,snoozedUntil:str}
+@derive(std.Json)
+struct Returned {unsnoozedThreadIds:Vec<str>}
+@derive(std.Json)
+struct Delayed {succeededThreadIds:Vec<str>}
+
+fn reminder_ms(entry:Reminder)->u64 {
+    let date=std.time.parse_rfc3339(entry.scheduledFor) ?? return 0
+    if date.ns<=0 {return 0}
+    (date.ns/1000000).to_u64()
+}
+
+fn sync_inbox(mut server:Server,mut mail:Mailbox)->bool needs {http.Client} {
+    if !sync_mail(mut server,mut mail) {return false}
+    // Reminder outages must not take a freshly synchronized inbox offline.
+    let service=server.clone()
+    let data=request(mut service,WAKE_API,"GET","")
+    let list=std.json.decode<Reminders>(data) catch {std.json.Bad {..}=>{
+        mail.reminders_stale=true
+        return true
+    }}
+    mail.reminders_stale=false
+    mail.reminders=move list.threads
+    true
+}
+
+fn snoozed_rows(mut visible:Projection,reminders:Vec<Reminder>) {
+    let indices=Map.new<str,u64>()
+    for i in 0..visible.threads.len() {indices.insert(visible.threads[i].id.clone(),i)}
+    let rows=Vec.new<Thread>()
+    let seen=Set.new<str>()
+    // The account endpoint orders reminders by scheduled return, independent of message age.
+    for wake in reminders {
+        let .Some(i)=indices.lookup(wake.threadId) else {continue}
+        if seen.contains(wake.threadId) {continue}
+        seen.insert(wake.threadId.clone())
+        let row=visible.threads[i].clone()
+        row.wake=reminder_ms(wake)
+        rows.push(move row)
+    }
+    visible.threads=move rows
+}
+
+fn reminder_targets(s:State)->Vec<str> {
+    if s.selected.is_none() && !s.checked.is_empty() {return s.checked.clone()}
+    let i=s.selected ?? s.cursor
+    if i>=s.visible.threads.len() || folded_bundle(s.visible.threads[i]) {return []}
+    [s.visible.threads[i].id.clone()]
+}
+
+fn reminder_active(mail:Mailbox,id:str)->bool {
+    for wake in mail.reminders {if wake.threadId==id {return true}}
+    false
+}
+
+fn change_reminder(mut s:State,at:Option<u64>) needs {http.Client,std.sys.Clock,std.sys.Random} {
+    if s.mail.reminders_stale {s.notice="Refresh reminders before changing a snooze";return}
+    let ids=reminder_targets(s)
+    if ids.is_empty() || ids.len()>100 || targets_bundle(s) && s.selected.is_none() {s.notice="Choose up to 100 individual conversations";return}
+    let due=at ?? 0
+    if at.is_some() && due<action_time()+60000 {s.notice="Choose a time at least a minute from now";return}
+    let anchor=list_anchor(s)
+    let successes=Vec.new<str>()
+    if at.is_none() {
+        let body=std.json.encode(WakeRequest {threadIds:ids.clone()})
+        let response=request(mut s.server,WAKE_API,"DELETE",body)
+        if !s.server.error.is_empty() {return}
+        let result=std.json.decode<Returned>(response) catch {std.json.Bad {..}=>{s.server.error="Refresh to check which conversations returned";return}}
+        successes=move result.unsnoozedThreadIds
+    } else if ids.len()==1 && !reminder_active(s.mail,ids[0]) {
+        let messages=target_ids(s)
+        if !snooze_mail(mut s.server,messages,due) {return}
+        successes=ids.clone()
+    } else {
+        let stamp=std.time.format_rfc3339(std.time.Timestamp {ns:due.to_i64()*1000000})
+        let body=std.json.encode(DelayRequest {threadIds:ids.clone(),snoozedUntil:move stamp})
+        let response=request(mut s.server,WAKE_API,"POST",body)
+        if !s.server.error.is_empty() {return}
+        let result=std.json.decode<Delayed>(response) catch {std.json.Bad {..}=>{s.server.error="Refresh to check snoozed mail";return}}
+        successes=move result.succeededThreadIds
+    }
+    refresh(mut s)
+    if !s.server.error.is_empty() {return}
+    restore_anchor(mut s,anchor)
+    if s.mail.reminders_stale {s.notice="Refresh to verify the reminder";return}
+    finish_reminder(mut s,ids,successes,at)
+}
+
+fn finish_reminder(mut s:State,ids:Vec<str>,successes:Vec<str>,at:Option<u64>) {
+    let failed=ids.clone()
+    failed.retain {id=>!successes.contains(id)}
+    let due=at ?? 0
+    if !failed.is_empty() {
+        restore_checks(mut s,failed)
+        s.notice="${failed.len()} of ${ids.len()} reminders not confirmed"
+        return
+    }
+    s.notice=if at.is_none() {"Returned to inbox"}else{"Snoozed until ${mail_date(s.zone,due,"%b %d  %H:%M")}"}
+}

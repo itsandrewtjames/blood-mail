@@ -1,0 +1,161 @@
+namespace bloodmail
+
+fn action_server() -> Server {
+    Server { url: "http://localhost:3021", account:"a", cookie:"test=session" }
+}
+
+test "a partial response is not a confirmed bulk update" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let server = action_server()
+        http.ClientStubCtrl.on(.Put, .Prefix("/api/mail/v1/accounts/a/operations/"), 200,
+            r#"{"status":"confirmed","targets":[{"outcome":"applied"},{"outcome":"failed"}]}"#)
+        assert !mutate_mail(mut server, ["m1","m2"], "archive")
+        assert !server.error.is_empty()
+        assert !mutate_mail(mut server, ["m1","m1"], "trash")
+        assert !mutate_mail(mut server, [], "unstar")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a reply sends the same draft with its attachment and the original message and thread" {
+    provide {std.sys.MemFs,std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(.empty()), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s=State {server:action_server(),writing:true}
+        s.draft = Draft { to:"dana@example.com", subject:"Re: Project", body:"Time < 5\nA & B",
+            replyId:.Some("m1"), threadId:.Some("t1") }
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"file+draft","messageId":"m2"}"#)
+        http.ClientStubCtrl.on_post("/api/user/drafts/file%2Bdraft/attachments",200,r#"{"attachmentId":"f1","messageId":"m2","attachments":[{"id":"f1","filename":"notes & agenda.txt","size":7}]}"#)
+        http.ClientStubCtrl.on(.Put, .Prefix("/api/mail/v1/accounts/a/operations/"),200,
+            r#"{"status":"accepted","receiptId":"receipt"}"#)
+        assert attach_bytes(mut s,"notes & agenda.txt","text/plain",std.bytes.of_str("payload"))
+        let pending = prepare_send(mut s.server,mut s.draft,5000)
+        assert pending.status=="prepared"
+        dispatch_send(mut s.server,mut pending)
+        assert pending.status == "accepted"
+        assert pending.due == action_time()+5000
+        let observed = http.ClientStubCtrl.requests()
+        assert observed.len() == 4
+        assert observed[1].url.contains("filename=notes%20%26%20agenda.txt")
+        let .Bytes(bytes) = observed[1].body else { assert false; return }
+        assert std.text.from_utf8_slice(bytes)? == "payload"
+        let .Json(payload) = observed[3].body else { assert false; return }
+        let op = std.json.Cursor.new(payload).field("operation")?
+        let intent = op.field("intent")?.decode<SendIntent>()?
+        assert intent.providerDraftId == "file+draft"
+        assert intent.replyToMessageId == .Some("m1")
+        assert intent.replyToConversationId == .Some("t1")
+        assert intent.html == "Time &lt; 5<br>A &amp; B"
+        assert intent.replacesDraftOfSession == s.draft.session
+        assert op.field("payloadHash")?.as_str()? == std.enc.hex_32(std.crypto.sha256(std.json.encode(intent)))
+        http.ClientStubCtrl.on(.Delete, .Prefix("/api/mail/v1/accounts/a/operations/"),200,
+            r#"{"status":"cancelled"}"#)
+        assert undo_send(mut s.server,mut pending)
+        assert inspect_send(mut s.server,mut pending) == "cancelled"
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "a dropped send response is inspected with the same operation and never sent twice" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let server = action_server()
+        let draft = Draft { to:"team@example.com", body:"Hello" }
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"d1","messageId":null}"#)
+        http.ClientStubCtrl.on(.Put, .Prefix("/api/mail/v1/accounts/a/operations/"), 503, "{}")
+        let pending = prepare_send(mut server,mut draft,5000)
+        assert pending.status=="prepared"
+        dispatch_send(mut server,mut pending)
+        assert pending.status == "uncertain"
+        dispatch_send(mut server,mut pending)
+        assert inspection_due(pending,6500,1500)
+        assert !inspection_due(pending,6499,1500)
+        server.account = "other"
+        assert inspect_send(mut server,mut pending) == "uncertain"
+        assert http.ClientStubCtrl.request_count() == 2
+        server.account = "a"
+        http.ClientStubCtrl.on(.Post, .Prefix("/api/mail/v1/accounts/a/operations/"), 200, r#"{"status":"confirmed"}"#)
+        assert inspect_send(mut server,mut pending) == "confirmed"
+        assert !inspection_due(pending,10000,0)
+        assert !undo_send(mut server,mut pending)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert requests[1].url == requests[2].url
+        let .Json(payload) = requests[2].body else { assert false; return }
+        assert payload.contains(pending.operation)
+    }
+}
+
+test "draft editing retains file names and updates the provider draft" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let server = action_server()
+        http.ClientStubCtrl.on_get("/api/user/drafts",200,
+            r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"draft1","messageId":"message1","text":null,"html":"<b>Hi</b><br>A &amp; B","attachments":[{"filename":"doc.txt"}]}"#)
+        http.ClientStubCtrl.on_get("/api/user/drafts/draft1/attachments",200,r#"{"messageId":"message1","attachments":[{"id":"f1","filename":"doc.txt","size":4}]}"#)
+        let draft = get_draft(mut server,"message1",IdentityBook {})
+        assert draft.body == "Hi\nA & B"
+        assert draft.attachments[0].filename == "doc.txt"
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"draft1","messageId":"message2"}"#)
+        draft.subject = "Updated"
+        assert save_draft(mut server,mut draft)
+        assert draft.messageId == "message2"
+        let calls = http.ClientStubCtrl.requests()
+        let .Json(payload) = calls[2].body else { assert false; return }
+        assert std.json.Cursor.new(payload).field("draftId")?.as_str()? == "draft1"
+    }
+}
+
+test "scheduled mail rejects invalid times before saving or sending" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let server = action_server()
+        let draft = Draft { to:"team@example.com", subject:"Meeting" }
+        assert !schedule_draft(mut server,mut draft,"not a date",.None)
+        assert !schedule_draft(mut server,mut draft,"2100-01-01T00:00:00Z",.Some(4102444800000))
+        assert !schedule_draft(mut server,mut draft,"2100-01-01T00:00:00Z",.Some(4102444799999))
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"draft1","messageId":"message1"}"#)
+        http.ClientStubCtrl.on_post("/api/user/scheduled-emails",200,r#"{"id":"s1"}"#)
+        assert schedule_draft(mut server,mut draft,"2100-01-01T00:00:00Z",.None)
+        let calls = http.ClientStubCtrl.requests()
+        let .Json(payload) = calls[1].body else { assert false; return }
+        let p = std.json.Cursor.new(payload)
+        assert p.field("email")?.field("providerDraftId")?.as_str()? == "draft1"
+        assert p.field("draftMessageIds")?.index(0)?.as_str()? == "message1"
+        http.ClientStubCtrl.on_get("/api/user/scheduled-emails",200,
+            r#"{"scheduledEmails":[{"id":"s1","status":"PENDING","subject":"Meeting","to":"team@example.com"}]}"#)
+        let upcoming = scheduled_mail(mut server)
+        assert upcoming.len() == 1
+        assert upcoming[0].status == "PENDING"
+        http.ClientStubCtrl.on_delete("/api/user/scheduled-emails/s1",200,r#"{"success":true}"#)
+        assert change_schedule(mut server,upcoming[0].id,.CancelSend)
+        http.ClientStubCtrl.on_delete("/api/user/scheduled-emails/s2/reminder",200,r#"{"success":true}"#)
+        assert change_schedule(mut server,"s2",.CancelReminder)
+        http.ClientStubCtrl.on_post("/api/user/scheduled-emails/s3/retry",409,r#"{"success":false}"#)
+        assert !change_schedule(mut server,"s3",.RetrySend)
+    }
+}
+
+test "attachment downloads escape query components and preserve non-text bytes" {
+    provide { http.Client.Stub(.empty()) } {
+        let server = action_server()
+        let payload: Vec<u8> = [0, 128, 255, 0]
+        http.ClientStubCtrl.on_bytes(.Get, .Target("/api/mail/v1/accounts/a/attachment-content?messageId=a%2Bb&attachmentId=f%2F1"),200,payload.clone())
+        let result = download_attachment(mut server,"a+b","f/1")
+        assert result == payload
+        assert server.error.is_empty()
+    }
+}
+
+test "snooze uses the selected date once and rejects past dates" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let server = action_server()
+        let time = action_time()
+        assert !snooze_mail(mut server, ["m1"],time)
+        http.ClientStubCtrl.on(.Put, .Prefix("/api/mail/v1/accounts/a/operations/"), 200,
+            r#"{"status":"confirmed","targets":[{"outcome":"applied"}]}"#)
+        assert snooze_mail(mut server, ["m1"],time+3600000)
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1
+        let .Json(payload) = calls[0].body else { assert false; return }
+        let change = std.json.Cursor.new(payload).field("operation")?.field("intent")?.field("change")?
+        assert change.field("kind")?.as_str()? == "snooze"
+        assert change.field("untilMs")?.as_u64()? == time+3600000
+    }
+}

@@ -1,0 +1,153 @@
+namespace bloodmail
+
+test "remove uses a stable escaped ID and keeps the other same-name file and unsaved text" {
+    provide {http.Client.Stub(.empty())} {
+        let server=action_server()
+        let draft=Draft {id:"d+a",messageId:"old",body:"Unsaved changes",attachments:[
+            DraftFile {id:"ab+/=",filename:"notes.txt",size:8},
+            DraftFile {id:"keep",filename:"notes.txt",size:15}
+        ]}
+        http.ClientStubCtrl.on_delete("/api/user/drafts/d%2Ba/attachments/ab%2B%2F%3D",200,r#"{"messageId":"new","attachments":[{"id":"keep","filename":"notes.txt","size":15}]}"#)
+        assert remove_file(mut server,mut draft,"ab+/=")
+        assert draft.body=="Unsaved changes" && draft.messageId=="new"
+        assert draft.attachments.len()==1 && draft.attachments[0].id=="keep"
+        assert !remove_file(mut server,mut draft,"ab+/=")
+        assert http.ClientStubCtrl.requests().len()==1
+    }
+}
+
+test "a lost response after deletion blocks sending until a fresh attachment list arrives" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed,std.sys.Clock.Fixed} {
+        let server=action_server()
+        let draft=Draft {id:"d1",to:"a@example.com",body:"Keep this",attachments:[DraftFile {id:"id1",filename:"notes",size:7}]}
+        http.ClientStubCtrl.on_delete("/api/user/drafts/d1/attachments/id1",503,"")
+        assert !remove_file(mut server,mut draft,"id1")
+        assert draft.files_unconfirmed && draft.attachments.len()==1
+        assert prepare_send(mut server,mut draft,5000).status=="failed"
+        assert http.ClientStubCtrl.requests().len()==1
+        http.ClientStubCtrl.on_get("/api/user/drafts/d1/attachments",200,r#"{"messageId":"new","attachments":[]}"#)
+        assert refresh_files(mut server,mut draft)
+        assert draft.body=="Keep this" && !draft.files_unconfirmed && draft.attachments.is_empty()
+    }
+}
+
+test "oversized aggregate and eleventh file are rejected before writing a draft" {
+    provide {std.sys.MemFs,std.sys.Env.Fixed(std.sys.EnvMap.empty()),http.Client.Stub(.empty()),std.sys.Random.Fixed} {
+        let s=State {server:action_server(),writing:true}
+        s.draft=Draft {body:"Private edits"}
+        for i in 0..5 {s.draft.attachments.push(DraftFile {id:"$i",filename:"a",size:3145727})}
+        assert file_limit(s.draft.attachments,5).is_empty()
+        assert !attach_bytes(mut s,"x","text/plain",std.bytes.of_str("123456"))
+        assert s.draft.body=="Private edits"
+        for i in 5..10 {s.draft.attachments.push(DraftFile {id:"$i",filename:"a",size:0})}
+        assert !attach_bytes(mut s,"x","text/plain",std.bytes.of_str("1"))
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a lost upload response requires reconciliation before another upload" {
+    provide {std.sys.MemFs,std.sys.Env.Fixed(std.sys.EnvMap.empty()),http.Client.Stub(.empty()),std.sys.Random.Fixed} {
+        let s=State {server:action_server(),writing:true}
+        s.draft=Draft {body:"Offline edit"}
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"d1","messageId":"m1"}"#)
+        http.ClientStubCtrl.on_post("/api/user/drafts/d1/attachments",502,"")
+        assert !attach_bytes(mut s,"notes","text/plain",std.bytes.of_str("body"))
+        assert s.draft.files_unconfirmed && s.draft.body=="Offline edit"
+        assert !attach_bytes(mut s,"notes","text/plain",std.bytes.of_str("body"))
+        assert http.ClientStubCtrl.requests().len()==2
+        http.ClientStubCtrl.on_get("/api/user/drafts/d1/attachments",200,r#"{"messageId":"m2","attachments":[{"id":"stable","filename":"notes","size":4}]}"#)
+        assert refresh_files(mut s.server,mut s.draft)
+        assert s.draft.messageId=="m2" && s.draft.attachments.len()==1 && s.draft.attachments[0].id=="stable"
+    }
+}
+
+test "a body image must match exactly one inline attachment and stay before the signature" {
+    let file=DraftFile {id:"one",filename:"photo.png",size:120,providerAttachmentId:.Some("provider"),disposition:"inline",contentId:.Some("photo@example.com"),mimeType:"image/png"}
+    let html="Text<br><img src=\"cid:photo@example.com\">"
+    let d=Draft {attachments:[file.clone()],signature_html:"Footer"}
+    assert import_message_body(mut d,html)
+    assert d.body=="Text" && d.body_cids==["photo@example.com"]
+    d.body="A & B"
+    assert signed_html(d)=="A &amp; B<br><img src=\"cid:photo@example.com\"><br><br><div data-smartmail=\"gmail_signature\">Footer</div>"
+    let other=Draft {body:"original",attachments:[file.clone()]}
+    for bad in ["$html after","$html$html","<br><img src=\"cid:other\">","<br><img src=\"cid:photo@example.com\" width=\"5\">"] {
+        assert !import_message_body(mut other,bad)
+        assert other.body=="original" && other.body_cids.is_empty()
+    }
+    other.attachments.push(file.clone())
+    assert !import_message_body(mut other,html)
+    d.sync=.Conflict
+    fork_draft(mut d)
+    assert d.body_cids.is_empty() && d.attachments.is_empty() && !signed_html(d).contains("cid:")
+}
+
+test "invalid image data cannot be inserted" {
+    assert inline_mime([]).is_none()
+    assert inline_mime([137,80,78,71,13,10,26,10]).is_none()
+}
+
+test "a version conflict while unlinking an inline image keeps the image and prevents deletion" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Live} {
+        let file=DraftFile {id:"one",filename:"icon.png",size:120,providerAttachmentId:.Some("provider"),disposition:"inline",contentId:.Some("icon"),mimeType:"image/png"}
+        let s=State {server:action_server(),draft:Draft {id:"draft",revision:"old",body_cids:["icon"],body:"Notes",attachments:[file.clone()]}}
+        http.ClientStubCtrl.on_post("/api/user/drafts",412,"{}")
+        assert !unlink_upload(mut s,"one")
+        assert s.draft.sync is .Conflict && s.draft.body_cids==["icon"] && s.draft.attachments==[file.clone()]
+        assert http.ClientStubCtrl.requests().len()==1
+    }
+}
+
+test "wrapped drafts preserve styled text and a case sensitive inline image across edits" {
+    let file=DraftFile {id:"one",filename:"photo.png",size:120,providerAttachmentId:.Some("provider"),disposition:"inline",contentId:.Some("Photo@example.com"),mimeType:"image/png"}
+    let d=Draft {body:"fallback",attachments:[file.clone()]}
+    let body="<B>Résumé</B> &amp; notes<BR /><IMG SRC = 'CID:Photo@example.com' />"
+    restore_identity(mut d,IdentityBook {},"","<!DOCTYPE html>\n<HTML><head><meta charset=\"utf-8\"></head>\n<BODY>$body</BODY></HTML>")
+    assert d.sync is .Idle && d.body=="Résumé & notes"
+    d.body.push(" today")
+    assert signed_html(d)=="<strong>Résumé</strong> &amp; notes today<br><img src=\"cid:Photo@example.com\">"
+    for bad in ["<body>$body","<html><head><style>b{display:none}</style></head><body>$body</body></html>","<body hidden>$body</body>","<body>$body</body>tail","<body>Text<br><img src='cid:Photo@example.com' onload='f()'></body>","<body>Text<br><img src='cid:photo@example.com'></body>","<body>Text<br><img src='cid:Photo@example.com' src='other'></body>"] {
+        let other=Draft {body:"fallback",attachments:[file.clone()]}
+        restore_identity(mut other,IdentityBook {},"",bad)
+        assert other.sync is .Unsupported && other.body=="fallback" && other.body_cids.is_empty()
+    }
+}
+
+test "document boundaries preserve plain content and known signature placement" {
+    let d=Draft {body:"fallback"}
+    restore_identity(mut d,IdentityBook {},"","<body> A &amp; B </body>")
+    assert d.body==" A & B " && d.sync is .Idle
+    let book=IdentityBook {}
+    book.signatures.footerHtml="Team"
+    let saved=signed_html(Draft {body:"Message",footer_html:"Team"})
+    let reopened=Draft {}
+    restore_identity(mut reopened,book,"","<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>$saved</body></html>")
+    assert reopened.sync is .Idle && reopened.body=="Message" && reopened.footer_html=="Team"
+    assert signed_html(reopened)==saved
+}
+
+test "draft images preserve body order independently of file order and reject partial imports" {
+    let d=Draft {}
+    for name in ["c","a","d","b"] {
+        d.attachments.push(DraftFile {id:name.clone(),filename:"$name.png",size:120,providerAttachmentId:.Some(name.clone()),disposition:"inline",contentId:.Some(name.clone()),mimeType:"image/png"})
+    }
+    let html="<strong>Text</strong><br><img src=\"cid:a\"><br><img src=\"cid:b\"><br><img src=\"cid:c\">"
+    assert import_message_body(mut d,html)
+    assert d.body_cids==["a","b","c"] && signed_html(d)==html
+    for bad in ["$html<br><img src='cid:d'>","Text<br><img src='cid:a'><br><img src='cid:a'>","Other<br><img src='cid:missing'><br><img src='cid:b'>"] {
+        assert !import_message_body(mut d,bad)
+        assert signed_html(d)==html
+    }
+}
+
+test "the image picker bounds the read without rejecting the same file as a regular attachment" {
+    provide {std.sys.MemFs} {
+        let data=std.bytes.Bytes.with_capacity(INLINE_LIMIT+1)
+        data.resize(INLINE_LIMIT,1u8)
+        std.sys.Fs.write("cover.png",std.slice.to_vec(data.view_of()))?
+        assert read_attachment("cover.png",true).is_some()
+        data.resize(INLINE_LIMIT+1,1u8)
+        std.sys.Fs.write("cover.png",std.slice.to_vec(data.view_of()))?
+        assert read_attachment("cover.png",true).is_none()
+        assert read_attachment("cover.png",false).is_some()
+    }
+}

@@ -1,0 +1,57 @@
+namespace bloodmail
+
+test "recent searches are bounded, deduplicated, encrypted and isolated by account and session" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=delta_server()
+        for q in ["one","two","three","four","five","six","  THREE "] {remember_query(server,q)}
+        let recent=recent_queries(server)
+        assert recent.len()==5 && recent[0]=="THREE" && recent[1]=="six" && recent[4]=="two"
+        let .Some(ctx)=cache_context(server) else {assert false;return}
+        assert cache_get(ctx,"search/b").is_none()
+        server.account="b"
+        assert recent_queries(server).is_empty()
+        remember_query(server,"other")
+        server.account="a"
+        server.cookie="different"
+        assert recent_queries(server).is_empty()
+        server=delta_server()
+        assert save_queries(server,[])
+        assert recent_queries(server).is_empty()
+        server.account="b"
+        assert recent_queries(server)[0]=="other"
+    }
+}
+
+test "sender suggestions deduplicate matching senders and ignore deleted messages" {
+    let s=saved_state()
+    s.mail.items[0].sender="Dana <dana@example.com>"
+    s.mail.items[1].sender="Dana <dana@example.com>"
+    s.mail.items[2].sender="Dana <old@example.com>"
+    s.mail.items[2].removed=true
+    let m=find_menu(s,"FROM:DaNa")
+    assert m.choices.len()==2
+    let .Find(q)=m.choices[1].action else {assert false;return}
+    assert q=="from:dana@example.com"
+    s.recent=["has:attachment"]
+    let filters=find_menu(s,"")
+    assert filters.choices[0].hint=="Recent"
+    assert filters.choices[1].action is .Forget
+    assert filters.choices.len()==8
+    assert filters.choices[7].action is .Advanced(.Open)
+}
+
+test "attachment suggestions quote filenames, deduplicate and ignore deleted messages" {
+    let s=State {server:Server {},mail:split_fixture()}
+    let file=FilePart {filename:"Board Notes.PDF",attachmentId:"a"}
+    s.mail.items[0].files=[file.clone(),file.clone(),FilePart {filename:"bad\".PDF",attachmentId:"c"}]
+    s.mail.items[1].removed=true
+    s.mail.items[1].files=[FilePart {filename:"Hidden.pdf",attachmentId:"b"}]
+    let menu=find_menu(s,"filename:pdf")
+    assert menu.choices.len()==2
+    assert menu.choices[1].action is .Find(_)
+    if menu.choices[1].action is .Find(q) {
+        assert q==r#"filename:"Board Notes.PDF""#
+        assert search_local(s.mail,q,[]).threads.len()==1
+    }
+}

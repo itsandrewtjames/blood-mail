@@ -1,0 +1,689 @@
+namespace bloodmail
+
+@derive(Copy)
+struct ReplayEvent { kind: u32, a: i32 = 0, b: i32 = 0, mods: u32 = 0 }
+struct Replay { expected_file_error:str="", live:bool=false, due:u64=0, before:str="", initial:Option<u64> = .None, events: Vec<ReplayEvent> = [], next: u64 = 0 }
+
+// Scripted inputs go through the same window inbox, decoder and focus routing as native input.
+// The metal host disables its automatic frame limit as soon as an event is posted.
+fn load_replay() -> Replay needs { std.sys.Env } {
+    let .Some(keys) = std.sys.Env.var("BLOOD_MAIL_KEYS") else { return Replay {} }
+    let live=std.os.args().contains("--record-demo")
+    if keys.is_empty() || (!live && !std.os.args().contains("--headless-render")) { return Replay {} }
+    let replay=parse_replay(keys)
+    replay.live=live
+    replay.before=std.sys.Env.var("BLOOD_MAIL_WAIT_INSERT") ?? ""
+    move replay
+}
+
+fn parse_replay(keys: str) -> Replay {
+    let replay = Replay {}
+    for name in keys.split(",") {
+        if name.starts_with("mailbox-") {
+            let key=match name {
+                "mailbox-j"=>106
+                "mailbox-k"=>107
+                "mailbox-c"=>99
+                "mailbox-enter"=>ui.engine.HOST_KEY_ENTER
+                "mailbox-escape"=>ui.engine.HOST_KEY_ESCAPE
+                _=>continue
+            }
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-30,b:key})
+            continue
+        }
+        if name=="expect-total-limit" || name=="expect-image-limit" {
+            replay.expected_file_error=if name=="expect-total-limit" {"Attachments exceed 15 MiB"}else{INLINE_READ_ERROR}
+            continue
+        }
+        if name=="close-window" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_QUIT})
+            continue
+        }
+        if name=="wait-image" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-29})
+            continue
+        }
+        if name=="wait-logo" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-18})
+            continue
+        }
+        if name=="wait-translation" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-17})
+            continue
+        }
+        if name=="wait-invite" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-16})
+            continue
+        }
+        if name=="probe" || name=="settle" || name=="checkpoint" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:if name=="probe" {-14}else{-15},b:if name=="checkpoint" {1}else{0}})
+            continue
+        }
+        if name=="hover-list" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_MOVE,a:600*16,b:400*16})
+            continue
+        }
+        if name=="wheel-down" || name=="wheel-up" {
+            // The host encodes content motion in sixteenths of a point.
+            let delta=if name=="wheel-down" {-656}else{656}
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_SCROLL,mods:ui.engine.WHEEL_PRECISE,b:delta})
+            continue
+        }
+        if name.starts_with("resize:") {
+            let parts=name.split(":")
+            if parts.len()==3 {
+                let w=std.num.parse_u64(parts[1]) ?? 0
+                let h=std.num.parse_u64(parts[2]) ?? 0
+                if w>=800 && w<=2560 && h>=560 && h<=1600 {
+                    replay.events.push(ReplayEvent {kind:ui.engine.EV_RESIZE,a:w.to_i32()*16,b:h.to_i32()*16})
+                    continue
+                }
+            }
+        }
+        if name.starts_with("drag:") {
+            let parts=name.split(":")
+            if parts.len()==4 || parts.len()==5 {
+                let x=std.num.parse_u64(parts[1]) ?? 0
+                let y=std.num.parse_u64(parts[2]) ?? 0
+                let dest=std.num.parse_u64(parts[3]) ?? 0
+                let bottom=if parts.len()==5 {std.num.parse_u64(parts[4]) ?? 0}else{y}
+                if x>0 && x<1240 && y>0 && y<780 && dest>0 && dest<1240 && bottom>0 && bottom<780 {
+                    for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN] {
+                        replay.events.push(ReplayEvent {kind,a:x.to_i32()*16,b:y.to_i32()*16})
+                    }
+                    if parts.len()==5 {
+                        for n in 1..8 {
+                            let dx=(x*(8-n)+dest*n)*2
+                            let dy=(y*(8-n)+bottom*n)*2
+                            replay.events.push(ReplayEvent {kind:ui.engine.EV_MOVE,a:dx.to_i32(),b:dy.to_i32()})
+                        }
+                    }
+                    for kind in [ui.engine.EV_MOVE,ui.engine.EV_UP] {
+                        replay.events.push(ReplayEvent {kind,a:dest.to_i32()*16,b:bottom.to_i32()*16})
+                    }
+                    continue
+                }
+            }
+        }
+        if name.starts_with("click:") || name.starts_with("shift-click:") {
+            let parts = name.split(":")
+            if parts.len() == 3 {
+                let x = std.num.parse_u64(parts[1]) ?? 0
+                let y = std.num.parse_u64(parts[2]) ?? 0
+                if x > 0 && y > 0 && x < 1240 && y < 780 {
+                    for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] {
+                        replay.events.push(ReplayEvent { kind, mods:if parts[0]=="shift-click" {2u32}else{0u32}, a: x.to_i32()*16, b: y.to_i32()*16 })
+                    }
+                    continue
+                }
+            }
+        }
+        if name=="expect-waiting" || name=="wait-settled" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:if name=="expect-waiting" {-10}else{-11}})
+            continue
+        }
+        if name=="wait-search" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-31})
+            continue
+        }
+        if name=="wait-bodies" || name=="wait-body-failure" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:if name=="wait-bodies" {-12}else{-13}})
+            continue
+        }
+        if name=="wait-team" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-53})
+            continue
+        }
+        if name=="wait-tracking" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-52})
+            continue
+        }
+        if name=="wait-opens" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-51})
+            continue
+        }
+        if name=="wait-reason-start" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-9})
+            continue
+        }
+        if name=="wait-reason" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-8})
+            continue
+        }
+        if name=="wait-filter" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-7})
+            continue
+        }
+        if name=="wait-demo" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-50})
+            continue
+        }
+        if name=="wait-sender" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:-6})
+            continue
+        }
+        if name=="wait-contacts" || name=="wait-lookup" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:if name=="wait-contacts" {-4}else{-5}})
+            continue
+        }
+        if name=="wait-save" || name=="wait-start" || name=="wait-conflict" {
+            replay.events.push(ReplayEvent {kind:ui.engine.EV_KEY,a:if name=="wait-save" {-1}else if name=="wait-conflict" {-3}else{-2}})
+            continue
+        }
+        if name.starts_with("type:") {
+            for scalar in name[5..name.len()].chars() {
+                replay.events.push(ReplayEvent { kind: ui.engine.EV_TEXT, b: scalar.to_i32() })
+            }
+            continue
+        }
+        let code: i32 = match name {
+            "shift-t" => 116
+            "shift-i" => 105
+            "shift-r" => 114
+            "shift-v" => 118
+            "shift-e" => 101
+            "shift-u" => 117
+            "shift-p" => 112
+            "shift-c" => 99
+            "shift-d" => 100
+            "cmd-shift-f" => 102
+            "cmd-shift-l" => 108
+            "cmd-[" => 91
+            "cmd-]" => 93
+            "cmd-v" => 118
+            "cmd-i" => 105
+            "cmd-u" => 117
+            "cmd-shift-7" => 55
+            "cmd-shift-8" => 56
+            "cmd-shift-9" => 57
+            "cmd-shift-x" => 120
+            "cmd-b" => 98
+            "cmd-f" => 102
+            "cmd-0" => 48
+            "cmd-1" => 49
+            "cmd-2" => 50
+            "cmd-9" => 57
+            "cmd-k" => 107
+            "cmd-a" => 97
+            "cmd-z" | "cmd-shift-z" => 122
+            "cmd-x" => 120
+            "cmd-c" => 99
+            "home" | "shift-home" => ui.engine.HOST_KEY_HOME
+            "end" | "shift-end" => ui.engine.HOST_KEY_END
+            "page-up" | "shift-page-up" => ui.engine.HOST_KEY_PAGE_UP
+            "page-down" | "shift-page-down" => ui.engine.HOST_KEY_PAGE_DOWN
+            "cmd-up" | "cmd-shift-up" => ui.engine.HOST_KEY_UP
+            "cmd-down" | "cmd-shift-down" | "shift-down" => ui.engine.HOST_KEY_DOWN
+            "shift-up" => ui.engine.HOST_KEY_UP
+            "up" => ui.engine.HOST_KEY_UP
+            "down" => ui.engine.HOST_KEY_DOWN
+            "left" => ui.engine.HOST_KEY_LEFT
+            "right" => ui.engine.HOST_KEY_RIGHT
+            "enter" => ui.engine.HOST_KEY_ENTER
+            "escape" => ui.engine.HOST_KEY_ESCAPE
+            "shift-j" => 106
+            "shift-k" => 107
+            "tab" | "shift-tab" => ui.engine.HOST_KEY_TAB
+            "backspace" => ui.engine.HOST_KEY_BACKSPACE
+            "space" => ui.engine.HOST_KEY_SPACE
+            "cmd-enter" | "cmd-shift-enter" => ui.engine.HOST_KEY_ENTER
+            "cmd-shift-o" => 111
+            "cmd-shift-p" => 112
+            "cmd-shift-u" => 117
+            "cmd-shift-comma" => 44
+            "cmd-shift-less" => 60
+            "cmd-shift-i" => 105
+            "cmd-shift-a" => 97
+            "cmd-shift-m" => 109
+            "cmd-period" => 46
+            "cmd-p" => 112
+            "cmd-r" => 114
+            "cmd-s" => 115
+            _ => if name.len() == 1 { name.byte(0).to_i32() } else { 0 }
+        }
+        let mods = match name {
+            "cmd-z" | "cmd-up" | "cmd-down" => 1u32
+            "shift-home" | "shift-end" | "shift-page-up" | "shift-page-down" => 2u32
+            "cmd-shift-m" | "cmd-shift-z" | "cmd-shift-up" | "cmd-shift-down" => 3u32
+            "cmd-v" | "cmd-i" | "cmd-u" | "cmd-[" | "cmd-]" | "cmd-b" | "cmd-0" | "cmd-1" | "cmd-2" | "cmd-9" | "cmd-f" | "cmd-k" | "cmd-a" | "cmd-c" | "cmd-x" => 1u32
+            "shift-e" | "shift-u" | "shift-t" | "shift-i" | "shift-tab" | "shift-j" | "shift-k" | "shift-r" | "shift-v" | "shift-p" | "shift-c" | "shift-d" | "shift-up" | "shift-down" => 2u32
+            "cmd-shift-7" | "cmd-shift-8" | "cmd-shift-9" | "cmd-shift-x" | "cmd-shift-o" | "cmd-shift-p" | "cmd-shift-u" | "cmd-shift-comma" | "cmd-shift-less" | "cmd-shift-i" | "cmd-shift-a" | "cmd-shift-f" | "cmd-shift-l" | "cmd-shift-enter" => 3u32
+            "cmd-period" | "cmd-enter" => 1u32
+            "cmd-r" | "cmd-p" | "cmd-s" => 1u32
+            _ => 0u32
+        }
+        replay.events.push(ReplayEvent { kind: ui.engine.EV_KEY, a: code, mods })
+    }
+    replay.events.push(ReplayEvent { kind: ui.engine.EV_QUIT })
+    move replay
+}
+
+fn drive_replay(mut replay: Replay, mut window: ui.Window, s: State, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    if replay.events.is_empty() { return true }
+    if replay.next >= replay.events.len() { return false }
+    let ev = replay.events[replay.next]
+    if replay.live {
+        let now=action_time()
+        if replay.due==0 {replay.due=now+1300;return true}
+        if now<replay.due {return true}
+        if ev.kind==ui.engine.EV_QUIT && s.sending.status!="confirmed" {
+            return s.server.error.is_empty() && s.sending.status=="accepted"
+        }
+        replay.due=now+if ev.kind==ui.engine.EV_TEXT {75u64} else {550u64}
+    }
+    if ev.kind==ui.engine.EV_KEY && (ev.a == -18 || ev.a == -29) {
+        let display=if ev.a == -29 {s.body_display}else{s.signature_display}
+        let expected=if ev.a == -29 {std.num.max(1u64,s.draft.body_cids.len())}else{1u64}
+        if display.logos.len()<expected && !display.omitted {
+            let now=action_time()
+            if replay.due==0 {replay.due=now+5000}
+            if now<replay.due {return true}
+        }
+        replay.due=0
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -17 {
+        let .Translation(p)=s.panel else {return false}
+        if p.phase is .Queued || p.phase is .Waiting {return true}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -16 {
+        let .Meeting(p)=s.panel else {return false}
+        if p.phase is .Queued(_) || p.phase is .Waiting(_) {return true}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && (ev.a == -14 || ev.a == -15) {
+        if replay.live {return false}
+        if ev.a == -15 {
+            let now=action_time()
+            if replay.due==0 {replay.due=now+500}
+            if now<replay.due {return true}
+            replay.due=0
+        }
+        std.sys.Stdio.eprintln("Probe settled=${ev.a == -15} rows=${s.visible.threads.len()} cursor=${s.cursor} reader=${s.selected.is_some()} split=${s.split} search=${s.search.len()} writing=${s.writing} body=${s.draft.body.len()} minimized=${s.minimized.is_some()} offset=${s.layout.scroll.to_u64()}")
+        // The external graphics sampler takes longer than a frame. Keep the
+        // next cycle from submitting work until its observation is complete.
+        if ev.b==1 {
+            if std.sys.Stdio.is_tty(0) {return false}
+            let ack=std.bytes.Bytes.new()
+            let count=std.sys.Stdio.read_in(mut ack) ?? return false
+            if count!=1 || ack.view_of()[0]!=1u8 {return false}
+        }
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && (ev.a == -12 || ev.a == -13) {
+        match s.combined.online {
+            .Queued(_) | .Waiting(_,_)=>return true
+            .Complete(_)=>{replay.next+=1;return ev.a == -12}
+            .Retry=>{replay.next+=1;return ev.a == -13}
+            _=>{std.sys.Stdio.eprintln("Combined online search did not finish");return false}
+        }
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -10 {
+        if s.after_save.is_none() {std.sys.Stdio.eprintln("Expected send to wait for autosave");return false}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -11 {
+        if !saving(s.draft.sync) && s.after_save.is_none() {replay.next+=1}
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -53 {
+        if s.panel is .Team(p) {if p.phase is .Waiting || p.phase is .Queued(_) || p.lease is .Download(_,_) || p.lease is .Checking(_) {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -52 {
+        if s.panel is .Tracking(p) {if p.phase is .Waiting || p.phase is .Queued {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -51 {
+        if s.panel is .Opens(p) {if p.phase is .Waiting || p.phase is .Queued {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -9 {
+        if s.panel is .Reasons(p) {if p.phase is .Queued {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -8 {
+        if s.panel is .Reasons(p) {if p.phase is .Waiting || p.phase is .Queued {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -7 {
+        if s.panel is .SenderInfo(card) {if card.phase is .Waiting(_) || card.phase is .Queued(_) {return true}}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -50 {
+        if !sample_active(s) {return false}
+        if s.sending.status=="accepted" {return true}
+        if s.sending.status!="confirmed" {return false}
+        replay.next+=1
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -6 {
+        if !sender_pending(s) {replay.next+=1}
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && (ev.a == -4 || ev.a == -5) {
+        if ev.a == -5 {
+            if s.directory is .Loading(_) {replay.next+=1}
+        } else if s.directory is .Done || s.directory is .Disabled(_) || s.directory is .Reconnect(_) {replay.next+=1}
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -31 {
+        if !searching(s.search_phase) {replay.next+=1}
+        return true
+    }
+    if ev.kind==ui.engine.EV_KEY && ev.a == -30 {return false}
+    if ev.kind==ui.engine.EV_KEY && ev.a<0 {
+        let phase=if s.minimized is .Some(d) {d.sync}else{s.draft.sync}
+        if phase is .Review || phase is .Local {
+            std.sys.Stdio.eprintln("Draft save failed during replay")
+            return false
+        }
+        if (ev.a == -3 && phase is .Conflict) || (ev.a == -1 && phase is .Saved) || (ev.a == -2 && saving(phase)) { replay.next+=1 }
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY && ev.a == 0 {
+        std.sys.Stdio.eprintln("Unknown input in BLOOD_MAIL_KEYS")
+        return false
+    }
+    if ev.kind == ui.engine.EV_TEXT && scene.field_route(scene.focused()).is_none() {
+        std.sys.Stdio.eprintln("Replay requires a focused editable field for typing")
+        return false
+    }
+    if ev.kind == ui.engine.EV_QUIT && replay.next+1==replay.events.len() {
+        if !replay.before.is_empty() {
+            if replay.initial is .Some(count) {
+                if s.panel is .Team(p) {
+                    if !(p.phase is .Expired) {return true}
+                }else if pane_count(s)==count && s.server.error.is_empty() {return true}
+            } else {
+                if !window.screenshot(replay.before) {return false}
+                replay.initial=.Some(pane_count(s))
+                return true
+            }
+        }
+        std.sys.Stdio.eprintln("Composer detached=${s.detached} minimized=${s.minimized.is_some()} width=${scene.slab.v.vw}")
+        std.sys.Stdio.eprintln("Default tab=${preferred_split(s.splits)}")
+        std.sys.Stdio.eprintln("Preview expanded=${s.pane.expanded} height=${row_height(s.pane.expanded)} total=${s.layout.total}")
+        std.sys.Stdio.eprintln("Search focused=${scene.focused()==search_field()}")
+        std.sys.Stdio.eprintln("History past=${s.navigation.past.len()} future=${s.navigation.future.len()} folder=${s.folder}")
+        std.sys.Stdio.eprintln("Layout paired=${split_reader(s,scene.slab.v.vw)} width=${s.pane.width} window=${scene.slab.v.vw} offset=${s.pane_scroll} collapsed=${s.pane.collapsed} light=${s.pane.light}")
+        if s.combined.pane is .Some(menu) {
+            std.sys.Stdio.eprintln("Combined pane index=${menu.index} count=${s.combined.matches.len()}")
+        }
+        let matches=if s.panel is .Commands(menu) {if menu.kind is .Combined {s.combined.matches.len()}else{menu.choices.len()}}else{0u64}
+        if s.panel is .Link(dest) {std.sys.Stdio.eprintln("Destination ${std.enc.hex_32(std.crypto.sha256(dest))}")}
+        std.sys.Stdio.eprintln("Account owner=${std.enc.hex_32(std.crypto.sha256(s.mail.owner))} matches=$matches")
+        std.sys.Stdio.eprintln("Inbox unread=${s.visible.unread} combined=${s.combined.unread} conversations=${s.combined.rows.len()}")
+        if s.panel is .File(file) {
+            std.sys.Stdio.eprintln("Attachment index=${file.index} count=${file.files.len()} bytes=${file.data.len()}")
+            if sample_active(s) {std.sys.Stdio.eprintln("Sample file digest=${std.enc.hex_32(std.crypto.sha256(file.data))}")}
+        }
+        if s.panel is .Meeting(p) {
+            match p.phase {
+                .Ready(invite) | .Review(invite,_)=>std.sys.Stdio.eprintln("Invitation linked=${invite.calendarSynced} accepted=${invite.response==.Some("accepted")}")
+                .Done(_,synced)=>std.sys.Stdio.eprintln("Invitation updated=$synced")
+                _=>{}
+            }
+        }
+        let panel = match s.panel {
+            .Translation(p)=>match p.phase {
+                .Review=>"translate-review"
+                .Failed=>"translate-failed"
+                .Ready(_,true)=>"translate-original"
+                .Ready(_,false)=>"translated"
+                _=>"translating"
+            }
+            .Meeting(p)=>match p.phase {
+                .Ready(_)=>"invitation"
+                .Review(_,_)=>"invitation-review"
+                .Done(_,_)=>"invitation-done"
+                .Unknown=>"invitation-unknown"
+                .Failed=>"invitation-failed"
+                _=>"invitation-loading"
+            }
+            .Opens(p)=>match p.phase {
+                .Offline=>"opens-offline"
+                .Failed=>"opens-failed"
+                .Untracked=>"opens-untracked"
+                .Unopened=>"opens-unopened"
+                .Opened(_,_,_)=>"opens-recorded"
+                _=>"opens-loading"
+            }
+            .Team(p)=>match p.phase {
+                .List(rows,_)=>"team-list-${rows.len()}"
+                .Private(_,_)=>"team-private"
+                .Expired=>"team-expired"
+                .NoTeam=>"team-none"
+                .Review(_,_)=>"team-review"
+                .Active(d)=>if p.key is .Received(_,_) {"team-received-${d.letters.len()}-${d.page.comments.len()}"}else{"team-active-${d.page.comments.len()}"}
+                .Revoke(_)=>"team-revoke"
+                .Failed=>"team-failed"
+                _=>"team-loading"
+            }
+            .Reasons(p)=>match p.phase {
+                .Ready(items)=>if items.is_empty() {"reason-empty"}else{"reasons"}
+                .Failed=>"reason-failed"
+                .Offline=>"reason-offline"
+                _=>"reason-loading"
+            }
+            .SenderInfo(card)=>match card.phase {
+                .Ready(true)=>"sender-on"
+                .Ready(false)=>"sender-off"
+                .Review(_,_)=>"sender-review"
+                .ReviewUnsubscribe(_)=>"unsubscribe-review"
+                .Unsubscribed(_)=>"unsubscribed"
+                .Manual=>"unsubscribe-manual"
+                .Failed=>"sender-failed"
+                .Offline=>"sender-offline"
+                .Own=>"sender-own"
+                _=>"sender-loading"
+            }
+            .Tracking(p)=>match p.phase {
+                .Review=>"tracking-review"
+                .Unknown=>"tracking-unknown"
+                _=>"tracking-saving"
+            }
+            .SendReview(_) => "send-review"
+            .SignOut => "signout"
+            .Cleanup(_) => "cleanup"
+            .Locked => "locked"
+            .Setup(_) => "setup"
+            .Welcome => "welcome"
+            .Authorizing(_) => "authorizing"
+            .SignedOut => "signed-out"
+            .Remove(_) => "removal"
+            .SourceUnavailable(_,_) => "unavailable"
+            .File(f) => match f.content {
+                .Image(_,_,_) => "image"
+                .Table(_,_,_) => "table"
+                .Text(_) => "text"
+                .Unsupported => "unsupported"
+                .Failed => "failed"
+                .Raster => "loading"
+            }
+            .Print(_) => "print"
+            .Original(_) => "original"
+            .Link(_) => "link"
+            .Commands(menu) => match menu.kind { .SampleImages=>"sample-images", .SampleFiles=>"sample-files", .DiscardOptions=>"discard-options", .Snippets=>"snippets", .NameSnippet | .WriteSnippet=>"save-snippet", .ThreadActions=>"thread-actions", .Identity=>"identity", .Filing=>"filing", .Combined=>"combined", .Accounts=>"accounts", .Search=>"suggestions", .Commands=>"commands", .Delivery=>"delivery", .FollowUp(_)=>"followup", .Wake=>"wake", .ViewOptions=>"options" }
+            .Mail => "mail"
+            .Parents(_) => "parents"
+            .Scheduled(_) => "scheduled"
+            .Advanced(_) => "advanced-search"
+            .LabelForm(_) => "label-form"
+            .Labels(_) => "labels"
+            .Splits(_) => "splits"
+            .Shortcuts => "shortcuts"
+        }
+        if s.panel is .Opens(p) && p.phase is .Opened(count,first,last) {
+            std.sys.Stdio.eprintln("Opens count=$count first=$first last=$last")
+        }
+        if s.panel is .Reasons(p) && p.phase is .Ready(items) {
+            for item in items {
+                let values:Vec<str>=[item.name.clone(),item.reason.clone(),action_heading(item)]
+                for action in item.actions {values.push(action.clone())}
+                for issue in item.issues {values.push(issue.clone())}
+                for value in values {std.sys.Stdio.eprintln("RuleText ${std.enc.hex_32(std.crypto.sha256(value))}")}
+            }
+        }
+        if s.panel is .SenderInfo(card) {
+            let ids=Vec.new<str>()
+            for k in card.recent {ids.push(std.enc.hex_32(std.crypto.sha256(s.mail.items[k].id)))}
+            std.sys.Stdio.eprintln("SenderRows ${std.json.encode(ids)}")
+        }
+        std.sys.Stdio.eprintln("Reader images=${s.reader_images.len()}")
+        if focused_message_index(s) is .Some(index) {
+            let message=s.mail.items[index]
+            std.sys.Stdio.eprintln("FocusedMessage ${std.enc.hex_32(std.crypto.sha256(message.id))}")
+            std.sys.Stdio.eprintln("ReaderText ${std.enc.hex_32(std.crypto.sha256(message.text.trim()))}")
+        }
+        if !s.headers.is_empty() {
+            for m in s.mail.items {
+                if m.id!=s.headers {continue}
+                std.sys.Stdio.eprintln("Headers sent=${m.roles.contains("sent")} to=${m.to.len()} cc=${m.cc.len()} bcc=${m.bcc.len()}")
+                break
+            }
+        }
+        if s.writing {
+            std.sys.Stdio.eprintln("Formatting runs=${s.draft.formats.len()} preview=${s.format_preview} markup=${std.enc.hex_32(std.crypto.sha256(styled_html(s.draft)))}")
+            if !s.draft.body_cids.is_empty() {std.sys.Stdio.eprintln("Inline markup digest=${std.enc.hex_32(std.crypto.sha256(signed_html(s.draft)))}")}
+            std.sys.Stdio.eprintln("Body images=${s.body_display.logos.len()}")
+            std.sys.Stdio.eprintln("Signature images=${s.signature_display.logos.len()} omitted=${s.signature_display.omitted} blocks=${s.signature_display.parts.len()}")
+            if s.panel is .Commands(menu) && menu.kind is .Identity {std.sys.Stdio.eprintln("Sender setting: ${compose_tracking(s)}")}
+            std.sys.Stdio.eprintln("From address=${std.enc.hex_32(std.crypto.sha256(displayed_sender(s)))}")
+            std.sys.Stdio.eprintln("Identity pending=${sender_pending(s)} senders=${s.mail.identity.addresses.len()} sender=${std.enc.hex_32(std.crypto.sha256(address(s.draft.sender)))} signature=${std.enc.hex_32(std.crypto.sha256(s.draft.signature_html))}")
+            let remote=if s.contacts is .Some(menu) {menu.provider}else{false}
+            std.sys.Stdio.eprintln("Directory merged=$remote reconnect=${s.directory is .Reconnect(_)} disabled=${s.directory is .Disabled(_)}")
+            let count=if s.contacts is .Some(menu) {menu.rows.len()}else{0u64}
+            let index=if s.contacts is .Some(menu) {menu.cursor}else{0u64}
+            std.sys.Stdio.eprintln("Recipients choices=$count index=$index to=${std.enc.hex_32(std.crypto.sha256(s.draft.to))} cc=${std.enc.hex_32(std.crypto.sha256(s.draft.cc))} bcc=${std.enc.hex_32(std.crypto.sha256(s.draft.bcc))}")
+        }
+        let folded=Vec.new<u64>()
+        let expanded=Vec.new<u64>()
+        for i in 0..s.visible.threads.len() {
+            if s.visible.threads[i].bundle is .Some(info) {
+                if info.folded {folded.push(i)}else{expanded.push(i)}
+            }
+        }
+        std.sys.Stdio.eprintln("Groups senders=${s.mail.grouping.groupBySender} bundles=${s.mail.grouping.bundleInbox} folded=${std.json.encode(folded)} expanded=${std.json.encode(expanded)}")
+        if s.folder==SNOOZED {
+            let due=Vec.new<u64>()
+            for t in s.visible.threads {due.push(t.wake)}
+            std.sys.Stdio.eprintln("ReminderTimes ${std.json.encode(due)}")
+        }
+        if sample_active(s) {
+            let sent=0u64
+            let drafts=0u64
+            for m in s.mail.items {
+                if m.roles.contains("sent") {
+                    sent+=1
+                    std.sys.Stdio.eprintln("Sample envelope cc=${std.enc.hex_32(std.crypto.sha256(std.text.join(m.cc,",")))} bcc=${m.bcc.len()} attachments=${m.files.len()}")
+                    std.sys.Stdio.eprintln("Local sent thread=${std.enc.hex_32(std.crypto.sha256(m.thread))} body=${std.enc.hex_32(std.crypto.sha256(m.text))} to=${std.enc.hex_32(std.crypto.sha256(std.text.join(m.to,",")))}")
+                }
+                if m.roles.contains("draft") {drafts+=1}
+            }
+            for row in sample_scheduled(s) {
+                std.sys.Stdio.eprintln("Sample schedule=${row.status} reminder=${!row.remindAt.is_empty()}")
+            }
+            std.sys.Stdio.eprintln("Sample sent=$sent drafts=$drafts status=${s.sending.status}")
+        }
+        let titles=Vec.new<str>()
+        let signatures=Vec.new<str>()
+        let draft_rows=0u64
+        let tagged_rows=0u64
+        for t in s.visible.threads {
+            if !t.drafts.is_empty() {draft_rows+=1}
+            if !row_labels(t,s.mail.items,s.labels).is_empty() {tagged_rows+=1}
+            let m=s.mail.items[t.members[0]]
+            let hash=std.enc.hex_32(std.crypto.sha256(m.subject))
+            let title=if folded_bundle(t) {bundle_summary(t,s.mail)}else{conversation_title(t,s.mail)}
+            titles.push(std.enc.hex_32(std.crypto.sha256(title)))
+            signatures.push("$hash/${t.members.len()}/${t.unread}")
+        }
+        if s.draft.replyId is .Some(parent) {
+            if s.draft.threadId is .Some(thread) {
+                std.sys.Stdio.eprintln("Reply target ${std.enc.hex_32(std.crypto.sha256(parent))} ${std.enc.hex_32(std.crypto.sha256(thread))}")
+            }
+        }
+        std.sys.Stdio.eprintln("Badges drafts=$draft_rows labels=$tagged_rows")
+        std.sys.Stdio.eprintln("Titles ${std.json.encode(titles)}")
+        std.sys.Stdio.eprintln("Rows ${std.json.encode(signatures)}")
+        if s.layout.offsets.len()<=100 && s.layout.offsets.len()==s.visible.threads.len() {
+            let centers=Vec.new<u64>()
+            let checks=Vec.new<u64>()
+            for i in 0..s.layout.offsets.len() {
+                let bottom=if i+1<s.layout.offsets.len() {s.layout.offsets[i+1]}else{s.layout.total}
+                centers.push(93+bottom-row_height(s.pane.expanded)/2-1)
+                if s.checked.contains(s.visible.threads[i].id) {checks.push(i)}
+            }
+            std.sys.Stdio.eprintln("RowCenters ${std.json.encode(centers)}")
+            std.sys.Stdio.eprintln("CheckedRows ${std.json.encode(checks)}")
+        }
+        std.sys.Stdio.eprintln("Counts ${std.json.encode(s.counts)}")
+        if !s.search.is_empty() {
+            let ids=Vec.new<str>()
+            for t in s.visible.threads {
+                for i in t.members {ids.push(std.enc.hex_32(std.crypto.sha256(s.mail.items[i].id)))}
+            }
+            std.sys.Stdio.eprintln("SearchIDs ${std.json.encode(ids)}")
+        }
+        let phase=match s.search_phase {.Queued | .Waiting=>"searching",.Local=>"local",.Complete=>"complete",.Retry=>"retry",.Invalid(_)=>"invalid"}
+        let blocks=0u64
+        if s.selected is .Some(i) {
+            let members=s.visible.threads[i].members
+            for j in members {blocks+=s.mail.items[j].blocks.len()}
+        }
+        if s.panel is .Welcome && !s.notice.is_empty() {std.sys.Stdio.eprintln("Login notice=${std.enc.hex_32(std.crypto.sha256(s.notice))}")}
+        std.sys.Stdio.eprintln("Replay events=${replay.next} cursor=${s.cursor} reader=${s.selected.is_some()} split=${s.split} writing=${s.writing} to_bytes=${s.draft.to.len()} subject_bytes=${s.draft.subject.len()} body_bytes=${s.draft.body.len()} search_bytes=${s.search.len()} files=${s.draft.attachments.len()} send=${s.sending.status} rows=${s.visible.threads.len()} focus=${s.focus} selected_count=${s.checked.len()} offline=${s.offline} cached=${s.cached} panel=$panel queued=${s.mail.edits.len()} blocks=${blocks} folded=${s.folded.len()} revealed=${s.revealed.len()} recent=${s.recent.len()} search_state=$phase upload_pending=${s.draft.upload.is_some()} conflict=${s.draft.sync is .Conflict} save_review=${s.draft.sync is .Review} autosaved=${s.draft.sync is .Saved} draft_message_hash=${std.enc.hex_32(std.crypto.sha256(s.draft.messageId))} body_hash=${std.enc.hex_32(std.crypto.sha256(s.draft.body))}")
+        if !replay.expected_file_error.is_empty() {
+            if !s.writing || !s.draft.attachment_failed || s.server.error!=replay.expected_file_error {
+                std.sys.Stdio.eprintln("Expected attachment limit warning")
+                return false
+            }
+        }else if !s.server.error.is_empty() {
+            std.sys.Stdio.eprintln("Mail request failed during replay")
+            return false
+        }
+    }
+    replay.next += 1
+    if ev.kind==ui.engine.EV_RESIZE {
+        window.set_logical_size((ev.a/16).to_u32(),(ev.b/16).to_u32())
+    }
+    window.post_event(ev.kind,ev.mods,ev.a,ev.b)
+}
+
+test "keyboard replay separates shortcuts from text and closes after the last frame" {
+    let script = parse_replay("down,enter,r,type:Är")
+    assert script.events.len() == 6
+    assert script.events[0].a == ui.engine.HOST_KEY_DOWN
+    assert script.events[1].a == ui.engine.HOST_KEY_ENTER
+    assert script.events[2].kind == ui.engine.EV_KEY
+    assert script.events[3].kind == ui.engine.EV_TEXT
+    assert script.events[3].b == 196
+    assert script.events[4].b == 114
+    assert script.events[5].kind == ui.engine.EV_QUIT
+}
+
+test "resize replay accepts bounded logical sizes and rejects unsafe surface dimensions" {
+    let script=parse_replay("resize:960:680,resize:0:560,resize:800:9999")
+    assert script.events[0].kind==ui.engine.EV_RESIZE
+    assert script.events[0].a==960*16 && script.events[0].b==680*16
+    assert script.events[1].kind==ui.engine.EV_KEY && script.events[1].a==0
+    assert script.events[2].kind==ui.engine.EV_KEY && script.events[2].a==0
+}
+
+fn poll_marker(path:str)->bool needs {std.sys.Fs} {
+    let marker=std.sys.Fs.read_regular_bounded_nofollow(path,64) ?? return false
+    marker.len()>0
+}

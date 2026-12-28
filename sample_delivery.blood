@@ -1,0 +1,152 @@
+namespace bloodmail
+
+// Only the standalone demo entry supplies this in-memory store. Neither the
+// environment nor a cached account can opt the connected client into it.
+struct SampleMailbox {jobs:Vec<SampleJob> = [],split_sequence:u64=0,drafts:Vec<Draft> = []}
+
+fn sample_active(s:State)->bool {
+    s.sample.is_some() && s.offline && s.server.account=="sample" && s.mail.owner=="sample" &&
+        s.accounts.len()==1 && s.accounts[0].id=="sample"
+}
+
+fn sample_message(move m:Message,plain:str,html:str)->Message {
+    load_content(mut m,plain,html)
+    for i in 0..m.blocks.len() {
+        let pic=m.blocks[i].picture ?? continue
+        let file=cid_file(m,pic.src) ?? continue
+        let src=sample_image_source(file.attachmentId,file.size) ?? continue
+        m.blocks[i].picture=.Some(InlinePicture {src:move src,width:pic.width,height:pic.height})
+    }
+    m.preview=short(std.text.join(std.text.split_whitespace(m.text)," "),150)
+    move m
+}
+
+fn sample_publish(mut s:State,move message:Message,old:str) {
+    let anchor=list_anchor(s)
+    let reading=s.selected.is_some()
+    if !old.is_empty() {
+        s.mail.items.retain {m=>m.id!=old || !m.roles.contains("draft")}
+        let box=s.sample.clone() ?? return
+        box.drafts.retain {d=>d.id!=old}
+        s.sample=.Some(move box)
+    }
+    s.mail.items.insert(0,move message) ?? return
+    filter_mail(mut s)
+    restore_anchor(mut s,anchor)
+    if reading && s.cursor<s.visible.threads.len() && s.visible.threads[s.cursor].id==anchor.current {
+        if !s.writing {open_thread(mut s,s.cursor)}
+    }
+}
+
+fn sample_save(mut s:State,id:str,now:u64)->bool {
+    if !sample_active(s) || !s.writing || id.is_empty() || s.sending.status=="accepted" {return false}
+    let d=s.draft.clone()
+    if d.id.is_empty() {d.id=id.clone()}
+    s.writing=false
+    store_sample_draft(mut s,move d,now)
+    s.draft=Draft {}
+    s.notice="Saved in demo Drafts"
+    true
+}
+
+fn store_sample_draft(mut s:State,move d:Draft,now:u64) {
+    let old=d.id.clone()
+    d.messageId=d.id.clone()
+    let thread=d.threadId.clone() ?? d.id.clone()
+    let m=sample_message(Message {
+        id:d.id.clone(),thread:move thread,sender:s.accounts[0].email.clone(),subject:d.subject.clone(),
+        files:sample_parts(d),has_files:!d.attachments.is_empty(),preview:"",roles:["draft"],time:now,read:true,starred:false,hydrated:true,
+        to:recipients(d.to),cc:recipients(d.cc),bcc:recipients(d.bcc)
+    },d.body,signed_html(d))
+    sample_publish(mut s,move m,old)
+    let box=s.sample.clone() ?? return
+    box.drafts.push(move d)
+    s.sample=.Some(move box)
+}
+
+fn sample_open(mut s:State,id:str)->bool {
+    if !sample_active(s) || s.writing || s.minimized.is_some() || s.sending.status=="accepted" {return false}
+    let .Some(box)=s.sample else {return false}
+    let d=for draft in box.drafts {if draft.id==id {break draft.clone()}}else{return false}
+    s.draft=move d
+    s.writing=true
+    load_editor(mut s)
+    true
+}
+
+fn sample_send(mut s:State,id:str,now:u64)->bool {
+    if !sample_active(s) || !s.writing || id.is_empty() || s.sending.status=="accepted" {return false}
+    if recipients(s.draft.to).is_empty() {s.server.error="Add a recipient";return false}
+    let frozen=s.draft.clone()
+    if frozen.id.is_empty() {frozen.id=id.clone()}
+    frozen.session=id.clone()
+    let .Some(intent)=send_intent(frozen,now,5000) else {s.server.error="Check draft and recipient details";return false}
+    s.sending=PendingSend {account:"sample",id:id.clone(),operation:std.json.encode(intent),status:"accepted",due:intent.sendAtMs}
+    s.writing=false
+    true
+}
+
+fn sample_finish(mut s:State,id:str,now:u64,cancel:bool)->bool {
+    if !sample_active(s) || s.sending.status!="accepted" || s.sending.id!=id || s.sending.account!="sample" {return false}
+    if now<s.sending.due {
+        if !cancel {return false}
+        s.sending=PendingSend {status:"cancelled"}
+        s.writing=true
+        s.notice="Demo send cancelled"
+        return true
+    }
+    let intent=std.json.decode<SendIntent>(s.sending.operation) ?? return false
+    let thread=intent.replyToConversationId.clone() ?? id.clone()
+    let m=sample_message(Message {
+        id:id.clone(),thread:move thread,sender:s.accounts[0].email.clone(),subject:intent.subject.clone(),
+        files:sample_parts(s.draft),has_files:!s.draft.attachments.is_empty(),preview:"",roles:["sent"],time:now,read:true,starred:false,hydrated:true,
+        to:intent.to.clone(),cc:intent.cc.clone(),bcc:intent.bcc.clone()
+    },"",intent.html)
+    s.sending.status="confirmed"
+    let archive=release_archive(mut s.sending,s.mail.owner)
+    if archive is .Some(edit) {project_edit(mut s.mail,edit.ids,"archive")}
+    s.sending=PendingSend {status:"confirmed"}
+    sample_publish(mut s,move m,intent.providerDraftId)
+    s.draft=Draft {}
+    s.notice=if archive.is_some() {"Demo reply sent and archived"}else{"Added to demo Sent"}
+    true
+}
+
+fn sample_membership(mut s:State,ids:Vec<str>,label:str,present:bool) {
+    if !sample_active(s) || ids.is_empty() {return}
+    let targets=id_set(ids)
+    let anchor=list_anchor(s)
+    let reader=s.selected.is_some()
+    for i in 0..s.mail.items.len() {
+        if !targets.contains(s.mail.items[i].id) {continue}
+        if present {
+            if !s.mail.items[i].labels.contains(label) {s.mail.items[i].labels.push(label.clone())}
+        } else {s.mail.items[i].labels.retain {id=>id!=label}}
+    }
+    s.panel=.Mail
+    filter_mail(mut s)
+    restore_anchor(mut s,anchor)
+    if reader && s.cursor<s.visible.threads.len() && s.visible.threads[s.cursor].id==anchor.current {s.selected=.Some(s.cursor)}
+    s.notice="Labels updated"
+}
+
+fn sample_tag(mut s:State,editor:LabelEditor,name:str) {
+    if !sample_active(s) {return}
+    if editor.original is .Some(original) {
+        for i in 0..s.labels.len() {
+            if s.labels[i].id!=original.id {continue}
+            s.labels[i].name=name.clone()
+            if editor.swatch is .Some(index) {
+                s.labels[i].color=.Some(LabelColor {backgroundColor:.Some(GOOGLE_COLORS[index].clone())})
+            }
+            s.panel=.Labels(i)
+            s.notice="Changes saved"
+            return
+        }
+    } else {
+        let i=s.labels.len()
+        s.labels.push(Label {id:"custom-$i",name:name.clone(),r#type:.None})
+        s.panel=.Labels(i)
+        s.notice="Created"
+    }
+}

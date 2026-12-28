@@ -1,0 +1,65 @@
+namespace bloodmail
+
+struct SampleFile {name:str,mime:str,body:str}
+
+fn sample_files()->Vec<SampleFile> {
+    [
+        SampleFile {name:"Print schedule.csv",mime:"text/csv",body:"Section,Owner,Stage,Pages\r\nCover,Mira,Proofing,4\r\nField guide,Theo,Approved,32\r\nMaps,Ravi,In review,8\r\nPhoto essay,Zara,Layout,16\r\n"},
+        SampleFile {name:"Studio notes.txt",mime:"text/plain",body:"Studio review\n\nConfirm the harbor crop with Mira.\nCheck the station map with Theo.\nSend approved proofs to the printer."}
+    ]
+}
+
+fn sample_file_menu(s:State,q:str)->Menu {
+    let choices=Vec.new<Choice>()
+    let files=sample_files()
+    for i in 0..files.len() {
+        let file=files[i]
+        let attached=for f in s.draft.attachments {if f.id==file.name {break true}}else{false}
+        if !attached {choices.push(Choice {title:file.name.clone(),hint:"${file.body.len()} B",action:.SampleAttach(i)})}
+    }
+    filtered_menu(.SampleFiles,q,move choices)
+}
+
+fn sample_attach(mut s:State,index:u64) {
+    if !sample_active(s) || !s.writing {return}
+    let files=sample_files()
+    if index>=files.len() {return}
+    let file=files[index]
+    for item in s.draft.attachments {if item.id==file.name {return}}
+    s.draft.attachments.push(DraftFile {id:file.name.clone(),filename:file.name.clone(),mimeType:file.mime.clone(),size:file.body.len()})
+    s.draft.attachment_failed=false
+}
+
+fn sample_parts(d:Draft)->Vec<FilePart> {
+    let files=Vec.new<FilePart>()
+    for f in d.attachments {
+        files.push(FilePart {attachmentId:f.id.clone(),filename:f.filename.clone(),contentId:f.contentId.clone(),mimeType:f.mimeType.clone(),size:f.size})
+    }
+    move files
+}
+
+fn sample_bytes(part:FilePart)->Vec<u8> {
+    for i in 0..PRINT_NAMES.len() {
+        if part.attachmentId!=PRINT_NAMES[i] || part.mimeType!="image/png" {continue}
+        let bytes=sample_print(i)
+        if bytes.len()==part.size {return move bytes}
+        return []
+    }
+    for f in sample_files() {
+        if f.name==part.attachmentId && part.size==f.body.len() {return std.slice.to_vec(f.body)}
+    }
+    []
+}
+
+fn copy_sample_forward(mut d:Draft)->bool {
+    let .Some(source)=d.forward else {return true}
+    if source.owner!="sample" {return false}
+    let files=Vec.new<DraftFile>()
+    for part in source.files {
+        if sample_bytes(part).is_empty() {return false}
+        files.push(DraftFile {id:part.attachmentId.clone(),filename:part.filename.clone(),mimeType:part.mimeType.clone(),size:part.size})
+    }
+    d.attachments=move files
+    d.forward=.None
+    true
+}

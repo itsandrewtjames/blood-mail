@@ -1,0 +1,29 @@
+namespace bloodmail
+
+fn inbox_badge(s:State)->u64 {
+    match s.panel {
+        .Setup(_) | .Welcome | .Locked | .Authorizing(_) | .SignedOut => 0
+        .Commands(menu) if menu.kind is .Combined => s.combined.unread
+        _ => s.visible.unread
+    }
+}
+
+fn write_badge(count:u64)->bool needs {ui.desktop.Host} {
+    let label:Option<str> = if count==0 {.None}else{.Some("$count")}
+    (try ui.desktop.set_dock_badge(label)) is .Ok(_)
+}
+
+fn sync_badge(mut previous:Option<u64>,count:u64,offscreen:bool) needs {ui.desktop.Host,std.sys.Stdio} {
+    if previous==.Some(count) {return}
+    previous=.Some(count)
+    if offscreen {
+        provide {ui.desktop.Host.Memory} {
+            if write_badge(count) {
+                let label=ui.desktop.MemoryDesktopCtrl.current_badge() ?? "clear"
+                std.sys.Stdio.eprintln("Dock badge=$label")
+            }
+        }
+        return
+    }
+    let _=write_badge(count)
+}

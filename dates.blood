@@ -1,0 +1,79 @@
+namespace bloodmail
+
+fn system_zone() -> time.TimeZone needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read("/etc/localtime") ?? return time.TimeZone.utc()
+    time.TimeZone.parse(bytes) ?? time.TimeZone.utc()
+}
+
+fn local_seconds(zone:time.TimeZone, ms:u64) -> i64 {
+    let secs=(ms/1000).to_i64()
+    secs+zone.offset_at(secs).offset_secs.to_i64()
+}
+
+fn local_day(zone:time.TimeZone,ms:u64) -> i64 {
+    let seconds=local_seconds(zone,ms)
+    if seconds<0 {(seconds-86399)/86400}else{seconds/86400}
+}
+
+fn mail_date(zone:time.TimeZone,ms:u64,pattern:str) -> str {
+    let seconds=local_seconds(zone,ms)
+    let dt=std.time.utc(std.time.Timestamp {ns:seconds*1000000000})
+    std.time.format_civil(dt,pattern)
+}
+
+test "local midnight changes the group and date even before UTC midnight" {
+    let east=time.TimeZone.fixed(7200,"EET")
+    let west=time.TimeZone.fixed(-28800,"PST")
+    let midnight=1735682400000u64
+    assert local_day(east,midnight-1)+1==local_day(east,midnight)
+    assert local_day(west,midnight-1)==local_day(west,midnight)
+    assert mail_date(east,midnight,"%F %H:%M")=="2025-01-01 00:00"
+    assert mail_date(west,midnight,"%F %H:%M")=="2024-12-31 14:00"
+}
+
+test "list headings group a rolling week across January and respect local month boundaries" {
+    let zone=time.TimeZone.utc()
+    let jan3=1735862400000u64
+    let day=86400000u64
+    let today=local_day(zone,jan3)
+    assert group_label(zone,today,jan3)=="Today"
+    assert group_label(zone,today,jan3-day)=="Yesterday"
+    assert group_label(zone,today,jan3-6*day)=="Last 7 days"
+    assert group_label(zone,today,jan3-7*day)=="December 2024"
+    assert group_label(zone,today+18,jan3)=="Earlier this month"
+    assert group_label(zone,today+40,jan3)=="January"
+    assert date_group(today,today+1)!=date_group(today,today+2)
+}
+
+@derive(std.Eq,Copy)
+enum DateGroup { Today, Yesterday, Week, Month(i32,std.time.Month), Future(i64) }
+
+fn date_group(today:i64,day:i64)->DateGroup {
+    if day==today {return .Today}
+    if day==today-1 {return .Yesterday}
+    if day>today {return .Future(day)}
+    if day>=today-6 {return .Week}
+    let date=std.time.civil_from_days(day)
+    .Month(date.year,date.month)
+}
+
+fn group_label(zone:time.TimeZone,today:i64,ms:u64)->str {
+    match date_group(today,local_day(zone,ms)) {
+        .Today=>"Today"
+        .Yesterday=>"Yesterday"
+        .Week=>"Last 7 days"
+        .Future(_)=>mail_date(zone,ms,"%B %d, %Y")
+        .Month(year,month)=>{
+            let current=std.time.civil_from_days(today)
+            if year!=current.year {mail_date(zone,ms,"%B %Y")}
+            else if month==current.month {"Earlier this month"}
+            else {mail_date(zone,ms,"%B")}
+        }
+    }
+}
+
+fn local_timestamp(zone:time.TimeZone,value:str)->str {
+    let stamp=std.time.parse_rfc3339(value) ?? return value.replace("T"," ")
+    if stamp.ns<0 {return value.clone()}
+    mail_date(zone,stamp.ns.to_u64()/1000000,"%b %d, %Y  %H:%M")
+}

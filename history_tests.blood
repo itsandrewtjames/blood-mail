@@ -1,0 +1,89 @@
+namespace bloodmail
+
+test "navigation history caps retained locations, skips duplicates and replaces a forward branch" {
+    let s=State {server:Server {}}
+    remember_page(mut s,destination(s))
+    assert s.navigation.past.is_empty()
+    for i in 0..70 {
+        let page=destination(s)
+        s.search="query $i"
+        remember_page(mut s,move page)
+    }
+    assert s.navigation.past.len()==64
+    assert s.navigation.past[0].query=="query 5"
+    let .Some(previous)=take_page(mut s.navigation.past) else {assert false;return}
+    assert previous.query=="query 68"
+    push_page(mut s.navigation.future,move previous)
+    let here=destination(s)
+    s.folder=1
+    remember_page(mut s,move here)
+    assert s.navigation.future.is_empty()
+}
+
+test "history resolves reordered labels and splits by ID and skips removed locations" {
+    let a=Split {id:"a",name:"A"}
+    let b=Split {id:"b",name:"B"}
+    let tag=Label {id:"billing",name:"Billing",r#type:.None}
+    let s=State {server:Server {},mail:split_fixture(),splits:[a.clone(),b.clone()],labels:[tag.clone()]}
+    let page=destination(s)
+    s.label=.Some(0)
+    let labeled=destination(s)
+    s.splits=[b.clone(),a.clone()]
+    s.labels=[Label {id:"other",name:"Other",r#type:.None},tag.clone()]
+    assert restore_location(mut s,page)
+    assert s.split==1 && s.label.is_none()
+    assert restore_location(mut s,labeled)
+    assert s.label==.Some(1) && !s.visible.threads.is_empty()
+    s.labels.clear()
+    s.splits=[b.clone()]
+    assert !restore_location(mut s,labeled)
+    assert !restore_location(mut s,page)
+}
+
+test "history keeps the focused message when a new reply arrives" {
+    let s=State {server:Server {},mail:split_fixture(),selected:.Some(0),focus:1}
+    s.visible.threads=[Thread {id:"thread1",members:[1,0],unread:false,starred:false}]
+    let page=destination(s)
+    assert page.message=="m2"
+    s.mail.items.push(Message {id:"reply",..s.mail.items[1].clone()})
+    s.visible.threads[0].members=[4,1,0]
+    s.focus=2
+    restore_message_focus(mut s,page.message)
+    assert s.focus==1
+    s.visible.threads[0].members=[4,0]
+    restore_message_focus(mut s,page.message)
+    assert s.focus==1
+}
+
+test "split focus follows the conversation and screen position across arrivals and reordered tabs" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        let s=saved_state()
+        let all=Split {id:"all",name:"All"}
+        let unread=Split {id:"u",name:"Unread",filters:[SplitFilter {kind:"UNREAD"}]}
+        s.splits=[all.clone(),unread.clone()]
+        filter_mail(mut s)
+        s.cursor=1
+        s.layout.viewport=.Live(10.0)
+        s.layout.pane_viewport=.Some(.Live(18.5))
+        let original=destination(s)
+        assert original.anchor.current=="thread2"
+        update(mut s,.Tab(1))
+        assert s.cursor==0
+        s.mail.items.push(Message {id:"arrival",thread:"new",time:2,..s.mail.items[0].clone()})
+        sort_messages(mut s.mail.items)
+        s.splits=[unread.clone(),all.clone()]
+        s.split=0
+        update(mut s,.Tab(1))
+        let returned=destination(s)
+        assert s.cursor==2 && returned.anchor.current==original.anchor.current
+        assert returned.row_y==original.row_y
+        assert returned.pane_y==.Some(58.5)
+        let .Some(.Restore(offset))=s.layout.pane_viewport else {assert false;return}
+        assert offset==95.5
+        update(mut s,.Tab(0))
+        for item in mut s.mail.items {if item.thread=="thread2" {item.removed=true}}
+        update(mut s,.Tab(1))
+        assert s.selected.is_none() && s.visible.threads[s.cursor].id=="thread1"
+        assert s.navigation.splits.len()==2
+    }
+}

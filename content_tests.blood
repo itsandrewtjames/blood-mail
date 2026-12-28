@@ -1,0 +1,190 @@
+namespace bloodmail
+
+test "HTML display blocks retain readable hierarchy, Unicode and quoted history across cache serialization" {
+    let markup=r#"<head><title>Head</title></head><h1>Route &amp; rail</h1><p>Tom&#x2019;s map</p><li>東京</li><blockquote><p>Before</p><blockquote>Earlier</blockquote></blockquote><p>After</p>"#
+    let parts=html_blocks(markup)
+    assert parts.len()==6
+    assert parts[0].kind is .Heading && parts[0].text=="Route & rail"
+    assert parts[1].text=="Tom’s map"
+    assert parts[2].kind is .Bullet && parts[2].text=="東京"
+    assert parts[3].quoted && parts[4].quoted && !parts[5].quoted
+    let roundtrip=std.json.decode<Vec<BodyBlock>>(std.json.encode(parts))?
+    assert roundtrip[3].text=="Before" && roundtrip[3].quoted
+}
+
+test "HTML is inert and link targets are separate from visible text" {
+    let raw=r#"<script>fetch("bad")</script><style>bad</style><form>bad</form><img src="https://example.org/pixel"><!--bad--><a title='x > y' href='https://example.com/news?a=1&amp;b=2' onclick='bad'>Bank</a><a href="java&#115;cript:bad">No</a>"#
+    let parts=html_blocks(raw)
+    assert parts.len()==1 && parts[0].text=="BankNo"
+    assert parts[0].link.is_empty() && parts[0].links.len()==1
+    assert parts[0].links[0].url=="https://example.com/news?a=1&b=2" && parts[0].links[0].end==4
+    for url in ["//example.org","file:///private","javascript:bad","https://alice@example.org/","data:text/plain,Hi","https:\\\\bad","http:bad"] {
+        assert web_link(url).is_empty()
+    }
+}
+
+test "HTML-only and plain text replies preserve a usable body outside the reader" {
+    let m=split_fixture().items[0].clone()
+    load_content(mut m,"","<p>First line</p><blockquote>Previous</blockquote>")
+    assert m.text=="First line\nPrevious" && m.blocks[1].quoted
+    load_content(mut m,"First line\n> Previous\nAfter","")
+    assert m.blocks.len()==3 && m.blocks[1].quoted && !m.blocks[2].quoted
+    load_content(mut m,"Current","<img src='https://example.org/pixel'>")
+    assert m.blocks.is_empty() && m.text=="Current"
+}
+
+test "preview uses visible message text after HTML hydration and avoids quoted history" {
+    let mail=split_fixture()
+    mail.items[0].preview="body{color:black} New text"
+    load_content(mut mail.items[0],"","<style>body{color:black}</style><blockquote>Old text</blockquote><p>New text</p>")
+    assert preview_text(mail.items[0],80)=="New text"
+    mail.items[1].preview="Saved snippet"
+    assert preview_text(mail.items[1],80)=="Saved snippet"
+}
+
+test "Outlook reply history continues past its divider and Gmail history ends with its wrapper" {
+    let outlook=html_blocks(r#"<p>Current</p><div id="divRplyFwdMsg"><hr><div>From: Sender</div></div><p>Earlier</p>"#)
+    assert outlook.len()==3 && !outlook[0].quoted && outlook[1].quoted && outlook[2].quoted
+    let gmail=html_blocks(r#"<div class='gmail_quote gmail_quote_container'><div>From</div><blockquote>Old</blockquote></div><div data-id='divRplyFwdMsg'>New</div>"#)
+    assert gmail.len()==3 && gmail[0].quoted && gmail[1].quoted && !gmail[2].quoted
+}
+
+test "embedded message images retain their position and quote context without exposing data URLs as text" {
+    let mail=split_fixture()
+    let source="data:image/png;base64,iVBORw0KGgo="
+    let html="<p>Hello</p><img src=\"https://example.org/tracker\"><blockquote><a href=\"https://example.org/\"><img src=\"$source\" alt=\"Map &amp; key\" width=\"120\"></a></blockquote><p>Bye</p>"
+    load_content(mut mail.items[0],"",html)
+    let blocks=std.json.decode<Vec<BodyBlock>>(std.json.encode(mail.items[0].blocks))?
+    assert blocks.len()==3 && blocks[0].text=="Hello" && blocks[2].text=="Bye"
+    assert blocks[1].quoted && blocks[1].link=="https://example.org/" && blocks[1].text=="Map & key"
+    assert !mail.items[0].text.contains("base64") && !mail.items[0].text.contains("tracker")
+}
+
+test "content IDs are message local and ambiguous or oversized images never download" {
+    provide {http.Client.Stub(.empty())} {
+        let s=State {server:action_server(),mail:split_fixture()}
+        s.mail.owner="a"
+        s.visible=select_threads(s.mail.items,"inbox","",[])
+        s.selected=.Some(0)
+        let idx=reader_member(s.visible.threads[0].members,0)
+        load_content(mut s.mail.items[idx],"",r#"<p>Hello</p><img src="cid:logo" alt="Logo">"#)
+        let file=FilePart {attachmentId:"image",filename:"logo.png",contentId:.Some("logo"),mimeType:"image/png",size:100}
+        s.mail.items[idx].files=[file.clone(),file.clone()]
+        load_picture(mut s,0,1)
+        s.mail.items[idx].files=[FilePart {size:INLINE_LIMIT+1,..file.clone()}]
+        load_picture(mut s,0,1)
+        s.mail.items[idx].files=[FilePart {mimeType:"image/svg+xml",..file.clone()}]
+        load_picture(mut s,0,1)
+        s.mail.items[idx].files=[FilePart {contentId:.Some("other"),..file.clone()}]
+        load_picture(mut s,0,1)
+        s.mail.items[idx].files=[file.clone()]
+        s.mail.owner="other"
+        load_picture(mut s,0,1)
+        s.mail.owner="a"
+        s.offline=true
+        load_picture(mut s,0,1)
+        assert http.ClientStubCtrl.requests().is_empty()
+        s.offline=false
+        load_picture(mut s,0,1)
+        assert http.ClientStubCtrl.requests().len()==1
+        assert !s.server.error.is_empty()
+    }
+}
+
+test "ordered mail keeps list numbers through links nested bullets and restarts" {
+    let parts=html_blocks(r#"<ol start="3"><li><strong>Start</strong><ul><li>Note</li></ul></li><li><a href="https://example.com/">Details</a></li><li value="8">End</li></ol><ol><li>Again</li></ol>"#)
+    assert parts.len()==5
+    assert parts[0].text=="3. Start" && parts[0].kind is .Strong
+    assert parts[1].text=="Note" && parts[1].kind is .Bullet
+    assert parts[2].text=="4. Details" && parts[2].link=="https://example.com/"
+    assert parts[3].text=="8. End" && parts[4].text=="1. Again"
+}
+
+test "reader restores nested indentation from cache and accepts old paragraphs" {
+    let old=std.json.decode<BodyBlock>(r#"{"text":"Previous"}"#)?
+    assert old.indent==0
+    let parts=html_blocks("<ol><li>First<ul><li>Child<ol><li>Note</li></ol></li></ul></li><li>Second</li></ol><p>End</p>")
+    let saved=std.json.decode<Vec<BodyBlock>>(std.json.encode(parts))?
+    assert saved.len()==5
+    assert saved[0].indent==0 && saved[1].indent==1 && saved[2].indent==2
+    assert saved[3].indent==0 && saved[3].text=="2. Second" && saved[4].indent==0
+}
+
+test "inbox titles use the original message and previews use the latest provider snippet" {
+    let mail=split_fixture()
+    mail.items[0].subject="Re: Revised title"
+    mail.items[0].preview="North &amp; South"
+    mail.items[0].blocks=[BodyBlock {text:"Body"}]
+    mail.items[1].subject="Notes on Re: Work"
+    let projection=select_threads(mail.items,"inbox","",[])
+    let row=projection.threads[0]
+    assert conversation_title(row,mail)=="Notes on Re: Work"
+    assert list_preview(row,mail,70)=="North & South"
+    mail.items[1].roles=["trash"]
+    assert conversation_title(row,mail)=="Re: Revised title"
+    mail.items[0].preview=""
+    assert list_preview(row,mail,70)=="Body"
+    mail.items[0].roles=["draft"]
+    assert conversation_title(row,mail)=="Re: Revised title"
+}
+
+test "mail headings distinguish the main section from its subsections" {
+    let parts=html_blocks("<h2>Release readiness</h2><p>Review</p><h3>Next steps</h3>")
+    assert parts.len()==3
+    assert parts[0].kind is .Heading && parts[2].kind is .Subheading
+}
+
+test "mixed emphasis stays on UTF-8 ranges after whitespace folding and cache reload" {
+    let blocks=html_blocks("<p>   The    <strong>café <em>東京</em></strong>  is <u>ready</u> <s>now</s>.</p>")
+    let saved=std.json.decode<Vec<BodyBlock>>(std.json.encode(blocks))?
+    assert saved.len()==1 && saved[0].text=="The café 東京 is ready now."
+    let runs=saved[0].formats
+    assert runs.len()==4
+    assert common_style(runs,4,9)==BOLD && common_style(runs,10,16)==(BOLD | ITALIC)
+    assert common_style(runs,20,25)==UNDERLINE && common_style(runs,26,29)==STRIKE
+    assert common_style(runs,0,3)==0 && common_style(runs,16,19)==0
+}
+
+test "opening emphasis does not bold the following sentence or the list counter" {
+    let blocks=html_blocks("<ol><li><b>First</b> then plain</li></ol><p>plain <i>second</i></p>")
+    assert blocks[0].kind is .Paragraph && blocks[0].text=="1. First then plain"
+    assert common_style(blocks[0].formats,3,8)==BOLD
+    assert common_style(blocks[0].formats,0,3)==0 && common_style(blocks[0].formats,9,13)==0
+    assert common_style(blocks[1].formats,6,12)==ITALIC
+}
+
+test "links keep their own label ranges across Unicode, formatting and cache reload" {
+    let m=split_fixture().items[0].clone()
+    let markup=r#"<p>At <a href="https://example.org/map?a=1&amp;b=2">Café <b>North</b></a>, see <a href="https://example.org/guide">東京</a>.</p>"#
+    load_content(mut m,"At Café North, see 東京.",markup)
+    let blocks=std.json.decode<Vec<BodyBlock>>(std.json.encode(m.blocks))?
+    assert blocks.len()==1 && blocks[0].text=="At Café North, see 東京."
+    let b=blocks[0]
+    assert b.link.is_empty() && b.links.len()==2
+    assert b.text[b.links[0].start..b.links[0].end]=="Café North"
+    assert b.text[b.links[1].start..b.links[1].end]=="東京"
+    assert b.links[0].url=="https://example.org/map?a=1&b=2" && b.links[1].url=="https://example.org/guide"
+    assert common_style(b.formats,9,14)==BOLD
+}
+
+test "ordered item offsets keep adjacent links distinct and unsafe labels inert" {
+    let blocks=html_blocks(r#"<ol start="12"><li>View <a href="https://example.org/a">A</a><a href="https://example.org/b">B</a> <a href="javascript:bad()">Bad</a>.</li></ol>"#)
+    assert blocks.len()==1 && blocks[0].text=="12. View AB Bad."
+    let links=blocks[0].links
+    assert links.len()==2 && links[0].start==9 && links[0].end==10 && links[1].start==10 && links[1].end==11
+}
+
+test "reader keeps rectangular cells, local UTF-8 ranges and empty fields after cache reload" {
+    let m=split_fixture().items[0].clone()
+    let html=r#"<table><thead><tr><th>Paper</th><th>Price</th></tr></thead><tbody><tr><td><a href="https://example.org/Ink">Café</a></td><td><em>120</em></td></tr></tbody><tfoot><tr><th>Notes</th><td></td></tr></tfoot></table>"#
+    load_content(mut m,"plain fallback",html)
+    let b=std.json.decode<Vec<BodyBlock>>(std.json.encode(m.blocks))?
+    assert b.len()==6 && b[0].table_columns==2 && b[0].kind is .Strong
+    assert b[2].text=="Café" && b[2].links[0].start==0 && b[2].links[0].end==5
+    assert b[3].formats[0].start==0 && b[3].formats[0].end==3 && b[3].formats[0].style==ITALIC
+    assert b[5].text.is_empty() && m.text=="plain fallback"
+    load_content(mut m,"","<table><tr><td colspan='2'>Merged</td></tr></table>")
+    assert m.blocks[0].table_columns==0 && m.text=="Merged"
+    load_content(mut m,"","<table><tr><td>A</td><td><script>secret</script>B</td></tr></table>")
+    assert m.blocks[0].table_columns==0 && !m.text.contains("secret")
+}

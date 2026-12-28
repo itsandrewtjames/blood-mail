@@ -1,0 +1,46 @@
+namespace bloodmail
+
+test "scheduled demo mail restores cancelled drafts and ignores stale timer events" {
+    let s=sample_state()
+    assert !sample_schedule(mut s,"job",100,100,.None)
+    assert !sample_schedule(mut s,"job",100,200,.Some(150))
+    assert sample_schedule(mut s,"job",100,200,.Some(300))
+    assert !s.writing && s.mail.items.is_empty() && sample_scheduled(s).len()==1
+    assert !sample_step(mut s,"wrong",.CancelSend,150)
+    assert sample_step(mut s,"job",.CancelSend,199)
+    assert !sample_step(mut s,"job",.Tick,201)
+    assert s.mail.items.len()==1 && s.mail.items[0].roles.contains("draft")
+    assert sample_open(mut s,"job") && s.draft.body=="First version"
+}
+
+test "scheduled demo delivery does not consume another editor and reminder cancellation does not undo delivery" {
+    let s=sample_state()
+    assert sample_save(mut s,"saved",10)
+    assert sample_open(mut s,"saved")
+    assert sample_schedule(mut s,"job",100,200,.Some(300))
+    assert s.mail.items.is_empty() && !sample_open(mut s,"saved")
+    s.writing=true
+    s.draft=Draft {body:"A newer draft"}
+    assert !sample_step(mut s,"job",.Tick,199)
+    assert sample_step(mut s,"job",.CancelSend,200)
+    assert s.writing && s.draft.body=="A newer draft"
+    assert s.mail.items.len()==1 && s.mail.items[0].roles==["sent"] && s.mail.items[0].text=="First version"
+    assert sample_scheduled(s)[0].status=="SENT"
+    assert sample_step(mut s,"job",.CancelReminder,299)
+    assert !sample_step(mut s,"job",.Tick,300)
+    assert s.mail.items.len()==1 && s.mail.items[0].roles==["sent"] && sample_scheduled(s).is_empty()
+}
+
+test "a due demo follow up resurfaces only unanswered mail" {
+    for replied in [true,false] {
+        let s=sample_state()
+        assert sample_schedule(mut s,"job",100,200,.Some(300))
+        assert sample_step(mut s,"job",.Tick,201)
+        if replied {
+            s.mail.items.push(Message {id:"reply",thread:"job",roles:["inbox"],time:250,subject:"Reply",sender:"sender",preview:"",read:false,starred:false})
+        }
+        assert sample_step(mut s,"job",.Tick,300)
+        assert s.mail.items[0].roles.contains("inbox")!=replied
+        assert sample_scheduled(s).is_empty()
+    }
+}

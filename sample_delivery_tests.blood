@@ -1,0 +1,74 @@
+namespace bloodmail
+
+fn sample_state()->State {
+    let s=State {server:Server {account:"sample"},mail:Mailbox {owner:"sample"},accounts:[Account {id:"sample",email:"demo@example.com"}],writing:true,offline:true,sample:.Some(SampleMailbox {}),draft:Draft {to:"mira@example.com",subject:"Proofs",body:"First version"}}
+    load_editor(mut s)
+    s
+}
+
+test "sample undo wins before expiry and an old timer cannot release the revised draft" {
+    let s=sample_state()
+    assert sample_send(mut s,"one",100)
+    assert !sample_send(mut s,"two",110)
+    assert !sample_finish(mut s,"one",5099,false)
+    assert sample_finish(mut s,"one",5099,true)
+    assert s.writing && s.draft.body=="First version" && s.mail.items.is_empty()
+    s.draft.body="Second version"
+    assert sample_send(mut s,"two",5200)
+    assert !sample_finish(mut s,"one",10200,false)
+    assert sample_finish(mut s,"two",10200,true)
+    assert !sample_finish(mut s,"two",10201,false)
+    assert s.mail.items.len()==1 && s.mail.items[0].text=="Second version"
+    assert s.mail.items[0].roles.contains("sent") && !s.writing
+}
+
+test "offline sessions outside the sample app cannot send locally" {
+    let s=sample_state()
+    s.sample=.None
+    assert !sample_send(mut s,"no",100)
+    assert s.writing && s.sending.status.is_empty()
+    s.sample=.Some(SampleMailbox {})
+    s.offline=false
+    assert !sample_send(mut s,"no",100)
+    s.offline=true
+    s.server.account="another"
+    assert !sample_send(mut s,"no",100)
+}
+
+test "sample draft round trip retains styled reply and removes the saved draft only at delivery" {
+    let s=sample_state()
+    s.draft.replyId=.Some("parent")
+    s.draft.threadId=.Some("thread")
+    s.draft.formats=[FormatRun {start:0,end:5,style:BOLD}]
+    assert sample_save(mut s,"draft",10)
+    assert !s.writing && s.mail.items.len()==1 && s.mail.items[0].roles.contains("draft")
+    assert sample_open(mut s,"draft")
+    assert styled_html(s.draft)=="<strong>First</strong> version"
+    assert sample_send(mut s,"outgoing",100)
+    assert s.mail.items[0].roles.contains("draft")
+    assert sample_finish(mut s,"outgoing",5101,false)
+    assert s.mail.items.len()==1 && s.mail.items[0].thread=="thread"
+    assert !sample_open(mut s,"draft")
+}
+
+test "sample label edits stay in the sample account and affect only chosen messages" {
+    provide {http.Client.Stub(.empty())} {
+        let s=sample_state()
+        s.writing=false
+        s.mail.items=delta_fixture().items.clone()
+        save_tag(mut s,LabelEditor {original:.None,name:"Press"})
+        assert s.labels.len()==1 && s.panel is .Labels(0)
+        let id=s.labels[0].id.clone()
+        save_tag(mut s,LabelEditor {original:.Some(s.labels[0].clone()),name:"Studio",swatch:.Some(2)})
+        assert s.labels[0].name=="Studio" && tag_color(s.labels[0],0)==0xfcda83
+        sample_membership(mut s,["m1"],id,true)
+        sample_membership(mut s,["m1"],id,true)
+        assert s.mail.items[0].labels==["billing",id.clone()] && s.mail.items[1].labels==["billing"]
+        s.server.account="other"
+        sample_membership(mut s,["m1"],id,false)
+        assert s.mail.items[0].labels.contains(id)
+        s.server.account="sample"
+        sample_membership(mut s,["m1"],id,false)
+        assert s.mail.items[0].labels==["billing"] && http.ClientStubCtrl.requests().is_empty()
+    }
+}

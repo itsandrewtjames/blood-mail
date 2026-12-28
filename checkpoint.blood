@@ -1,0 +1,51 @@
+namespace bloodmail
+
+@derive(Copy)
+enum Checkpoint { Idle, NewEditor(u64), Pending(u64) }
+@derive(Copy)
+enum CheckpointEvent { Open(bool,u64), Edit(u64), Mailbox(u64), Written, Discard }
+
+fn checkpoint_after(current:Checkpoint,event:CheckpointEvent)->Checkpoint {
+    match event {
+        .Open(fresh,at)=>{
+            if !(current is .Idle) {return current}
+            if fresh {.NewEditor(at)}else{.Pending(at)}
+        }
+        .Edit(at)=>if current is .NewEditor(_) {.NewEditor(at)}else{.Pending(at)}
+        .Mailbox(at)=>.Pending(at)
+        .Written=>.Idle
+        // Only the never-saved editor can disappear without a durable deletion.
+        .Discard=>if current is .NewEditor(_) {.Idle}else{.Pending(0)}
+    }
+}
+
+fn checkpoint_due(current:Checkpoint,now:u64)->bool {
+    match current {
+        .Idle=>false
+        .NewEditor(at) | .Pending(at)=>now>=at
+    }
+}
+
+fn discarding(s:State,msg:Msg)->bool {
+    if msg is .Discard {return true}
+    let .RunChoice(i)=msg else {return false}
+    let .Commands(menu)=s.panel else {return false}
+    i<menu.choices.len() && menu.choices[i].action is .Discard
+}
+
+test "discard skips only a new editor with no prior or concurrent checkpoint" {
+    let fresh=checkpoint_after(.Idle,.Open(true,350))
+    let typed=checkpoint_after(fresh,.Edit(480))
+    assert !checkpoint_due(typed,479) && checkpoint_due(typed,480)
+    assert checkpoint_after(typed,.Discard) is .Idle
+    let saved=checkpoint_after(typed,.Written)
+    let resumed=checkpoint_after(.Idle,.Open(false,350))
+    let pending=checkpoint_after(.Pending(100),.Open(true,350))
+    let hydrated=checkpoint_after(typed,.Mailbox(510))
+    assert checkpoint_due(pending,100)
+    for prior in [saved,resumed,pending,hydrated] {
+        assert checkpoint_due(checkpoint_after(prior,.Discard),0)
+        let edited=checkpoint_after(prior,.Edit(700))
+        assert checkpoint_due(checkpoint_after(edited,.Discard),0)
+    }
+}

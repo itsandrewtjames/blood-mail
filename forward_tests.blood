@@ -1,0 +1,100 @@
+namespace bloodmail
+
+fn forward_fixture()->Draft {
+    let m=split_fixture().items[1].clone()
+    m.bcc=["private@example.org"]
+    m.cc=["copy@example.org"]
+    m.subject="Review & sign"
+    m.files=[FilePart {filename:"plan.txt",attachmentId:"old",size:13}]
+    m.blocks=[BodyBlock {text:"Café <review>",kind:.Heading},
+        BodyBlock {text:"Details",link:"https://example.org/plan"},
+        BodyBlock {text:"Unsafe",link:"javascript:bad()"}]
+    forward_draft(m,"a",time.TimeZone.utc())
+}
+
+test "forward rebuilds editable safe links and headings without blind recipients" {
+    let d=forward_fixture()
+    let html=styled_html(d)
+    assert d.subject=="Fwd: Review & sign" && d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty()
+    assert !html.contains("private@example.org") && html.contains("copy@example.org")
+    assert html.contains("<strong>Café &lt;review&gt;</strong>") && html.contains("https://example.org/plan")
+    assert !html.contains("javascript:") && html.contains("Unsafe")
+    let payload=draft_content(d,false)
+    assert payload.contains("\"forwardedMessageId\":\"m2\"") && !payload.contains("\"messageId\":")
+}
+
+test "missing attachments block forward delivery and prevent creating another draft" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed,std.sys.Clock.Fixed} {
+        let server=action_server()
+        let d=forward_fixture()
+        d.to="recipient@example.org"
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"r","draftId":"d","messageId":"created"}"#)
+        http.ClientStubCtrl.on_get("/api/user/drafts/d/attachments",200,r#"{"messageId":"created","attachments":[]}"#)
+        assert prepare_send(mut server,mut d,5000).status=="failed"
+        assert d.files_unconfirmed && d.id=="d" && d.forward.is_some()
+        assert !save_draft(mut server,mut d) && http.ClientStubCtrl.request_count()==2
+        let confirmed=r#"{"messageId":"created","attachments":[{"id":"new","filename":"plan.txt","size":13}]}"#
+        assert accept_files(mut server,mut d,confirmed,"",false)
+        assert d.forward.is_none() && d.attachments[0].id=="new"
+        assert !draft_content(d,false).contains("forwardedMessageId")
+    }
+}
+
+test "late forward autosave cannot add attachments to a different session" {
+    let d=forward_fixture()
+    d.session="next"
+    d.sync=.Saving(20)
+    let reply=SaveResult {account:"a",session:"previous",token:20,ok:true,id:"d",message:"m",revision:"rev",
+        copied:.Some([DraftFile {id:"new",filename:"plan.txt",size:13}])}
+    assert !accept_save(mut d,"a",reply)
+    assert d.attachments.is_empty() && d.forward.is_some()
+    reply.session="next"
+    assert accept_save(mut d,"a",reply)
+    assert d.attachments.len()==1 && d.forward.is_none()
+}
+
+test "forward uses the focused older message and leaves other attachments out" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        let s=State {server:action_server(),mail:split_fixture(),accounts:[Account {id:"a",email:"alex@example.org"}]}
+        s.mail.owner="a"
+        s.mail.items[1].text="From the older message"
+        s.mail.items[1].time=1
+        s.mail.items[0].text="Newer confidential note"
+        s.mail.items[0].time=2
+        s.mail.items[0].files=[FilePart {filename:"private.txt",attachmentId:"other"}]
+        filter_mail(mut s)
+        let index=for i in 0..s.visible.threads.len() {if s.visible.threads[i].id=="thread1" {break i}}else{99u64}
+        open_thread(mut s,index)
+        update(mut s,.Up)
+        update(mut s,.Forward)
+        assert s.writing && s.draft.body.contains("From the older message")
+        assert !s.draft.body.contains("Newer confidential note") && s.draft.forward.is_none()
+        assert http.ClientStubCtrl.request_count()==0
+    }
+}
+
+test "duplicate forwarded names require distinct file IDs and matching sizes" {
+    let source=ForwardSource {owner:"a",thread:"t",message:"m",files:[
+        FilePart {filename:"report.csv",attachmentId:"a",size:42},
+        FilePart {filename:"report.csv",attachmentId:"b",size:42}]}
+    let first=DraftFile {filename:"report.csv",id:"x",size:42}
+    assert !copied_files(source,[first.clone(),first.clone()])
+    assert !copied_files(source,[first.clone(),DraftFile {id:"y",size:40,..first.clone()}])
+    assert copied_files(source,[first.clone(),DraftFile {id:"y",..first.clone()}])
+}
+
+test "forwarding a single HTML paragraph keeps mixed emphasis with a plain alternative" {
+    let m=split_fixture().items[1].clone()
+    load_content(mut m,"A & B ready","<p>A &amp; <b>B</b> <i>ready</i></p>")
+    let d=forward_draft(m,"a",time.TimeZone.utc())
+    assert styled_html(d).contains("A &amp; <strong>B</strong> <em>ready</em>")
+    assert d.body.ends_with("A & B ready\n")
+}
+
+test "forward keeps linked labels inline and separates unsafe text from clickable content" {
+    let m=split_fixture().items[1].clone()
+    load_content(mut m,"",r#"<p>See <a href="https://example.org/a?x=1&amp;y=2"><strong>A</strong></a> or <a href="javascript:bad()">B</a>.</p>"#)
+    let d=forward_draft(m,"a",time.TimeZone.utc())
+    assert d.links.len()==1 && d.body.ends_with("See A or B.\n")
+    assert styled_html(d).contains(r#"See <a href="https://example.org/a?x=1&amp;y=2"><strong>A</strong></a> or B."#)
+}

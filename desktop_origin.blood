@@ -1,0 +1,65 @@
+namespace bloodmail
+
+// Keep a single canonical spelling for each credential scope. No paths,
+// userinfo, IP literals, implicit schemes or alternate spellings of port 443.
+fn https_origin(origin:str)->bool {
+    if !origin.starts_with("https://") || origin.len()>267 {return false}
+    let authority=origin[8..origin.len()]
+    let end=authority.find(":") ?? authority.len()
+    if end==0 || end>253 {return false}
+    if end<authority.len() {
+        let port=std.num.parse_u64(authority[end+1..authority.len()]) ?? return false
+        if port==0 || port==443 || port>65535 || authority[end..authority.len()]!=":$port" {return false}
+    }
+    let host=authority[0..end].clone()
+    if !host.contains(".") || host.ends_with(".localhost") {return false}
+    let last_alpha=false
+    for label in host.split(".") {
+        if label.is_empty() || label.len()>63 || label.starts_with("-") || label.ends_with("-") {return false}
+        last_alpha=false
+        for i in 0..label.len() {
+            let c=label.byte(i)
+            if c>=97 && c<=122 {last_alpha=true;continue}
+            if c!=45 && (c<48 || c>57) {return false}
+        }
+    }
+    last_alpha
+}
+
+fn desktop_endpoint(server:Server)->bool {
+    if local_url(server.url) {return true}
+    (server.store is .Empty(_) || server.store is .Protected(_,_)) && https_origin(server.url)
+}
+
+fn session_cookie_name(origin:str)->str {
+    if origin.starts_with("https://") {"__Secure-better-auth.session_token"}else{"better-auth.session_token"}
+}
+
+fn valid_session_value(value:str)->bool {
+    if value.is_empty() || value.len()>4096 {return false}
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if c<=32 || c>=127 || c==34 || c==44 || c==59 || c==92 {return false}
+    }
+    true
+}
+
+fn exchanged_token(origin:str,header:str)->Option<str> {
+    let prefix="${session_cookie_name(origin)}="
+    let end=header.find(";") ?? return .None
+    if !header.starts_with(prefix) || end<=prefix.len() {return .None}
+    let value=header[prefix.len()..end]
+    if !valid_session_value(value) {return .None}
+    if origin.starts_with("https://") {
+        let secure=false
+        let http_only=false
+        let attributes=header[end+1..header.len()].clone()
+        for attr in attributes.split(";") {
+            let name=fold(attr.trim())
+            if name=="secure" {secure=true}
+            if name=="httponly" {http_only=true}
+        }
+        if !secure || !http_only {return .None}
+    }
+    .Some(value.clone())
+}

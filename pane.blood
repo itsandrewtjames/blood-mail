@@ -1,0 +1,210 @@
+namespace bloodmail
+
+@derive(Copy,std.Json)
+enum PaneMode { List, Reader, Pinned }
+
+@derive(Copy,std.Json)
+struct ReadingPane { alerts:bool=false, expanded:bool=false, mode:PaneMode=.List, light:bool=false, collapsed:bool=false, width:f32=342.0 }
+
+fn pane_width(window:f32,preferred:f32)->f32 {
+    if window<1040.0 {return 0.0}
+    std.num.max(274.0,std.num.min(preferred,std.num.min(500.0,window-760.0)))
+}
+
+fn rail_width(s:State)->f32 {
+    if s.pane.collapsed {55.0}else{255.0}
+}
+
+fn pane_space(s:State,window:f32)->f32 {
+    window-rail_width(s)+255.0
+}
+
+fn reader_layout_action(s:State)->Msg {
+    if s.combined.pane.is_some() {return .CombinedLayout}
+    .SetPane(if s.pane.mode is .List {.Reader}else{.List})
+}
+
+fn split_reader(s:State,window:f32)->bool {
+    (s.combined.pane.is_some() || s.pane.mode is .Pinned || (s.pane.mode is .Reader && s.selected.is_some())) && pane_width(pane_space(s,window),s.pane.width)>0.0
+}
+
+fn restore_pane(mut s:State) needs {std.sys.Env,std.sys.Fs} {
+    let before=s.pane.expanded
+    s.pane=load_pane(s.server)
+    if s.pane.expanded!=before {s.layout=compute_rows(s.zone,s.mail,s.visible,s.pane.expanded,s.now)}
+}
+
+fn load_pane(server:Server)->ReadingPane needs {std.sys.Env,std.sys.Fs} {
+    if server.account.is_empty() {return ReadingPane {}}
+    let .Some(ctx)=cache_context(server) else {return ReadingPane {}}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let .Some(data)=cache_get(ctx,"pane/${server.account}") else {return ReadingPane {}}
+    std.json.Cursor.new(data.view_of()).decode<ReadingPane>() ?? ReadingPane {}
+}
+
+fn store_pane(server:Server,pane:ReadingPane)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if server.account.is_empty() {return false}
+    let .Some(ctx)=cache_context(server) else {return false}
+    defer std.mem.volatile_zero(mut ctx.key)
+    cache_put(ctx,"pane/${server.account}",std.json.encode(pane))
+}
+
+const PANE_STRIDE:f32=77.0
+
+fn pane_index(offset:f32,count:u64)->u64 {
+    let a=0u64
+    let b=count
+    while a<b {
+        let mid=a+(b-a)/2
+        if (mid+1).to_f32()*PANE_STRIDE<=offset {a=mid+1}else{b=mid}
+    }
+    a
+}
+
+fn pane_height(window:f32)->f32 {
+    std.num.max(PANE_STRIDE,window-67.0)
+}
+
+fn pane_page(cursor:u64,count:u64,window:f32,forward:bool)->u64 {
+    page_target(cursor,count,pane_index(pane_height(window),count),forward)
+}
+
+fn page_target(cursor:u64,count:u64,step:u64,forward:bool)->u64 {
+    if count==0 {return 0}
+    if forward {return std.num.min(count-1,cursor+step)}
+    if cursor>step {cursor-step}else{0u64}
+}
+
+fn pane_cursor(s:State)->u64 {
+    if s.combined.pane is .Some(menu) {menu.index}else{s.cursor}
+}
+
+fn pane_count(s:State)->u64 {
+    if s.combined.pane.is_some() {s.combined.matches.len()}else{s.visible.threads.len()}
+}
+
+fn track_pane(mut scene:ui.Scene<Msg>,mut s:State) {
+    let id=ui.key("window").child("app").child("pane").child("threads")
+    let scroll=scene.eph.scroll_at(id,scene.now_ns).x
+    let offset=scroll
+    let height=pane_height(scene.slab.v.vh)
+    let saved:Option<ListViewport>=if s.combined.pane.is_none() {s.layout.pane_viewport}else{.None}
+    if s.layout.reveal || s.pane_height!=height || saved is .Some(.Restore(_)) {
+        let start=if saved is .Some(.Restore(value)) {value}else{scroll}
+        let y=pane_cursor(s).to_f32()*PANE_STRIDE
+        let max_scroll=std.num.max(0.0,pane_count(s).to_f32()*PANE_STRIDE-height)
+        offset=std.num.clamp(std.num.min(y,std.num.max(start,y+PANE_STRIDE-height)),0.0,max_scroll)
+        if offset!=scroll {
+            let _=scene.eph.scroll_by(id,offset-scroll,max_scroll,scene.now_ns)
+            scene.invalidate()
+        }
+        s.layout.reveal=false
+        s.pane_height=height
+    }
+    if s.combined.pane.is_none() {s.layout.pane_viewport=.Some(.Live(offset))}
+    if (offset-s.pane_scroll).abs()>=PANE_STRIDE {
+        s.pane_scroll=offset
+        scene.invalidate()
+    }
+}
+
+fn pane_list(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let w=pane_width(pane_space(s,v.width()),s.pane.width)
+    let height=v.height()
+    let normal=font(mut v,colors.text,14.0,false)
+    let bold=font(mut v,colors.text,14.0,true)
+    let muted=font(mut v,colors.secondary,12.0,false)
+    let active=surface(mut v,colors.selectedThread,0.0)
+    let plain=v.style(ui.Style {hover_bg:.Some(color(colors.card)),clip_children:true})
+    let count=pane_count(s)
+    let cursor=pane_cursor(s)
+    let first=pane_index(s.pane_scroll-308.0,count)
+    let end=pane_index(s.pane_scroll+height+385.0,count)
+    let label=if s.combined.pane.is_some() {"All Accounts"}else if !s.search.is_empty() {"Search results"}else if s.label is .Some(j) {s.labels[j].name.clone()}else if s.folder==0 && s.split<s.splits.len() {s.splits[s.split].name.clone()}else{folder_title(s)}
+    v.col("pane",ui.Box {w:if w==0.0 {.Fill}else{.Fixed(w)},h:.Fill}) {mut v =>
+        v.row("head",ui.Box {h:.Fixed(67.0),align:.Center,gap:10.0,pad:ui.Insets.xy(14.0,0.0)}) {mut v =>
+            tool(mut v,colors,"back","arrow.left",if s.combined.pane.is_some() {.CombinedLayout}else if s.selected.is_none() {.SetPane(.List)}else{.Back})
+            v.text_box("folder",label,.Fill,.Fixed(19.0),bold)
+            v.text("position",if count==0 {"0"}else{"${cursor+1} of $count"},muted)
+        }
+        v.scroll("threads",ui.Box {h:.Fill}) {mut v =>
+            if first>0 {v.spacer("before",.Fill,.Fixed(first.to_f32()*PANE_STRIDE))}
+            for i in first..end {
+                if s.combined.pane.is_some() {
+                    let row=s.combined.rows[s.combined.matches[i]]
+                    let unread=combined_unread(row,s.combined.place)
+                    v.row("combined$i",ui.Box {h:.Fixed(76.0),style:if i==cursor {active}else{plain}}) {mut v =>
+                        v.on_click(.PaneOpen(i))
+                        v.rect("bar",ui.Box {w:.Fixed(3.0),h:.Fill,style:surface(mut v,if i==cursor {colors.accent}else{colors.background},0.0)})
+                        v.col("text",ui.Box {w:.Fill,pad:ui.Insets.xy(13.0,8.0),gap:3.0}) {mut v =>
+                            v.row("who",ui.Box {h:.Fixed(18.0),align:.Center,gap:6.0}) {mut v =>
+                                if unread {v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:surface(mut v,colors.accent,3.0)})}
+                                v.text_box("sender",row.sender,.Fill,.Fixed(18.0),if unread {bold}else{normal})
+                                v.text("date",mail_date(s.zone,row.time,"%b %d"),muted)
+                            }
+                            v.text_box("subject",row.subject,.Fill,.Fixed(18.0),if unread {bold}else{normal})
+                            v.text_box("owner",row.email,.Fill,.Fixed(17.0),font(mut v,colors.accent,12.0,false))
+                        }
+                    }
+                    v.rect("line$i",ui.Box {h:.Fixed(1.0),style:surface(mut v,colors.divider,0.0)})
+                    continue
+                }
+                let t=s.visible.threads[i]
+                let m=s.mail.items[t.members[0]]
+                let selected=i==s.cursor
+                let name=participants(s,t)
+                let sender=if t.bundle is .Some(b) && b.folded {"›  $name   ${b.size}"}else{name.clone()}
+                let subject=if folded_bundle(t) {bundle_summary(t,s.mail)}else{conversation_title(t,s.mail)}
+                let date=mail_date(s.zone,m.time,if local_day(s.zone,m.time)==local_day(s.zone,s.now) {"%H:%M"}else{"%b %d"})
+                v.row("row$i",ui.Box {h:.Fixed(76.0),style:if selected {active}else{plain}}) {mut v =>
+                    v.on_click(.PaneOpen(i))
+                    v.rect("bar",ui.Box {w:.Fixed(3.0),h:.Fill,style:surface(mut v,if selected {colors.accent}else{colors.background},0.0)})
+                    v.col("text",ui.Box {w:.Fill,pad:ui.Insets.xy(13.0,8.0),gap:3.0}) {mut v =>
+                        v.row("who",ui.Box {h:.Fixed(18.0),align:.Center,gap:6.0}) {mut v =>
+                            checkbox(mut v,colors,s.checked.contains(t.id),i)
+                            if t.unread {v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:surface(mut v,colors.accent,3.0)})}
+                            v.text_box("sender",sender,.Fill,.Fixed(18.0),if t.unread {bold}else{normal})
+                            if !t.drafts.is_empty() {v.text("draft","Draft",font(mut v,colors.accent,12.0,true))}
+                            if t.starred {symbol(mut v,"star","star.fill",colors.star)}
+                            v.text("date",date,muted)
+                        }
+                        v.text_box("subject",short(subject,80),.Fill,.Fixed(18.0),if t.unread {bold}else{normal})
+                        v.text_box("preview",list_preview(t,s.mail,110),.Fill,.Fixed(17.0),muted)
+                    }
+                }
+                v.rect("line$i",ui.Box {h:.Fixed(1.0),style:surface(mut v,colors.divider,0.0)})
+            }
+            if end<count {v.spacer("after",.Fill,.Fixed((count-end).to_f32()*PANE_STRIDE))}
+        }
+    }
+    if w==0.0 {return}
+    let window=pane_space(s,v.width())
+    let origin=rail_width(s)+1.0
+    v.rect("divider",ui.Box {w:.Fixed(6.0),h:.Fill,style:v.style(ui.Style {bg:.Some(color(colors.divider)),hover_bg:.Some(color(colors.accent))})})
+    v.on_drag(|ev:ui.DragEvent| -> Option<Msg> {
+        if ev.kind is .Start {.None}
+        else {
+            let dx=if ev.kind is .Cancel {0.0}else{ev.dx}
+            .Some(.ResizePane(pane_width(window,ev.rect.x-origin+dx),ev.kind is .End))
+        }
+    })
+}
+
+fn empty_reader(s:State,colors:Palette,mut v:ui.View<Msg>) {
+    let empty=pane_count(s)==0
+    v.col("main",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+        if s.combined.pane is .Some(menu) {
+            v.row("all",ui.Box {h:.Fixed(56.0),align:.Center,gap:14.0,pad:ui.Insets.xy(16.0,0.0)}) {mut v =>
+                chip(mut v,colors,"search","Search all accounts",.CombinedLayout)
+                v.text_box("query",menu.query,.Fill,.Fixed(20.0),font(mut v,colors.secondary,14.0,false))
+                tool(mut v,colors,"list","list.bullet",.CombinedLayout)
+            }
+        }else{inbox_toolbar(s,colors,true,mut v)}
+        v.col("emptyReader",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,gap:12.0}) {mut v =>
+            symbol(mut v,"emptyIcon","envelope",colors.secondary)
+            v.text("emptyTitle",if empty {"No conversations"}else{"Nothing selected"},font(mut v,colors.text,20.0,true))
+            if !empty {v.text("emptyHint","Choose a conversation or press Enter to open it.",font(mut v,colors.secondary,14.0,false))}
+        }
+    }
+}

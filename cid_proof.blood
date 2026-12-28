@@ -1,0 +1,49 @@
+namespace bloodmail.cidproof
+
+pub fn main()->u8 {
+    provide {std.sys.Host,http.Client.Stub(.empty())} {
+        let srv=bloodmail.configure()
+        if srv.url!="http://localhost:1" || srv.cookie!="better-auth.session_token=synthetic-benchmark" {return 2u8}
+        srv.account="benchmark"
+        let state=bloodmail.bench.fixture(1)
+        state.server=srv.clone()
+        state.mail.items[0].subject="Our new app icon"
+        state.mail.items[0].sender="Mira Patel <mira@example.com>"
+        state.mail.items[0].read=true
+        let body=r#"{"bodies":[{"key":{"messageId":"msg-0"},"html":"<p>Hi team,</p><p>Here is the new icon for our next release.</p><img src='cid:logo@example.com' width='96' alt='Inbox Zero'><p>Before release</p><ol><li>Check the icon<ul><li>Light background</li><li>Dark background<ol><li>Check contrast</li><li>Review edges</li></ol></li></ul></li><li>Publish the update</li></ol>","attachments":[{"attachmentId":"icon","filename":"app.png","mimeType":"image/png","contentId":"logo@example.com","inline":true}]}]}"#
+        let received=std.sys.Env.var("BLOOD_MAIL_RECEIVED") ?? ""
+        if !received.is_empty() {
+            let json=std.sys.Fs.read_regular_bounded_nofollow("$received/received.json",65536) ?? return 3u8
+            body=std.text.from_utf8_lossy(json.view_of())
+            let received_mail=std.json.Cursor.new(body)
+            let recipient=received_mail.str_or("recipient","") ?? return 3u8
+            state.accounts[0].email=recipient.clone()
+            state.mail.items[0].subject=received_mail.str_or("subject","") ?? return 3u8
+            state.mail.items[0].sender=received_mail.str_or("sender","") ?? return 3u8
+            state.mail.items[0].to=[recipient.clone()]
+            state.mail.items[0].time=received_mail.u64_or("receivedAt",0) ?? return 3u8
+            state.now=state.mail.items[0].time
+            state.mail.items[0].preview=""
+            state.mail.items[0].starred=false
+            state.mail.items[0].labels.clear()
+        }
+        let indices=Map.new<str,u64>()
+        indices.insert("msg-0",0)
+        bloodmail.apply_bodies(mut state.mail,indices,std.json.Cursor.new(body)) catch {std.json.Bad {..}=>{return 3u8}}
+        bloodmail.filter_mail(mut state)
+        state.selected=.Some(0)
+        let count=if received.is_empty() {1u64}else{3u64}
+        for i in 0..count {
+            let image_path=if received.is_empty() {"../web/public/splash_screens/icon.png"}else{"$received/received-$i.png"}
+            let attachment=if received.is_empty() {"icon"}else{"icon-$i"}
+            let icon=std.sys.Fs.read_regular_bounded_nofollow(image_path,bloodmail.INLINE_LIMIT) ?? return 4u8
+            http.ClientStubCtrl.on_bytes(.Get,.Target("/api/mail/v1/accounts/benchmark/attachment-content?messageId=msg-0&attachmentId=$attachment"),200,icon.into_vec())
+        }
+        for i in 0..state.mail.items[0].blocks.len() {
+            if state.mail.items[0].blocks[i].picture.is_some() {bloodmail.load_picture(mut state,0,i)}
+        }
+        if http.ClientStubCtrl.requests().len()!=count || !state.server.error.is_empty() {return 5u8}
+        if bloodmail.save_cache(srv,state.accounts,state.mail,state.splits,state.labels,[],state.sending) {return 0u8}
+        return 6u8
+    }
+}

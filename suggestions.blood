@@ -1,0 +1,77 @@
+namespace bloodmail
+
+fn recent_queries(server:Server) -> Vec<str> needs {std.sys.Env,std.sys.Fs} {
+    if server.account.is_empty() {return []}
+    let .Some(ctx)=cache_context(server) else {return []}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let .Some(bytes)=cache_get(ctx,"search/${server.account}") else {return []}
+    std.json.Cursor.new(bytes.view_of()).decode<Vec<str>>() ?? []
+}
+
+fn save_queries(server:Server,queries:Vec<str>) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if server.account.is_empty() {return false}
+    let .Some(ctx)=cache_context(server) else {return false}
+    defer std.mem.volatile_zero(mut ctx.key)
+    cache_put(ctx,"search/${server.account}",std.json.encode(queries))
+}
+
+fn remember_query(server:Server,query:str) needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let q=query.trim()
+    if q.is_empty() || q.len()>512 {return}
+    let recent=Vec.new<str>()
+    recent.push(q.clone())
+    let key=fold(q)
+    for item in recent_queries(server) {
+        if fold(item)!=key {recent.push(item.clone())}
+        if recent.len()==5 {break}
+    }
+    let _=save_queries(server,recent)
+}
+
+fn suggest(mut menu:Menu,query:str,hint:str) {
+    for item in menu.choices {
+        if item.action is .Find(q) && fold(q)==fold(query) {return}
+    }
+    menu.choices.push(Choice {title:short(query,42),hint:hint.clone(),action:.Find(query.clone())})
+}
+
+fn find_menu(s:State,query:str) -> Menu {
+    let menu=Menu {query:query.clone(),kind:.Search}
+    let key=fold(query.trim())
+    if !key.is_empty() {suggest(mut menu,query.trim(),"Search")}
+    for item in s.recent {
+        if contains_folded(item,key) {suggest(mut menu,item,"Recent")}
+    }
+    if key.is_empty() && !s.recent.is_empty() {
+        menu.choices.push(Choice {title:"Clear recent searches",hint:"This account",action:.Forget})
+    }
+    for filter in ["is:unread","has:attachment","is:starred","in:sent","in:archive","in:trash"] {
+        if filter.contains(key) {suggest(mut menu,filter,"Filter")}
+    }
+    if key.starts_with("filename:") {
+        let needle=key[9..key.len()].trim()
+        let before=menu.choices.len()
+        for m in s.mail.items {
+            if m.removed || !matches_place(m,"all") {continue}
+            for file in m.files {
+                let name=file.filename
+                if name.is_empty() || name.len()>255 || name.contains("\"") || name.contains("\n") || name.contains("\r") {continue}
+                if !contains_folded(name,needle) {continue}
+                suggest(mut menu,"filename:\"$name\"","Attachment")
+                if menu.choices.len()>=before+4 {return move menu}
+            }
+        }
+    } else if !key.is_empty() {
+        let needle=if key.starts_with("from:") {key[5..key.len()].clone()} else {key.clone()}
+        let before=menu.choices.len()
+        for m in s.mail.items {
+            if m.removed || !matches_place(m,"all") || !contains_folded(m.sender,needle) {continue}
+            let email=address(m.sender)
+            if !email.contains("@") || email.contains(" ") || email.contains("\"") {continue}
+            suggest(mut menu,"from:$email","Sender")
+            if menu.choices.len()>=before+4 {break}
+        }
+    }
+    if "advanced search".contains(key) {menu.choices.push(Choice {title:"Advanced search",hint:"⌘ ⇧ F",action:.Advanced(.Open)})}
+    move menu
+}

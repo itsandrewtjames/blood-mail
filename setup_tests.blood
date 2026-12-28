@@ -1,0 +1,55 @@
+namespace bloodmail
+
+test "guided setup stores only a validated HTTPS origin and loopback port" {
+    provide {std.sys.MemFs} {
+        assert read_profile("/sandbox").is_none()
+        let p=ServerProfile {origin:"https://inbox.example.org",port:"34210"}
+        assert save_profile("/sandbox",p)
+        let restored=read_profile("/sandbox") ?? ServerProfile {}
+        assert restored.origin==p.origin && restored.port==p.port
+        for address in ["http://localhost:3000","https://example.org/path","https://a@foo.example","https://127.0.0.1",""] {
+            assert !save_profile("/sandbox",ServerProfile {origin:address.clone()})
+        }
+        assert !save_profile("/sandbox",ServerProfile {origin:p.origin.clone(),port:"80"})
+        assert !save_profile("/",p)
+        assert !save_profile("relative",p)
+        assert read_profile("/sandbox").is_some()
+        std.sys.Fs.write("/sandbox/server.json",std.bytes.of_str(r#"{"origin":"http://localhost:3000","port":"34210"}"#))?
+        assert read_profile("/sandbox").is_none()
+    }
+}
+
+test "guided setup binds a saved session to one origin and keeps secrets out of settings" {
+    let headers=http.ClientHeaders.new()
+    headers.append("Set-Cookie","__Secure-better-auth.session_token=synthetic-token; Secure; HttpOnly; Path=/")?
+    let stub=http.ClientStubConfig.empty().with_default_reply(.Ok {status:200u16,headers:move headers})
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live,ui.desktop.CredentialHost.Memory,http.Client.Stub(move stub)} {
+        let p=ServerProfile {origin:"https://first.example.org",port:"35060"}
+        assert save_profile("/synthetic",p)
+        let first=profile_server(p)
+        assert first.store is .Empty(_) && first.cookie.is_empty()
+        assert exchange_login(first,Exchange {code:"code",state:"state",codeVerifier:"verifier"})
+        let saved=std.sys.Fs.read_text("/synthetic/server.json")?
+        assert saved==std.json.encode(p)
+        let current=reload_server(first)
+        assert current.store is .Protected(_,_) && current.setup_port=="35060"
+        assert current.cookie=="__Secure-better-auth.session_token=synthetic-token"
+        let other=profile_server(ServerProfile {origin:"https://second.example.org"})
+        assert other.store is .Empty(_) && other.cookie.is_empty()
+        assert profile_server(p).cookie==current.cookie
+    }
+}
+
+test "a Finder launch uses application support and never overrides a configured run" {
+    provide {std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME","/Users/test")])?)} {
+        assert guided_launch("",[])
+        assert profile_folder()=="/Users/test/Library/Application Support/Blood Mail"
+        assert !guided_launch("verify",[])
+        assert !guided_launch("",["--https","--keychain"])
+        assert !guided_launch("",["--headless-render","out.png"])
+    }
+    provide {std.sys.Env.Fixed(cache_fixture())} {
+        assert !guided_launch("",[])
+        assert profile_folder()=="/synthetic"
+    }
+}

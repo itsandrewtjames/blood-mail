@@ -1,0 +1,57 @@
+namespace bloodmail
+
+struct ProviderSearch {server:Server, query:str, plan:MailSearch, known:Set<str>}
+enum ProviderMatches { Ready(SearchPages), Failed, Invalid }
+struct SearchReply {owner:str, query:str, plan:MailSearch, result:ProviderMatches}
+
+fn searching(phase:SearchPhase)->bool {phase is .Queued || phase is .Waiting}
+
+fn can_search(s:State)->bool {
+    !s.offline && !s.search.is_empty() && s.panel is .Mail && !s.writing &&
+    s.selected.is_none() && s.checked.is_empty() && !s.server.account.is_empty() && s.server.account==s.mail.owner
+}
+
+fn dispatch_search(mut s:State,jobs:std.sync.Channel<LookupJob>)->bool {
+    if !(s.search_phase is .Queued) {return false}
+    if !can_search(s) {s.search_phase=.Local;return false}
+    let plan=parse_search(s.search,s.labels)
+    let known=search_known(s.mail,plan)
+    let task=ProviderSearch {server:s.server.clone(),query:s.search.clone(),plan:move plan,known:move known}
+    if !(jobs.try_send(.Search(move task)) is .Ok(_)) {return false}
+    s.search_phase=.Waiting
+    true
+}
+
+fn run_search(move job:ProviderSearch)->SearchReply needs {http.Client} {
+    let data=SearchPages {}
+    // Share the budget across pagination and hydration on the serialized worker.
+    job.server.deadline_ns=std.perf.now_ns()+12_000_000_000
+    job.server.error=""
+    let result=if fetch_search(mut job.server,job.known,job.plan,mut data) ?? false {
+        ProviderMatches.Ready(move data)
+    }else if job.server.error.starts_with("HTTP 422") {ProviderMatches.Invalid}else{ProviderMatches.Failed}
+    SearchReply {owner:job.server.account.clone(),query:move job.query,plan:move job.plan,result:move result}
+}
+
+// Only one directory job can be in flight. A replacement query stays queued
+// until the old reply is drained, even for A → B → A.
+fn accept_search(mut s:State,reply:SearchReply)->bool {
+    if !(s.search_phase is .Waiting) {return false}
+    if !can_search(s) || s.server.account!=reply.owner || s.search!=reply.query {
+        s.search_phase=.Local
+        return false
+    }
+    match reply.result {
+        .Invalid=>s.search_phase=.Invalid("Provider cannot run this query")
+        .Failed=>s.search_phase=.Retry
+        .Ready(data)=>{
+            let anchor=list_anchor(s)
+            let .Some(rows)=apply_search(mut s.mail,reply.plan,data) else {s.search_phase=.Retry;return true}
+            s.visible=move rows
+            s.layout=compute_rows(s.zone,s.mail,s.visible,s.pane.expanded,s.now)
+            restore_anchor(mut s,anchor)
+            s.search_phase=.Complete
+        }
+    }
+    true
+}

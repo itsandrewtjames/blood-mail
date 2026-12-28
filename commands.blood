@@ -1,0 +1,279 @@
+namespace bloodmail
+
+struct Choice { title:str, hint:str="", action:Msg }
+@derive(Copy)
+enum MenuKind { SampleImages, SampleFiles, DiscardOptions, Snippets, NameSnippet, WriteSnippet, ThreadActions, Identity, Filing, Delivery, FollowUp(u64), Wake, Combined, Accounts, Commands, Search, ViewOptions }
+struct Menu {shortcut:str="", kind:MenuKind=.Commands, query:str="", index:u64=0, choices:Vec<Choice> = [] }
+
+fn view_choices(s:State)->Vec<Choice> {
+    let choices=Vec.new<Choice>()
+    choices.push(Choice {title:if s.pane.expanded {"Shorten preview text"}else{"Expand preview text"},hint:if s.pane.expanded {"Expanded"}else{"Compact"},action:.TogglePreview})
+    choices.push(Choice {title:if !(s.pane.mode is .List) {"Use full reader"}else{"Show side pane"},hint:"⇧ V",action:.SetPane(if s.pane.mode is .List {.Reader}else{.List})})
+    choices.push(Choice {title:if s.pane.collapsed {"Expand sidebar"}else{"Collapse sidebar"},hint:"⌘ B",action:.ToggleRail})
+    choices.push(Choice {title:if s.pane.light {"Use dark theme"}else{"Use light theme"},hint:"⌘ ⇧ L",action:.ToggleTheme})
+    choices.push(Choice {title:"Manage inbox splits",action:.Splits(.List)})
+    choices.push(Choice {title:if s.mail.grouping.groupBySender {"Ungroup by sender"}else{"Group by sender"},action:.Splits(.Senders)})
+    choices.push(Choice {title:if s.mail.grouping.bundleInbox {"Disable split bundles"}else{"Enable split bundles"},action:.Splits(.Bundles)})
+    choices.push(Choice {title:if s.pane.alerts {"Disable new mail notifications"}else{"Enable new mail notifications"},hint:"This account",action:.ToggleAlerts})
+    move choices
+}
+
+fn command_menu(s:State,query:str) -> Menu {
+    let choices=Vec.new<Choice>()
+    choices.push(Choice {title:"Compose message",hint:"C",action:.New})
+    for i in 0..s.splits.len() {
+        choices.push(Choice {title:"Switch to ${s.splits[i].name}",hint:if i<9 {"${i+1}"}else{""},action:.Tab(i)})
+    }
+    add_mail_actions(s,mut choices)
+    let noun=if outlook_labels(s) {"category"}else{"label"}
+    if !s.offline || sample_active(s) {choices.push(Choice {title:"New $noun",action:.Tag(.New)})}
+    for i in 0..s.labels.len() {
+        let item=s.labels[i]
+        choices.push(Choice {title:"Go to $noun ${item.name}",action:.Label(i)})
+        if !s.offline || sample_active(s) {
+            choices.push(Choice {title:"Edit $noun ${item.name}",action:.Tag(.Edit(i))})
+            if !s.visible.threads.is_empty() {
+                choices.push(Choice {title:"Apply $noun ${item.name}",action:.Membership(item.id.clone(),true)})
+                choices.push(Choice {title:"Remove $noun ${item.name}",action:.Membership(item.id.clone(),false)})
+            }
+        }
+    }
+    for folder in s.mail.folders {
+        choices.push(Choice {title:"Go to folder ${folder.name}",action:.BrowseFolder(folder.id.clone())})
+    }
+    for i in 0..TITLES.len() {choices.push(Choice {title:"Go to ${TITLES[i]}",action:.Folder(i)})}
+    for choice in view_choices(s) {choices.push(choice.clone())}
+    if !s.navigation.past.is_empty() {choices.push(Choice {title:"Go back",hint:"⌘ [",action:.History(false)})}
+    if !s.navigation.future.is_empty() {choices.push(Choice {title:"Go forward",hint:"⌘ ]",action:.History(true)})}
+    if s.accounts.len()>1 {choices.push(Choice {title:"Combined inbox",action:.CombinedInbox})}
+    choices.push(Choice {title:"Switch accounts",action:.ChooseAccount})
+    if !s.offline {
+        if !s.writing && !s.server.account.is_empty() && s.mail.owner==s.server.account {choices.push(Choice {title:"Shared conversations",action:.Team(.Inbox)})}
+        choices.push(Choice {title:"Add Google account",action:.LinkAccount(.Add(.Google))})
+        choices.push(Choice {title:"Add Microsoft account",action:.LinkAccount(.Add(.Microsoft))})
+    }
+    for a in s.accounts {
+        if !s.offline && s.accounts.len()>1 {
+            choices.push(Choice {title:"Remove account ${a.email}",action:.ReviewRemoval(a.id.clone())})
+        }
+        if a.account.provider!="google" && a.account.provider!="microsoft" {continue}
+        let hint=if a.account.disconnectedAt.is_some() {"Disconnected"}else{""}
+        choices.push(Choice {title:"Reconnect ${a.email}",hint,action:.LinkAccount(.Reconnect(a.id.clone()))})
+    }
+    choices.push(Choice {title:"Keyboard shortcuts",hint:"?",action:.Help})
+    choices.push(Choice {title:"Refresh mail",action:.Refresh})
+    choices.push(Choice {title:if s.offline {"Sign out on this Mac"}else{"Sign out"},action:.ReviewSignOut})
+    choices.push(Choice {title:"Advanced search",hint:"⌘ ⇧ F",action:.Advanced(.Open)})
+    filtered_menu(.Commands,query,move choices)
+}
+
+fn thread_actions(s:State,query:str)->Menu {
+    let choices=Vec.new<Choice>()
+    if s.selected.is_some() {add_mail_actions(s,mut choices)}
+    filtered_menu(.ThreadActions,query,move choices)
+}
+
+fn add_mail_actions(s:State,mut choices:Vec<Choice>) {
+    if !s.visible.threads.is_empty() {
+        if s.selected is .Some(open) {
+            choices.push(Choice {title:"Reply",hint:"R",action:.Reply})
+            choices.push(Choice {title:"Reply all",hint:"A",action:.ReplyAll})
+            let members=s.visible.threads[open].members
+            if members.len()>1 {
+                choices.push(Choice {title:if s.folded.is_empty() {"Collapse all messages"}else{"Expand all messages"},action:.ToggleMessages})
+            }
+            for n in 0..members.len() {
+                let index=reader_member(members,n)
+                for j in 0..s.mail.items[index].files.len() {
+                    let name=s.mail.items[index].files[j].filename
+                    choices.push(Choice {title:"Preview $name",action:.PreviewFile(index,j)})
+                    choices.push(Choice {title:"Download $name",action:.Download(index,j)})
+                }
+            }
+            choices.push(Choice {title:"Translate message",hint:"⇧ T",action:.Translate(.Open(s.focus))})
+            if open_key(s,s.focus).is_some() {choices.push(Choice {title:"Message opens",action:.Opens(s.focus)})}
+            if !sample_active(s) && !s.offline {choices.push(Choice {title:"Team comments",hint:"M",action:.Team(.Open)})}
+            choices.push(Choice {title:"Matched reason",hint:"⇧ R",action:.Reason(s.focus)})
+            choices.push(Choice {title:"Sender details",hint:"⇧ P",action:.Sender(.Open(s.focus))})
+            choices.push(Choice {title:"Print message",hint:"⌘ P",action:.Print(.Open)})
+            choices.push(Choice {title:"Show original",action:.Original(s.focus,false)})
+            choices.push(Choice {title:"Download message",action:.Original(s.focus,true)})
+            choices.push(Choice {title:"Show or hide recipients",hint:"⇧ D",action:.Headers(s.focus)})
+            choices.push(Choice {title:"Forward",hint:"F",action:.Forward})
+            choices.push(Choice {title:"Copy email with details",hint:"⇧ C",action:.CopyThread})
+            if provider_link(s) is .Some(link) {
+                choices.push(Choice {title:link.title.clone(),hint:"G G",action:.OpenProvider})
+            }
+        } else {
+            choices.push(Choice {title:"Select all conversations",hint:"⌘ A",action:.SelectAll})
+        }
+        choices.push(Choice {title:"Archive",hint:"E",action:.Change("archive")})
+        if s.folder==SNOOZED {
+            if !s.offline {choices.push(Choice {title:"Unsnooze and return to inbox",hint:"I",action:.Unsnooze})}
+        } else {choices.push(Choice {title:"Move to inbox",hint:"I",action:.Change("unarchive")})}
+        choices.push(Choice {title:"Mark as read",action:.Change("read")})
+        choices.push(Choice {title:"Mark as unread",hint:"U",action:.Change("unread")})
+        choices.push(Choice {title:"Toggle star",hint:"S",action:.Change("toggle_star")})
+        if s.folder!=3 {choices.push(Choice {title:"Move to…",hint:"V",action:.MovePicker})}
+        if !s.offline || sample_active(s) {choices.push(Choice {title:"Change labels",hint:"L",action:.Labels})}
+        if !s.offline {
+            if s.folder!=3 {
+                choices.push(Choice {title:"Snooze for one hour",action:.Snooze})
+                choices.push(Choice {title:"Snooze until…",hint:"H",action:.WakePicker})
+            }
+        }
+    }
+}
+
+fn filtered_menu(kind:MenuKind,query:str,move choices:Vec<Choice>)->Menu {
+    let q=fold(query.trim())
+    if !q.is_empty() {choices.retain {item=>fold(item.title).contains(q)}}
+    Menu {kind,query:query.clone(),choices:move choices}
+}
+
+fn command_text(move q:str) -> Msg { .CommandQuery(move q) }
+
+fn draw_menu(s:State,menu:Menu,colors:Palette,mut v:ui.View<Msg>) {
+    let muted=font(mut v,colors.secondary,13.0,false)
+    let normal=font(mut v,colors.text,15.0,false)
+    let active=surface(mut v,colors.highlighted,7.0)
+    let row=v.style(ui.Style {hover_bg:.Some(color(colors.divider)),radius:7.0})
+    let shell=v.style(ui.Style {bg:.Some(color(colors.card)),border:.Some(color(colors.border)),border_w:1.0,radius:14.0,clip_children:true})
+    let field=v.style(ui.Style {bg:.Some(color(colors.card)),color:.Some(color(colors.text)),font:ui.Font.sized(17.0,0u8),pad:ui.Insets.xy(12.0,5.0)})
+    let width=std.num.min(548.0,v.width()-36.0)
+    let count=std.num.min(8u64,menu.choices.len())
+    let start=if menu.index>=count && count>0 {menu.index+1-count}else{0u64}
+    let top=std.num.max(10.0,(v.height()-448.0)*0.45)
+    v.row("commands",ui.Box {w:.Fill,h:.Fill,align:.Start,justify:.Center,pad:ui.Insets.xy(0.0,top),style:v.style(ui.Style {overlay:true,bg:.Some(ui.Color.from_rgb(0x08090c,0.52))})}) {mut v =>
+        v.col("menu",ui.Box {w:.Fixed(width),h:.Hug,pad:ui.Insets.all(10.0),gap:3.0,style:shell}) {mut v =>
+            let placeholder=match menu.kind {
+                .Snippets => "Find a snippet…"
+                .NameSnippet => "Save snippet · Enter a shortcut"
+                .WriteSnippet => "Save snippet · Enter the message"
+                .Identity => "From address or signature…"
+                .SampleImages => "Insert a sample image"
+                .SampleFiles => "Attach a sample file"
+                .DiscardOptions => "Discard your local edits?"
+                .Filing => "Move to…"
+                .Combined => "Search combined inbox..."
+                .Accounts => "Search accounts..."
+                .Search => "Search mail by sender, subject or filter"
+                .Delivery => "Send later…   YYYY-MM-DD HH:MM   ·   Local time"
+                .FollowUp(_) => "Optional reminder…   YYYY-MM-DD HH:MM"
+                .Wake => "Snooze until…   YYYY-MM-DD HH:MM   ·   Local time"
+                .ViewOptions => "View options"
+                .ThreadActions => "Search conversation actions"
+                .Commands => "Search commands and inboxes"
+            }
+            v.field("query",placeholder,menu.query,ui.FieldSpec {h:.Fixed(46.0),style:field},command_text)
+            let timed=menu.kind is .Wake || menu.kind is .Delivery || menu.kind is .FollowUp(_)
+            if timed && count==0 {
+                v.text("hint",if menu.kind is .FollowUp(_) {"Choose a time after delivery."}else{"Use a valid future time, at least one minute from now."},muted)
+            }
+            let reorder=menu.kind is .Accounts && menu.query.is_empty() && count>1
+            if reorder {
+                for slot in 0..std.num.min(9u64,menu.choices.len()) {
+                    v.on_key(.Char(49u32+slot.to_u32()),ui.Mods {cmd:true},.RunChoice(slot))
+                }
+                v.on_key(.Up,ui.Mods {shift:true},.ReorderAccount(false))
+                v.on_key(.Down,ui.Mods {shift:true},.ReorderAccount(true))
+            }
+            v.on_key(.Up,ui.Mods {},.CommandStep(false))
+            v.on_key(.Down,ui.Mods {},.CommandStep(true))
+            v.on_key(.Enter,ui.Mods {},.RunChoice(menu.index))
+            v.on_key(.Escape,ui.Mods {},.Back)
+            v.rect("line",ui.Box {h:.Fixed(1.0),style:surface(mut v,colors.divider,0.0)})
+            if count==0 && !timed {v.text("empty",if menu.kind is .Snippets {"No saved snippets found"}else if menu.kind is .NameSnippet {"Start with a letter. Use letters, numbers or hyphens."}else if menu.kind is .WriteSnippet {"Use {first_name}, {name} or {email} for the recipient."}else if menu.kind is .Accounts {"No matching accounts"}else if menu.kind is .Identity {"No sender or signature available yet"}else if menu.kind is .Filing {"No matching destinations"}else{"No matching commands"},muted)}
+            for i in start..start+count {
+                v.row("choice$i",ui.Box {align:.Center,gap:10.0,h:.Fixed(40.0),pad:ui.Insets.xy(12.0,0.0),style:if i==menu.index {active}else{row}}) {mut v =>
+                    v.on_click(.RunChoice(i))
+                    v.text_box("name",menu.choices[i].title,.Fill,.Fixed(20.0),normal)
+                    v.text("key",menu.choices[i].hint,muted)
+                    if menu.kind is .Accounts && menu.query.is_empty() && menu.choices.len()>1 && i<9 {
+                        v.text("shortcut","⌘ ${i+1}",muted)
+                    }
+                }
+            }
+            v.row("footer",ui.Box {align:.Center,h:.Fixed(30.0),pad:ui.Insets.xy(12.0,0.0)}) {mut v =>
+                v.text("keys",if reorder {"↑ ↓  Navigate      ⇧ ↑ ↓  Reorder      ↵  Switch      Esc  Close"}else{"↑ ↓  Navigate      ↵  Run      Esc  Close"},muted)
+                v.space()
+                let count_text=if menu.kind is .Snippets {"Snippets"}else if menu.kind is .NameSnippet || menu.kind is .WriteSnippet {"Save snippet"}else if menu.kind is .Filing {"Move to…"}else if timed {"Local time"}else if menu.kind is .Accounts {if menu.choices.len()==1 {"1 account"}else{"${menu.choices.len()} accounts"}}else if menu.kind is .Search {"Search mail"}else if menu.choices.len()==1 {"1 command"}else{"${menu.choices.len()} commands"}
+                v.text("count",if menu.kind is .Identity && !sample_active(s) {compose_tracking(s)}else{count_text},muted)
+            }
+        }
+    }
+}
+
+fn extend_range(mut s:State,forward:bool) {
+    if s.selected.is_some() || s.cursor>=s.visible.threads.len() {return}
+    let target=s.cursor
+    if forward && target+1<s.visible.threads.len() {target+=1}
+    if !forward && target>0 {target-=1}
+    select_range_to(mut s,target)
+}
+
+struct SelectionRange {anchor:u64,base:Vec<str>}
+
+fn select_range_to(mut s:State,target:u64) {
+    if target>=s.visible.threads.len() || s.cursor>=s.visible.threads.len() {return}
+    if s.selection_range.is_none() {
+        s.selection_range=.Some(SelectionRange {anchor:s.cursor,base:s.checked.clone()})
+    }
+    let .Some(range)=s.selection_range else {return}
+    if range.anchor>=s.visible.threads.len() {return}
+    let anchor=range.anchor
+    s.checked=range.base.clone()
+    add_range(mut s,anchor,target)
+    s.cursor=target
+    s.layout.reveal=true
+}
+
+fn clear_selection(mut s:State) {
+    s.checked.clear()
+    s.last_toggle=.None
+    s.selection_range=.None
+}
+
+fn range_click_target(msg:Msg)->Option<u64> {
+    match msg {
+        .Open(i) | .PaneOpen(i) | .Toggle(i) => .Some(i)
+        _ => .None
+    }
+}
+
+fn toggle_row(mut s:State,i:u64) {
+    if i>=s.visible.threads.len() {return}
+    let id=s.visible.threads[i].id.clone()
+    if s.checked.contains(id) {s.checked.retain { k=>k!=id }}else{s.checked.push(id.clone())}
+    s.last_toggle=.Some(move id)
+}
+
+fn click_range(mut s:State,target:u64) {
+    if target>=s.visible.threads.len() {return}
+    if s.last_toggle is .Some(key) {
+        for i in 0..s.visible.threads.len() {
+            if s.visible.threads[i].id!=key {continue}
+            add_range(mut s,i,target)
+            return
+        }
+    }
+    toggle_row(mut s,target)
+}
+
+fn add_range(mut s:State,anchor:u64,target:u64) {
+    let prior=id_set(s.checked)
+    for row in std.num.min(anchor,target)..std.num.max(anchor,target)+1 {
+        let id=s.visible.threads[row].id
+        if !prior.contains(id) {s.checked.push(id.clone())}
+    }
+    s.last_toggle=.Some(s.visible.threads[target].id.clone())
+}
+
+
+fn discard_options(s:State,q:str)->Menu {
+    let hint=if s.draft.id.is_empty() || s.draft.sync is .Conflict {"Cannot be undone"}else{"Saved draft stays in Drafts"}
+    filtered_menu(.DiscardOptions,q,[
+        Choice {title:"Keep editing",hint:"Esc",action:.KeepEdits},
+        Choice {title:"Discard local edits",hint,action:.Discard}
+    ])
+}

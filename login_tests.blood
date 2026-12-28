@@ -1,0 +1,67 @@
+namespace bloodmail
+
+test "desktop sign-in matches the RFC 7636 S256 example" {
+    assert login_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")=="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "desktop callbacks bind one code and state to the local listener" {
+    assert (login_port("34210") ?? 0u16)==34210u16
+    assert login_port("http://127.0.0.1:34210@elsewhere").is_none()
+    for bad in ["http://0.0.0.0:34210","1023","65536","034210","34210/path",""] {
+        assert login_port(bad).is_none()
+    }
+    assert login_port("1024")==.Some(1024u16) && login_port("65535")==.Some(65535u16)
+    let token="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let path="GET /auth-callback?state=$token&code=$token"
+    let headers=" HTTP/1.1\r\nHost: 127.0.0.1:34210\r\n\r\n"
+    assert login_callback("$path$headers",34210u16,"test") is .Some(.Authorized(_))
+    assert login_callback("GET /auth-callback?state=$token&error=authentication_failed$headers",34210u16,"test") is .Some(.Denied)
+    assert login_callback("$path&error=authentication_failed$headers",34210u16,"test").is_none()
+    assert login_callback("$path$headers",34211u16,"test").is_none()
+    assert login_callback("$path&state=$token$headers",34210u16,"test").is_none()
+    assert login_callback("$path&code=$token$headers",34210u16,"test").is_none()
+    assert login_callback("GET /auth-callback?state=$token$headers",34210u16,"test").is_none()
+}
+
+test "sign-in requires the server to advertise exactly the local loopback callback" {
+    for callback in ["disabled","http://127.0.0.1:3000/auth-callback","http://localhost:34210/auth-callback","http://127.0.0.1:34210/auth-callback?other","http://127.0.0.1:34210/auth-callback"] {
+        let headers=http.ClientHeaders.new()
+        headers.append("x-blood-mail-callback",callback)?
+        let stub=http.ClientStubConfig.empty().with_default_reply(.Ok {status:204u16,headers:move headers})
+        provide {http.Client.Stub(move stub)} {
+            let result=check_login_server("https://mail.example.org",34210u16)
+            if callback=="disabled" {assert result is .Disabled}
+            else if callback=="http://127.0.0.1:34210/auth-callback" {assert result is .Ready}
+            else {assert result is .Mismatch}
+            let sent=http.ClientStubCtrl.requests()
+            assert sent.len()==1 && sent[0].method is .Head
+            assert sent[0].url=="https://mail.example.org/api/mobile-auth/browser-start?client=blood-mail"
+            assert sent[0].headers.get("Cookie").is_none() && sent[0].headers.get("Authorization").is_none()
+        }
+    }
+    provide {http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok {status:200u16}))} {
+        assert check_login_server("https://mail.example.org",34210u16) is .Unsupported
+    }
+    provide {http.Client.Stub(.empty())} {
+        assert check_login_server("https://mail.example.org",34210u16) is .Unavailable
+    }
+}
+
+test "server diagnostic distinguishes compatible, disabled, stale and unreachable deployments" {
+    assert server_check_code(.Ready)==0u8
+    assert server_check_code(.Disabled)==10u8
+    assert server_check_code(.Mismatch)==11u8
+    assert server_check_code(.Unsupported)==12u8
+    assert server_check_code(.Unavailable)==13u8
+    assert login_server_notice(.Mismatch,45123u16).contains("45123")
+    assert login_server_notice(.Ready,34210u16).contains("Sign-in has not started")
+}
+
+test "diagnostic accepts only a single optional offscreen output" {
+    assert valid_diagnostic(["--check-server"])
+    assert valid_diagnostic(["--check-server","--headless-render","proof.png"])
+    assert !valid_diagnostic(["--check-server","--headless-render"])
+    assert !valid_diagnostic(["--check-server","--headless-render","server.json"])
+    assert !valid_diagnostic(["--check-server","--keychain"])
+    assert !valid_diagnostic(["--frames","--headless-render","proof.png","--check-server"])
+}

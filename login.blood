@@ -1,0 +1,269 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Exchange { code:str, state:str, codeVerifier:str }
+
+enum LoginCallback { Authorized(Exchange), Denied }
+
+fn login_port(port:str)->Option<u16> {
+    let n=std.num.parse_u64(port) ?? return .None
+    if n<1024 || n>65535 || port!="$n" {return .None}
+    .Some(n.to_u16())
+}
+
+fn login_challenge(verifier:str)->str {
+    let challenge=""
+    std.enc.push_base64(mut challenge,std.crypto.sha256(verifier),32,.UrlNoPad)
+    challenge
+}
+
+fn login_callback(request:str,port:u16,verifier:str)->Option<LoginCallback> {
+    let end=request.find("\r\n\r\n") ?? return .None
+    let lines=request[0..end].clone()
+    let first="GET /auth-callback?"
+    let last=" HTTP/1.1"
+    let denied=false
+    let host=false
+    let code=""
+    let state=""
+    if !lines.starts_with(first) {return .None}
+    for line in lines.split("\r\n") {
+        if line.starts_with("Host:") {
+            if host || line!="Host: 127.0.0.1:$port" {return .None}
+            host=true
+        }
+        if !line.starts_with(first) {continue}
+        if !line.ends_with(last) {return .None}
+        let query=line[first.len()..line.len()-last.len()].clone()
+        for pair in query.split("&") {
+            if pair=="error=authentication_failed" && !denied {denied=true;continue}
+            if pair.starts_with("error_description=") && denied {continue}
+            let eq=pair.find("=") ?? return .None
+            let token=pair[eq+1..pair.len()].clone()
+            if token.len()!=43 {return .None}
+            for i in 0..token.len() {
+                let c=token.byte(i)
+                if (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 {continue}
+                return .None
+            }
+            if pair.starts_with("code=") && code.is_empty() {code=token.clone()}
+            else if pair.starts_with("state=") && state.is_empty() {state=token.clone()}
+            else {return .None}
+        }
+    }
+    if !host || state.is_empty() {return .None}
+    if denied && code.is_empty() {return .Some(.Denied)}
+    if denied || code.is_empty() {return .None}
+    .Some(.Authorized(Exchange {code:code.clone(),state:state.clone(),codeVerifier:verifier.clone()}))
+}
+
+fn exchange_login(server:Server,body:Exchange)->bool needs {http.Client,std.sys.Env,std.sys.Fs,ui.desktop.CredentialHost,std.sys.Random} {
+    let origin=server.url.clone()
+    let dir=profile_folder()
+    let path=std.path.join(dir,"session.json")
+    if !desktop_endpoint(server) || !dir.starts_with("/") || dir=="/" || (server.store is .Fixture && path!=(std.sys.Env.var("BLOOD_MAIL_AUTH") ?? "")) {return false}
+    if server.store is .Empty(slot) {
+        if slot!=credential_slot(origin,dir) {return false}
+    }else if !(server.store is .Fixture) {return false}
+    let req=http.ClientRequest.post("$origin/api/mobile-auth/exchange-code").with_json_body(std.json.encode(body))
+    req=req.with_header("Origin",origin) ?? return false
+    let resp=http.Client.execute(req) ?? return false
+    if resp.status!=200 {return false}
+    let header=resp.header("set-cookie") ?? return false
+    let token=exchanged_token(origin,header) ?? return false
+    if !(server.store is .Fixture) {return save_desktop_session(server,token)}
+    let cookie=Cookie {name:session_cookie_name(origin),domain:"localhost",value:move token}
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(Session {cookies:[cookie]}))
+    let stage="$path.new"
+    std.sys.Fs.write(stage,bytes.into_vec()) ?? return false
+    std.sys.Fs.rename(stage,path) ?? {std.sys.Fs.remove(stage) ?? return false;return false}
+    true
+}
+
+fn welcome_view(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(false)
+    let title=font(mut v,colors.text,30.0,true)
+    let hint=font(mut v,colors.secondary,15.0,false)
+    let button=v.style(ui.Style {bg:.Some(color(colors.card)),hover_bg:.Some(color(colors.hover)),color:.Some(color(colors.text)),radius:9.0,pad:ui.Insets.xy(16.0,8.0),font:ui.Font.sized(15.0,0u8)})
+    v.col("welcome",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,gap:16.0,style:surface(mut v,colors.background,0.0)}) {mut v =>
+        symbol(mut v,"mark","drop.fill",colors.brand)
+        v.text("title","Blood Mail",title)
+        if https_origin(s.server.url) {v.text("origin",s.server.url,hint)}
+        if s.panel is .Locked {
+            v.key(.Enter,ui.Mods {},.Refresh)
+            v.text("hint","Allow Keychain access to reopen your mailbox.",hint)
+            v.button_box("retry","Try again    ↵",.Fixed(280.0),.Fixed(44.0),button,.Refresh)
+        } else if s.panel is .Authorizing(stage) {
+            v.key(.Escape,ui.Mods {},.Back)
+            v.text("hint",if stage is .Checking {"Checking server compatibility…"}else{"Finish signing in through your browser"},hint)
+            v.button_box("cancel","Cancel   Esc",.Fixed(280.0),.Fixed(44.0),button,.Back)
+        } else {
+            v.key(.Char(103),ui.Mods {},.Login(.Google))
+            v.key(.Char(109),ui.Mods {},.Login(.Microsoft))
+            v.text("hint","Sign in to Inbox Zero",hint)
+            v.button_box("google","Continue with Google    G",.Fixed(280.0),.Fixed(44.0),button,.Login(.Google))
+            v.button_box("microsoft","Continue with Microsoft    M",.Fixed(280.0),.Fixed(44.0),button,.Login(.Microsoft))
+            if !s.server.setup_port.is_empty() {
+                v.button_box("edit","Edit server settings",.Fixed(280.0),.Fixed(40.0),button,.Setup(.Edit))
+            }
+            if !s.notice.is_empty() {v.text("status",s.notice,hint)}
+        }
+    }
+}
+
+fn receive_login(listener:std.os.Fd,port:u16,verifier:str)->Option<LoginCallback> needs {std.sys.Net,std.sys.Clock} {
+    let peer=std.sys.Net.accept_nonblocking(listener) ?? return .None
+    defer std.sys.Net.close_quiet(move peer)
+    let buf=std.bytes.Bytes.new()
+    let until=http.read_deadline(std.sys.Clock.now(),150)
+    while std.sys.Clock.now()<until && buf.len()<8192 {
+        let n=std.sys.Net.recv_upto(peer,mut buf,8192-buf.len()) ?? {std.sys.Clock.sleep(std.time.nanos(2000000u64));continue}
+        if n==0 {break}
+        let request=buf.to_str() ?? return .None
+        if !request.contains("\r\n\r\n") {continue}
+        let callback=login_callback(request,port,verifier)
+        let reply=if callback.is_some() {"200 OK\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to Blood Mail to finish signing in."}else{"400 Bad Request\r\nConnection: close\r\n\r\n"}
+        let data="HTTP/1.1 $reply"
+        std.sys.Net.send(peer,data) ?? return callback
+        return callback
+    }
+    .None
+}
+
+@derive(Copy)
+enum LoginStage { Checking, Browser }
+@derive(Copy)
+enum LoginServer { Ready, Disabled, Mismatch, Unsupported, Unavailable }
+
+fn check_login_server(origin:str,port:u16)->LoginServer needs {http.Client} {
+    let request=http.ClientRequest.head("$origin/api/mobile-auth/browser-start?client=blood-mail")
+    let response=http.Client.execute(request.with_timeout(http.ClientTimeout {total_ms:8000})) ?? return .Unavailable
+    if response.status>=500 || response.status==429 {return .Unavailable}
+    if response.status!=204 {return .Unsupported}
+    let callbacks=response.headers.get_all("X-Blood-Mail-Callback")
+    if callbacks.len()!=1 {return .Unsupported}
+    if callbacks[0]=="disabled" {return .Disabled}
+    if callbacks[0]!="http://127.0.0.1:$port/auth-callback" {return .Mismatch}
+    .Ready
+}
+
+fn login_server_notice(result:LoginServer,port:u16)->str {
+    match result {
+        .Ready=>"Server supports Blood Mail on port $port. Sign-in has not started."
+        .Unavailable=>"Could not reach Inbox Zero. Check your connection and try again."
+        .Unsupported=>"This server needs an Inbox Zero update to support Blood Mail."
+        .Disabled=>"Blood Mail sign-in is disabled on this server. Ask the administrator to enable it."
+        .Mismatch=>"The server callback does not match local port $port. Check BLOOD_MAIL_AUTH_PORT."
+    }
+}
+
+fn server_check_code(result:LoginServer)->u8 {
+    match result {
+        .Ready=>0u8
+        .Disabled=>10u8
+        .Mismatch=>11u8
+        .Unsupported=>12u8
+        .Unavailable=>13u8
+    }
+}
+
+fn valid_diagnostic(args:Vec<str>)->bool {
+    if args.is_empty() || args[0]!="--check-server" {return false}
+    args.len()==1 || (args.len()==3 && args[1]=="--headless-render" && !args[2].starts_with("-") && args[2].ends_with(".png"))
+}
+
+// The diagnostic never constructs a profile, enters the login loop or binds a socket.
+fn diagnose_server(origin:str,callback:str,args:Vec<str>)->u8 needs {http.Client,std.sys.Stdio,ui.WindowHost} {
+    if !valid_diagnostic(args) || !https_origin(origin) || login_port(callback).is_none() {
+        std.sys.Stdio.eprintln("Set BLOOD_MAIL_URL to an HTTPS origin and BLOOD_MAIL_AUTH_PORT to a port from 1024 to 65535. Use --check-server with optional --headless-render PATH.png.")
+        return 7u8
+    }
+    let port=login_port(callback) ?? return 7u8
+    let result=check_login_server(origin,port)
+    let notice=login_server_notice(result,port)
+    std.sys.Stdio.eprintln(notice)
+    if args.len()==3 {
+        let s=State {server:Server {url:origin.clone()},panel:.Welcome,offline:true,notice:move notice}
+        let window=ui.Window.open(1240.0,780.0,"Blood Mail",.Dark,ui.SurfaceMode.Standard {})
+        if !window.is_open() {return 2u8}
+        let scene=ui.Scene.new<Msg>(1240.0,780.0)
+        let kind=scene.step_host_with(s,mut window,draw)
+        let _=window.present(mut scene,kind,false)
+        let saved=window.screenshot(args[2])
+        window.close()
+        if !saved {return 6u8}
+    }
+    server_check_code(result)
+}
+
+fn login_frame(mut s:State,mut window:ui.Window,mut scene:ui.Scene<Msg>,mut events:buf<ui.engine.HostEvent>)->bool needs {ui.WindowHost} {
+    let kind=scene.step_host_with(s,mut window,draw)
+    if !(kind is ui.engine.FrameKind.Idle) {let _=window.present(mut scene,kind,scene.wants_frame())}
+    let input=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,32u64)
+    window.poll_inputs_with(16u64,mut input,mut scene,mut s,ui.OutlineText {advance:8.5},draw,on)
+}
+
+fn login(mut s:State,provider:LinkProvider,mut window:ui.Window,mut scene:ui.Scene<Msg>)->bool needs {std.tasks.Tasks,ui.desktop.CredentialHost,std.sys.Net,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,ui.WindowHost,ui.desktop.Host,http.Client} {
+    s.notice="Cannot start sign-in. Check the desktop callback address."
+    let configured=if s.server.setup_port.is_empty() {std.sys.Env.var("BLOOD_MAIL_AUTH_PORT") ?? ""}else{s.server.setup_port.clone()}
+    let port=login_port(configured) ?? return true
+    let events=std.buf.filled<ui.engine.HostEvent>(32,ui.engine.HostEvent {kind:0u32,mods:0u32,a:0,b:0,t_ns:0u64})
+    s.panel=.Authorizing(.Checking)
+    scene.invalidate()
+    let origin=s.server.url.clone()
+    let results=std.sync.Channel.new<LoginServer>(1)
+    let running=true
+    let status:Option<LoginServer>=.None
+    scope {
+        let task:std.tasks.Task<(),std.tasks.NoError> = fork {
+            let result=check_login_server(origin,port)
+            let _=results.try_send(move result)
+        }
+        loop {
+            running=login_frame(mut s,mut window,mut scene,mut events)
+            if !running || !s.pending.is_empty() {s.pending=[];break}
+            if results.try_recv() is .Ok(result) {status=.Some(move result);break}
+        }
+        if status.is_none() {std.tasks.Task.cancel(move task)}else{let _=std.tasks.Task.join<(),std.tasks.NoError>(move task)}
+    }
+    std.sync.Channel.release(move results)
+    s.panel=.Welcome
+    scene.invalidate()
+    s.notice=match status {
+        .None=>""
+        .Some(.Ready)=>"Cannot listen on port $port. Close other Blood Mail windows and try again."
+        .Some(result)=>login_server_notice(result,port)
+    }
+    if !(status is .Some(.Ready)) {return running}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {backlog:4i32}) ?? return true
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true) ?? return true
+    let random=std.sys.Random.bytes(32) ?? return true
+    let verifier=std.enc.hex_32(std.crypto.sha256(random))
+    let name=match provider {.Google=>"google",.Microsoft=>"microsoft"}
+    let url="${s.server.url}/api/mobile-auth/browser-start?client=blood-mail&provider=$name&codeChallenge=${login_challenge(verifier)}"
+    s.server.error=""
+    browser_handoff(mut s,url,"login.url")
+    if !s.server.error.is_empty() {s.notice=s.server.error.clone();return true}
+    s.panel=.Authorizing(.Browser)
+    scene.invalidate()
+    let deadline=http.read_deadline(std.sys.Clock.now(),120000)
+    let open=true
+    s.notice="Sign-in timed out. Try again."
+    while std.sys.Clock.now()<deadline {
+        open=login_frame(mut s,mut window,mut scene,mut events)
+        if !open || !s.pending.is_empty() {s.pending=[];s.notice="";break}
+        if receive_login(listener,port,verifier) is .Some(callback) {
+            if std.sys.Clock.now()>=deadline {break}
+            s.notice="Could not sign in. Try again."
+            match callback {
+                .Denied => s.notice="Sign-in was cancelled by the provider."
+                .Authorized(body) => if exchange_login(s.server,body) {s.server=reload_server(s.server)}
+            }
+            break
+        }
+    }
+    s.panel=.Welcome
+    open
+}

@@ -1,0 +1,228 @@
+namespace bloodmail
+
+enum Panel { Team(TeamPanel), Tracking(TrackingPanel), Advanced(SearchForm), Print(PrintPage), Translation(TranslationPanel), Meeting(MeetingPanel), Opens(OpenPanel), Reasons(ReasonPanel), SenderInfo(SenderInfo), SendReview(SendReview), File(FilePreview), SourceUnavailable(u64,bool), Original(Original), Splits(SplitScreen), Cleanup(Cleanup), Locked, Setup(ServerProfile), Welcome, Authorizing(LoginStage), Mail, SignOut, SignedOut, Remove(Account), Parents(ParentPicker), Link(str), Commands(Menu), Scheduled(Vec<Scheduled>), Labels(u64), LabelForm(LabelEditor), Shortcuts }
+enum UndoAction { Metadata(Vec<str>,str), Filing(Vec<RestoreStep>,bool) }
+struct Reversal { anchor:ListAnchor, account:str, action:UndoAction, expires:u64 }
+
+fn inverse(name:str) -> str {
+    match name {
+        "archive" => "unarchive"
+        "unarchive" => "archive"
+        "trash" => "restore_from_trash"
+        "spam" => "not_spam"
+        "star" => "unstar"
+        "unstar" => "star"
+        "read" => "unread"
+        "unread" => "read"
+        _ => ""
+    }
+}
+
+fn id_set(ids:Vec<str>) -> Set<str> {
+    let result=Set.new<str>()
+    for id in ids {result.insert(id.clone())}
+    move result
+}
+
+fn restore_checks(mut s:State,previous:Vec<str>) {
+    if previous.is_empty() {return}
+    let wanted=id_set(previous)
+    s.checked.clear()
+    for thread in s.visible.threads {
+        if wanted.contains(thread.id) {s.checked.push(thread.id.clone())}
+    }
+}
+
+fn star_action(s:State)->str {
+    if s.selected.is_some() || s.checked.is_empty() {
+        return if s.visible.threads[s.selected ?? s.cursor].starred {"unstar"}else{"star"}
+    }
+    let wanted=id_set(s.checked)
+    for thread in s.visible.threads {
+        if wanted.contains(thread.id) && !thread.starred {return "star"}
+    }
+    "unstar"
+}
+
+fn target_ids(s: State) -> Vec<str> {
+    let ids=Vec.new<str>()
+    if s.selected.is_some() || s.checked.is_empty() {
+        let i=s.selected ?? s.cursor
+        if i<s.visible.threads.len() {
+            for j in s.visible.threads[i].members {ids.push(s.mail.items[j].id.clone())}
+        }
+        return move ids
+    }
+    let checked=id_set(s.checked)
+    for t in s.visible.threads {
+        if !checked.contains(t.id) {continue}
+        for j in t.members {ids.push(s.mail.items[j].id.clone())}
+    }
+    move ids
+}
+
+// Folder moves operate on individual messages. Moving a whole conversation
+// can take sent replies out of Outlook Sent Items.
+fn changed_messages(mail:Mailbox,ids:Vec<str>,action:str)->Vec<str> {
+    let targets=id_set(ids)
+    let changes=Vec.new<str>()
+    for m in mail.items {
+        if !targets.contains(m.id) {continue}
+        let changed=match action {
+            "star"=>!m.starred
+            "unstar"=>m.starred
+            "archive"=>m.roles.contains("inbox")
+            "unarchive"=>!m.roles.contains("inbox") && !m.roles.contains("sent") && !m.roles.contains("draft")
+            "read"=>!m.read
+            "unread"=>m.read
+            _=>true
+        }
+        if changed {changes.push(m.id.clone())}
+    }
+    move changes
+}
+
+fn panel_view(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let h=font(mut v,colors.text,22.0,true)
+    let reg=font(mut v,colors.text,14.0,false)
+    let muted=font(mut v,colors.secondary,13.0,false)
+    v.scroll("options",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.all(32.0),gap:14.0}) {mut v =>
+        tool(mut v,colors,"back","arrow.left",.Back)
+        match s.panel {
+            .Tracking(_) | .SendReview(_) | .Mail | .Cleanup(_) | .Locked | .Setup(_) | .Welcome | .Authorizing(_) | .SignedOut | .Commands(_) => {}
+            .Translation(p)=>draw_translation(s,p,mut v,colors)
+            .Meeting(p)=>draw_meeting(s,p,mut v,colors)
+            .Opens(p)=>draw_opens(s,p,mut v,colors)
+            .Team(p)=>draw_team(s,p,mut v,colors)
+            .Reasons(p)=>draw_reasons(s,p,mut v,colors)
+            .SenderInfo(card)=>draw_sender(s,card,mut v,colors)
+            .SignOut => {
+                v.text("title","Sign out of Blood Mail?",h)
+                let detail=if s.offline {"This clears saved mail and credentials on this Mac. You’re offline, so the server session may stay active."}else{"This ends your Inbox Zero session and clears saved mail, searches and preferences for all accounts in this session."}
+                v.text_box("detail",detail,.Fill,.Hug,reg)
+                v.text("hint","Your connected mailboxes stay in Inbox Zero.",muted)
+                v.row("buttons",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"cancel","Cancel   Esc",.Back)
+                    chip(mut v,colors,"confirm","Sign out   ⌘ ↵",.ConfirmSignOut)
+                }
+            }
+            .Remove(account) => {
+                v.text("title","Remove this account?",h)
+                v.text_box("account",account.email,.Fill,.Hug,font(mut v,colors.accent,16.0,true))
+                v.text_box("warning","This permanently deletes this account’s data from Inbox Zero and removes saved mail from this Mac.",.Fill,.Hug,reg)
+                v.text_box("provider","Your original mailbox stays with your email provider.",.Fill,.Hug,muted)
+                if account.isPrimary {
+                    v.text_box("primary","Your oldest remaining mailbox will become primary. You may need to sign in again.",.Fill,.Hug,reg)
+                }
+                v.row("buttons",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"cancel","Cancel   Esc",.Back)
+                    let danger=v.style(ui.Style {bg:.Some(color(colors.danger)),color:.Some(color(colors.background)),radius:7.0,pad:ui.Insets.xy(12.0,6.0),font:ui.Font.sized(13.0,1u8)})
+                    v.button_box("confirm","Remove account   ⌘ ↵",.Hug,.Fixed(30.0),danger,.ConfirmRemoval)
+                }
+            }
+            .SourceUnavailable(n,save) => {
+                v.text("title","Original message unavailable",h)
+                v.text_box("reason","Could not load the original from your mail provider. No file was saved.",.Fill,.Hug,reg)
+                chip(mut v,colors,"retry","Try again",.Original(n,save))
+            }
+            .File(file) => file_view(s,file,mut v,colors)
+            .Print(p)=>print_view(p,mut v,colors)
+            .Original(o) => original_view(o,mut v,colors)
+            .Link(dest) => {
+                v.text("title","Open this link in your browser?",h)
+                v.text("hint","Check the address before leaving Blood Mail.",muted)
+                v.text_box("destination",dest,.Fill,.Hug,reg)
+                v.row("buttons",ui.Box {gap:10.0}) {mut v =>
+                    chip(mut v,colors,"cancel","Cancel",.Back)
+                    chip(mut v,colors,"open","Open in browser",.VisitLink)
+                }
+            }
+            .Parents(p) => {
+                v.text("title","Which message are you replying to?",h)
+                v.text("hint","Choose a message with ↑ or ↓ and press Enter. Esc returns without changing the draft.",muted)
+                v.text("subject",short(p.draft.subject,90),reg)
+                for n in 0..p.rows.len() {
+                    let item=p.rows[n]
+                    let active=n==p.cursor
+                    let bg=surface(mut v,if active {colors.highlighted}else{colors.card},9.0)
+                    v.row("parent$n",ui.Box {w:.Fill,pad:ui.Insets.all(15.0),align:.Center,gap:12.0,style:bg}) {mut v =>
+                        v.on_click(.ParentChoice(n))
+                        symbol(mut v,"choice",if active {"checkmark.circle.fill"}else{"circle"},if active {colors.accent}else{colors.secondary})
+                        v.col("message",ui.Box {w:.Fill,gap:7.0}) {mut v =>
+                            v.text("sender",short(item.name,50),reg)
+                            v.text_box("preview",item.preview,.Fill,.Fixed(18.0),muted)
+                        }
+                        v.text("date",mail_date(s.zone,item.time,"%b %d, %Y  ·  %H:%M"),muted)
+                    }
+                }
+            }
+            .Scheduled(items) => {
+                v.text("title","Scheduled",h)
+                if items.is_empty() {v.text("empty","No scheduled messages",muted)}
+                for i in 0..items.len() {
+                    let item=items[i]
+                    v.row("item$i",ui.Box {gap:12.0,align:.Center,pad:ui.Insets.all(16.0),style:surface(mut v,colors.card,9.0)}) {mut v =>
+                        v.col("summary",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+                            v.text("subject",item.subject,reg)
+                            v.text("recipient",item.to,muted)
+                            if item.status=="SENT" {
+                                v.text("time","Sent ${local_schedule(s.zone,item.sentAt)}",muted)
+                            } else if item.status=="UNCERTAIN" {
+                                v.text("time","Delivery uncertain. Check Sent before sending again.",muted)
+                            } else {
+                                v.text("time","${local_schedule(s.zone,item.sendAt)}  ·  ${item.status}",muted)
+                            }
+                            if !item.remindAt.is_empty() && item.reminderStatus!="CANCELLED" {v.text("reminder","If no reply, remind me ${local_schedule(s.zone,item.remindAt)}",muted)}
+                        }
+                        if item.status=="PENDING" {chip(mut v,colors,"cancel","Cancel send",.ChangeSchedule(item.id.clone(),.CancelSend))}
+                        if item.status=="SENT" && item.reminderStatus=="PENDING" {chip(mut v,colors,"cancel-reminder","Cancel reminder",.ChangeSchedule(item.id.clone(),.CancelReminder))}
+                        if item.status=="FAILED" || item.status=="BLOCKED_AUTH" {chip(mut v,colors,"retry","Retry send",.ChangeSchedule(item.id.clone(),.RetrySend))}
+                    }
+                }
+            }
+            .Advanced(f) => advanced_view(f,colors,mut v)
+            .LabelForm(editor) => tag_form(s,editor,colors,mut v)
+            .Labels(cursor) => {
+                v.row("heading",ui.Box {gap:20.0,align:.Center}) {mut v =>
+                    v.text("title",if outlook_labels(s) {"Change categories"}else{"Change labels"},h)
+                    chip(mut v,colors,"new",if outlook_labels(s) {"New category   N"}else{"New label   N"},.Tag(.New))
+                }
+                for i in 0..s.labels.len() {
+                    let id=s.labels[i].id.clone()
+                    v.row("choice$i",ui.Box {gap:10.0,align:.Center,style:surface(mut v,if i==cursor {colors.highlighted}else{colors.background},6.0)}) {mut v =>
+                        v.row("name",ui.Box {w:.Fixed(220.0),gap:9.0,align:.Center,pad:ui.Insets.xy(8.0,0.0)}) {mut v =>
+                            v.on_click(.Tag(.Select(i)))
+                            v.rect("color",ui.Box {w:.Fixed(10.0),h:.Fixed(10.0),style:surface(mut v,tag_color(s.labels[i],colors.bullet),5.0)})
+                            v.text("label",short(s.labels[i].name,24),reg)
+                        }
+                        if !s.visible.threads.is_empty() {
+                            chip(mut v,colors,"apply","Apply",.Membership(id.clone(),true))
+                            chip(mut v,colors,"remove","Remove",.Membership(id.clone(),false))
+                        }
+                        chip(mut v,colors,"edit","Edit",.Tag(.Edit(i)))
+                    }
+                }
+                v.text("hint","↑ ↓   Select       ↵   Apply       R   Remove       E   Edit",muted)
+            }
+            .Splits(screen) => split_settings(s,screen,colors,mut v)
+            .Shortcuts => {
+                v.text("title","Keyboard shortcuts",h)
+                let keys=["⌘ [ / ⌘ ]","⌘ ⇧ L","⌘ B","⇧ V","[ / ]","Space","Q","⇧ D","⇧ C","G G","M","⇧ E","⇧ U","⌘ P","/",".  (period)","⌘ K","⌘ A","⇧ ↑ / ↓    ⇧ J / K","⌘ ↑ / ↓","PgUp / PgDn","↑ / ↓    J / K","Enter","Escape","1 – 9","Tab / ⇧ Tab","⌘ 1 – 9","⌘ 0","X","E / I","S","L","V","Z","C / R","⌘ ↵","⌘ ⇧ ↵","⌘ ⇧ L","⌘ S","⌘ ⇧ U","⌘ ⇧ P","⌘ ⇧ ,","A / F","D / T","U","#","!","H"]
+                let names=["Go back or forward","Switch light and dark themes","Expand or collapse sidebar","Toggle reading pane   ·   J / K browse threads","Narrow or widen the conversation list","Collapse or expand message","Show or hide quoted text","Show or hide recipients","Copy email with details","Open in email provider","Team comments in a connected thread","Review sender auto archive","Review sender unsubscribe","Print message or save PDF","Focus search and select the query","More conversation actions","Search commands and inboxes","Select all listed conversations","Extend selection","First or last conversation   ·   ⇧ to select","Move one page   ·   ⇧ to select","Move between conversations or messages","Open conversation","Back or close","Switch inbox","Next or previous split","Switch accounts in picker order   ·   Drafts take priority in a thread","Open combined inbox","Toggle selection","Archive or return to inbox","Star or unstar","Change labels","Move to a folder or label","Undo last action","Compose or reply","Send","Send reply and mark done","Send later while composing","Save draft","Attach file","Pop out or dock the draft","Review discarding local edits","Reply all or forward","Drafts or scheduled mail","Mark unread","Trash or restore","Report spam or return to Inbox","Choose a snooze time   ·   I returns snoozed mail"]
+                for i in 0..keys.len() {
+                    v.row("shortcut$i",ui.Box {gap:20.0,align:.Center}) {mut v =>
+                        v.text_box("key",keys[i],.Fixed(105.0),.Hug,reg)
+                        v.text("action",names[i],muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "no reversal for destructive or ambiguous operations" {
+    assert inverse("discard_draft").is_empty()
+    assert inverse("restore_from_trash").is_empty()
+    assert inverse("archive")=="unarchive"
+}

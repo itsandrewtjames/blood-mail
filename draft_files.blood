@@ -1,0 +1,65 @@
+namespace bloodmail
+
+@derive(std.Json,Eq)
+struct DraftFile {
+    id:str, filename:str, size:u64, providerAttachmentId:Option<str> = .None,
+    disposition:str="",contentId:Option<str> = .None,mimeType:str=""
+}
+
+@derive(std.Json)
+struct DraftFiles { messageId:str, attachments:Vec<DraftFile> }
+
+fn file_limit(files:Vec<DraftFile>, size:u64) -> str {
+    if files.len()>=10 {return "Attach up to 10 files"}
+    let remaining=15u64*1024*1024
+    for file in files {
+        if file.size>remaining {return "Attachments exceed 15 MiB"}
+        remaining-=file.size
+    }
+    if size>remaining {return "Attachments exceed 15 MiB"}
+    ""
+}
+
+fn accept_files(mut server:Server,mut draft:Draft,data:str,removed:str,added:bool) -> bool {
+    let result=std.json.decode<DraftFiles>(data) ?? return action_failed(mut server,"Refresh attachments to verify changes")
+    if result.messageId.is_empty() {return action_failed(mut server,"Missing draft message")}
+    let seen=Set.new<str>()
+    for file in result.attachments {
+        if file.id.is_empty() || file.id==removed || !seen.insert(file.id.clone()) {
+            return action_failed(mut server,"Check the attachment list")
+        }
+    }
+    if added {
+        let id=std.json.Cursor.new(data).str_or("attachmentId","") ?? ""
+        if !seen.contains(id) {return action_failed(mut server,"Upload not confirmed")}
+    }
+    if draft.forward is .Some(source) {
+        if source.owner!=server.account || !copied_files(source,result.attachments) {
+            draft.files_unconfirmed=true
+            return action_failed(mut server,"Forwarded files do not match the original. Check the draft before sending.")
+        }
+        draft.forward=.None
+    }
+    draft.messageId=move result.messageId
+    draft.attachments=move result.attachments
+    draft.files_unconfirmed=false
+    true
+}
+
+fn refresh_files(mut server:Server,mut draft:Draft) -> bool needs {http.Client} {
+    server.error=""
+    if draft.id.is_empty() {return action_failed(mut server,"Missing draft")}
+    let data=request(mut server,"/api/user/drafts/${url_part(draft.id)}/attachments","GET","")
+    accept_files(mut server,mut draft,data,"",false)
+}
+
+fn remove_file(mut server:Server,mut draft:Draft,id:str) -> bool needs {http.Client} {
+    server.error=""
+    if draft.files_unconfirmed || draft.id.is_empty() || id.is_empty() {return false}
+    let found=for f in draft.attachments {if f.id==id {break true}} else {false}
+    if !found {return false}
+    draft.files_unconfirmed=true
+    let path="/api/user/drafts/${url_part(draft.id)}/attachments/${url_part(id)}"
+    let data=request(mut server,path,"DELETE","{}")
+    accept_files(mut server,mut draft,data,id,false)
+}

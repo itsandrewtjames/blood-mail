@@ -1,0 +1,81 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct MailFolder {id:str,displayName:str,systemType:Option<str>,childFolders:Vec<MailFolder> = []}
+
+@derive(std.Json)
+struct FolderPath { id:str, name:str }
+
+const CUSTOM_FOLDER:u64=9
+
+fn folder_title(s:State)->str {
+    if s.folder<TITLES.len() {return TITLES[s.folder].clone()}
+    for item in s.mail.folders {if item.id==s.custom {return item.name.clone()}}
+    "Folder unavailable"
+}
+
+fn load_folders(mut s:State) needs {http.Client} {
+    let service=s.server.clone()
+    let raw=request(mut service,"/api/user/folders","GET","")
+    let folders=std.json.decode<Vec<MailFolder>>(raw) ?? {s.notice="Could not refresh folders";return}
+    s.mail.folders.clear()
+    add_folders(mut s.mail.folders,folders,"")
+}
+
+fn add_folders(mut choices:Vec<FolderPath>,folders:Vec<MailFolder>,prefix:str) {
+    for folder in folders {
+        let path="$prefix${folder.displayName}"
+        if folder.systemType.is_none() && !folder.id.is_empty() {
+            choices.push(FolderPath {name:path.clone(),id:folder.id.clone()})
+        }
+        add_folders(mut choices,folder.childFolders,"$path / ")
+    }
+}
+
+fn move_picker(mut s:State) {
+    if s.visible.threads.is_empty() || s.folder==3 {return}
+    if s.selected.is_none() && targets_bundle(s) {s.notice="Expand the group to choose conversations";return}
+    s.panel=.Commands(move_menu(s,""))
+}
+
+fn move_menu(s:State,q:str)->Menu {
+    let choices=Vec.new<Choice>()
+    if !s.offline && outlook_labels(s) {
+        for folder in s.mail.folders {
+            choices.push(Choice {title:folder.name.clone(),hint:"Folder",action:.FileInto(folder.id.clone())})
+        }
+    } else if !s.offline {
+        for item in s.labels {
+            choices.push(Choice {title:item.name.clone(),hint:"Label and archive",action:.FileInto(item.id.clone())})
+        }
+    }
+    choices.push(Choice {title:"Archive",action:.Change("archive")})
+    choices.push(Choice {title:"Inbox",action:.Change("unarchive")})
+    filtered_menu(.Filing,q,move choices)
+}
+
+fn filing_ids(mail:Mailbox,ids:Vec<str>)->Vec<str> {
+    let targets=id_set(ids)
+    let result=Vec.new<str>()
+    for m in mail.items {
+        if targets.contains(m.id) && !m.roles.contains("sent") && !m.roles.contains("draft") && !m.removed {
+            result.push(m.id.clone())
+        }
+    }
+    move result
+}
+
+fn in_folder(t:Thread,items:Vec<Message>,id:str)->bool {
+    if id.is_empty() {return false}
+    for i in t.members {if items[i].scope==id {return true}}
+    false
+}
+
+fn show_folder(mut s:State,i:u64) {
+    s.panel=.Mail
+    s.label=.None
+    if !s.detached {s.writing=false}
+    s.folder=i
+    s.search=""
+    filter_mail(mut s)
+}

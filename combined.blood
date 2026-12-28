@@ -1,0 +1,415 @@
+namespace bloodmail
+
+struct ConversationSearch {
+    senders:Vec<str> = [], subjects:Vec<str> = [], previews:Vec<str> = [],
+    filenames:Vec<str> = [], missing:Vec<str> = [], bodies:Vec<str> = [], recipients:Vec<str> = [], copies:Vec<str> = [],
+    labels:Vec<str> = [], categories:Vec<str> = [], sections:Vec<str> = []
+}
+
+struct InboxRow {
+    search:ConversationSearch, source:str, inbox:bool, sent:bool, archived:bool, thread_unread:bool,
+    owner:str, email:str, thread:str, sender:str, subject:str, preview:str,
+    time:u64, unread:bool, count:u64, starred:bool, has_files:bool
+}
+struct MailboxSummary {owner:str,email:str,cached:bool,unread:Option<u64>}
+
+fn combined_summary(inbox:Combined)->str {
+    let labels=Vec.new<str>()
+    for item in inbox.summaries {
+        let status=if item.cached {" · cached"}else{""}
+        if item.unread is .Some(count) {labels.push("${item.email} · $count unread$status")}
+        else {labels.push("${item.email} · unavailable")}
+    }
+    std.text.join(labels,"      ")
+}
+
+struct Combined {
+    pane:Option<Menu> = .None,
+    online:OnlineSearch=.Local,
+    place:str="inbox", problem:str="", rows:Vec<InboxRow> = [], matches:Vec<u64> = [], unread:u64=0, summaries:Vec<MailboxSummary> = []
+}
+
+fn add_inbox(mut inbox:Combined, account:Account, mail:Mailbox, cached:bool, labels:Vec<Label>) {
+    if mail.owner!=account.id {
+        inbox.summaries.push(MailboxSummary {owner:account.id.clone(),email:account.email.clone(),cached,unread:.None})
+        return
+    }
+    let names=Map.new<str,str>()
+    for label in labels {names.insert(label.id.clone(),fold(label.name))}
+    let visible=select_threads(mail.items,"all","",[])
+    inbox.summaries.push(MailboxSummary {owner:account.id.clone(),email:account.email.clone(),cached,unread:.Some(visible.unread)})
+    inbox.unread+=visible.unread
+    add_combined_rows(mut inbox,account,mail,names,visible,"all")
+    // These folders can reuse an ordinary conversation ID but must never share its members.
+    for folder in ["draft","spam","trash"] {
+        let present=for m in mail.items {if !m.removed && m.roles.contains(folder) {break true}}else{false}
+        if present {
+            let special=select_threads(mail.items,folder,"",[])
+            add_combined_rows(mut inbox,account,mail,names,special,folder)
+        }
+    }
+}
+
+fn add_combined_rows(mut inbox:Combined,account:Account,mail:Mailbox,names:Map<str,str>,visible:Projection,source:str) {
+    for thread in visible.threads {
+        let m=mail.items[thread.members[0]]
+        let in_inbox=false
+        let sent=false
+        let archived=false
+        let unread=false
+        let has_files=false
+        let count=thread.members.len()
+        let search=ConversationSearch {
+            senders:Vec.with_capacity<str>(count),subjects:Vec.with_capacity<str>(1),
+            previews:Vec.with_capacity<str>(1),bodies:Vec.with_capacity<str>(count)
+        }
+        for i in thread.members {
+            let member=mail.items[i]
+            if visible_in_folder(member,"inbox") {
+                in_inbox=true
+                if !member.read {unread=true}
+            }
+            if visible_in_folder(member,"sent") {sent=true}
+            if visible_in_folder(member,"archive") {archived=true}
+            search.senders.push(fold(member.sender))
+            if i==thread.members[0] || member.subject!=m.subject {search.subjects.push(fold(member.subject))}
+            if !member.preview.is_empty() && (i==thread.members[0] || member.preview!=m.preview) {
+                search.previews.push(fold(member.preview))
+            }
+            for file in member.files {search.filenames.push(fold(file.filename))}
+            if member.has_files {has_files=true}
+            if !member.text.is_empty() {search.bodies.push(fold(member.text))}else{search.missing.push(member.id.clone())}
+            for recipient in member.to {search.recipients.push(fold(recipient))}
+            for recipient in member.cc {search.copies.push(fold(recipient))}
+            for id in member.labels {
+                search.labels.push(fold(id))
+                if names.lookup(id) is .Some(name) {search.labels.push(name.clone())}
+            }
+            for id in member.categories {
+                search.categories.push(fold(id))
+                if names.lookup(id) is .Some(name) {search.categories.push(name.clone())}
+            }
+            if !member.section.is_empty() {search.sections.push(fold(member.section))}
+        }
+        inbox.rows.push(InboxRow {search:move search,source:source.clone(),
+            inbox:in_inbox,sent,archived,thread_unread:thread.unread,owner:account.id.clone(),email:account.email.clone(),thread:thread.id.clone(),
+            sender:name_of(m),subject:m.subject.clone(),preview:short(m.preview,160),time:m.time,
+            unread,count:thread.members.len(),starred:thread.starred,has_files})
+    }
+}
+
+fn contains_part(values:Vec<str>,query:str)->bool {
+    for value in values {if value.contains(query) {return true}}
+    false
+}
+
+fn combined_place(row:InboxRow,place:str)->bool {
+    if place=="anywhere" {return true}
+    if row.source=="draft" {return place=="drafts"}
+    if row.source!="all" {return place==row.source}
+    match place {
+        "inbox"=>row.inbox
+        "sent"=>row.sent
+        "archive"=>row.archived
+        "starred"=>row.starred
+        "all"=>true
+        _=>false
+    }
+}
+
+fn refresh_combined_read(mut inbox:Combined,mail:Mailbox,target:ReadTarget) {
+    if inbox.rows.is_empty() || mail.owner!=target.owner {return}
+    for i in 0..inbox.rows.len() {
+        let row=inbox.rows[i]
+        if row.owner!=target.owner || row.thread!=target.thread || row.source=="draft" {continue}
+        let thread_unread=false
+        let unread=for m in mail.items {
+            if m.read || m.removed || m.thread!=target.thread || m.roles.contains("draft") || !matches_place(m,row.source) {continue}
+            thread_unread=true
+            if matches_place(m,"inbox") {break true}
+        }else{false}
+        if row.source=="all" && row.unread && !unread {
+            if inbox.unread>0 {inbox.unread-=1}
+            for n in 0..inbox.summaries.len() {
+                if inbox.summaries[n].owner==target.owner && inbox.summaries[n].unread is .Some(count) && count>0 {
+                    inbox.summaries[n].unread=.Some(count-1)
+                }
+            }
+        }
+        inbox.rows[i].unread=unread
+        inbox.rows[i].thread_unread=thread_unread
+    }
+}
+
+fn combined_unread(row:InboxRow,place:str)->bool {
+    if place=="inbox" {row.unread}else{row.thread_unread}
+}
+
+fn matches_inbox_row(row:InboxRow,plan:MailSearch,extra:Vec<u64>)->bool {
+    if !combined_place(row,plan.mailbox) {return false}
+    for index in 0..plan.terms.len() {
+        let term=plan.terms[index]
+        let q=term.value
+        let found=match term.field {
+            "in"=>combined_place(row,q)
+            "account"=>contains_folded(row.email,q)
+            "filename"=>extra.contains(index) || contains_part(row.search.filenames,q)
+            "body"=>extra.contains(index) || contains_part(row.search.bodies,q)
+            "to"=>contains_part(row.search.recipients,q) || contains_part(row.search.copies,q)
+            "cc"=>contains_part(row.search.copies,q)
+            "label"=>row.search.labels.contains(q) || row.search.categories.contains(q)
+            "category"=>row.search.sections.contains(q) || row.search.categories.contains(q) || row.search.categories.contains("category_$q")
+            "from"=>contains_part(row.search.senders,q)
+            "subject"=>contains_part(row.search.subjects,q)
+            "is"=>matches_status(q,!combined_unread(row,plan.mailbox),row.starred)
+            "has"=>row.has_files
+            "before"=>row.time<term.date_ms
+            "after"=>row.time>=term.date_ms
+            _=>contains_part(row.search.senders,q) || contains_part(row.search.subjects,q) ||
+                contains_folded(row.email,q) || contains_part(row.search.previews,q) || contains_folded(row.sender,q) || extra.contains(index) || contains_part(row.search.bodies,q)
+        }
+        if found==term.exclude {return false}
+    }
+    true
+}
+
+fn narrows_combined(previous:str,plan:MailSearch)->bool {
+    if previous.is_empty() {return false}
+    let old=parse_filters(previous,[],true)
+    if !old.problem.is_empty() || old.mailbox!=plan.mailbox || old.terms.len()>plan.terms.len() {return false}
+    for i in 0..old.terms.len() {
+        let term=old.terms[i]
+        let next=plan.terms[i]
+        if term.exclude || next.exclude || term.field!=next.field {return false}
+        match term.field {
+            "any" | "from" | "to" | "cc" | "account" | "subject" | "filename" | "body" => {
+                if !next.value.starts_with(term.value) {return false}
+            }
+            _=>return false
+        }
+    }
+    true
+}
+
+fn combined_menu(mut inbox:Combined,query:str,previous:str="")->Menu {
+    let plan=parse_filters(query,[],true)
+    // Online results may exclude rows that still match the local cache.
+    let narrow=inbox.online is .Local && narrows_combined(previous,plan)
+    inbox.online=.Local
+    inbox.place=plan.mailbox.clone()
+    let candidates=move inbox.matches
+    inbox.matches=[]
+    inbox.problem=plan.problem.clone()
+    if inbox.problem.is_empty() {
+        let count=if narrow {candidates.len()}else{inbox.rows.len()}
+        for position in 0..count {
+            let i=if narrow {candidates[position]}else{position}
+            if matches_inbox_row(inbox.rows[i],plan,[]) {inbox.matches.push(i)}
+        }
+    }
+    Menu {kind:.Combined,query:query.clone()}
+}
+
+struct CombinedSource {account:Account,mail:Mailbox,labels:Vec<Label>}
+
+fn account_server(active:Server,id:str)->Server {
+    Server {store:active.store.clone(),url:active.url.clone(),cookie:active.cookie.clone(),account:id.clone(),graph_origin:active.graph_origin.clone()}
+}
+
+fn combined_sources(s:State)->Vec<CombinedSource> needs {std.sys.Env,std.sys.Fs} {
+    let sources=Vec.new<CombinedSource>()
+    for account in s.accounts {
+        let mail=Mailbox {}
+        let labels=Vec.new<Label>()
+        if account.id==s.server.account {labels=s.labels.clone()}
+        else if load_cache(account_server(s.server,account.id)) is .Some(saved) {
+            mail=move saved.mail
+            labels=move saved.labels
+        }
+        sources.push(CombinedSource {account:account.clone(),mail:move mail,labels:move labels})
+    }
+    move sources
+}
+
+fn combined_snapshot(active:Server,mailbox:Mailbox,move sources:Vec<CombinedSource>,offline:bool)->Combined needs {http.Client} {
+    let inbox=Combined {}
+    for i in 0..sources.len() {
+        let account=sources[i].account
+        if account.id==active.account {
+            add_inbox(mut inbox,account,mailbox,offline,sources[i].labels)
+            continue
+        }
+        // A background refresh must never submit another mailbox's pending edits.
+        if !offline && sources[i].mail.edits.is_empty() {
+            let server=account_server(active,account.id)
+            let candidate=sources[i].mail.clone()
+            if sync_mail(mut server,mut candidate) {
+                add_inbox(mut inbox,account,candidate,false,sources[i].labels)
+                continue
+            }
+        }
+        add_inbox(mut inbox,account,sources[i].mail,true,sources[i].labels)
+    }
+    inbox.rows.sort_by {a,b=>b.time.cmp(a.time)}
+    move inbox
+}
+
+fn show_combined(mut s:State) needs {http.Client,std.sys.Env,std.sys.Fs} {
+    let inbox=combined_snapshot(s.server,s.mail,combined_sources(s),s.offline)
+    s.panel=.Commands(combined_menu(mut inbox,""))
+    s.combined=move inbox
+}
+
+fn toggle_combined_layout(mut s:State) {
+    if s.combined.pane is .Some(menu) {
+        s.panel=.Commands(menu.clone())
+        s.combined.pane=.None
+    }else if s.panel is .Commands(menu) && menu.kind is .Combined {
+        if s.combined.online is .Queued(_) || s.combined.online is .Waiting(_,_) {return}
+        s.combined.pane=.Some(menu.clone())
+        s.panel=.Mail
+        s.selected=.None
+        clear_selection(mut s)
+    }
+    s.layout.reveal=true
+}
+
+fn open_combined(mut s:State,index:u64) needs {http.Client,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if index>=s.combined.matches.len() {return}
+    let row=s.combined.rows[s.combined.matches[index]]
+    let owner=row.owner.clone()
+    let id=row.thread.clone()
+    let place=if s.combined.place=="anywhere" {row.source.clone()}else if s.combined.place=="drafts" {"draft"}else{s.combined.place.clone()}
+    let folder=for i in 0..FOLDERS.len() {if FOLDERS[i]==place {break i}}else{return}
+    let query=if s.combined.pane is .Some(menu) {menu.query.clone()}
+        else if s.panel is .Commands(menu) {menu.query.clone()}else{""}
+    let remote=if s.combined.online is .Complete(hits) {
+        hits.lookup(s.combined.matches[index]) ?? ThreadHits {}
+    }else{ThreadHits {}}
+    let snapshot=move s.combined
+    s.combined=Combined {}
+    switch_account(mut s,owner)
+    if snapshot.pane is .Some(menu) && !s.writing && s.minimized.is_none() {
+        let next=menu.clone()
+        if s.server.account==owner {next.index=index}
+        snapshot.pane=.Some(move next)
+        s.combined=move snapshot
+        s.layout.reveal=true
+    }
+    if s.server.account!=owner {return}
+    if s.writing || s.minimized.is_some() {s.notice="Save or discard this draft first";return}
+    if folder==0 {
+        let inbox=select_threads(s.mail.items,"inbox","",[])
+        for t in inbox.threads {
+            if t.id!=id {continue}
+            for k in 0..s.splits.len() {
+                if in_split(t,s.mail,s.splits,k,s.now) {s.split=k;break}
+            }
+            break
+        }
+    }
+    show_folder(mut s,folder)
+    if folder==0 {reveal_group(mut s,id)}
+    for i in 0..s.visible.threads.len() {
+        if s.visible.threads[i].id!=id {continue}
+        open_thread(mut s,i,true)
+        if s.selected==.Some(i) && !query.is_empty() {
+            focus_search_match(mut s,i,parse_filters(query,[],true),true,remote)
+        }
+        return
+    }
+    s.notice="Conversation is no longer in this folder"
+}
+
+fn combined_page_size(window:f32)->u64 {
+    std.num.max(1u64,std.num.max(1.0,window-220.0).to_u64()/57)
+}
+
+fn combined_jump(menu:Menu,total:u64,kind:ListJump,window:f32,pane:bool)->Menu {
+    let next=menu.clone()
+    if total==0 {next.index=0;return move next}
+    let current=std.num.min(total-1,menu.index)
+    let page=if pane {pane_index(pane_height(window),total)}else{combined_page_size(window)}
+    next.index=match kind {
+        .First=>0u64
+        .Last=>total-1
+        .PageDown | .PageUp=>page_target(current,total,page,kind is .PageDown)
+    }
+    move next
+}
+
+fn draw_combined(s:State,menu:Menu,colors:Palette,mut v:ui.View<Msg>) {
+    let inbox=s.combined
+    let muted=font(mut v,colors.secondary,13.0,false)
+    let strong=font(mut v,colors.text,15.0,true)
+    let blue=font(mut v,colors.accent,13.0,true)
+    let normal=font(mut v,colors.text,14.0,false)
+    let selected=surface(mut v,colors.highlighted,8.0)
+    let hover=v.style(ui.Style {hover_bg:.Some(color(colors.hover)),radius:8.0})
+    let shell=v.style(ui.Style {bg:.Some(color(colors.background)),border:.Some(color(colors.border)),border_w:1.0,radius:14.0,clip_children:true})
+    let field=v.style(ui.Style {bg:.Some(color(colors.card)),color:.Some(color(colors.text)),font:ui.Font.sized(16.0,0u8),pad:ui.Insets.xy(12.0,5.0)})
+    let width=std.num.min(900.0,v.width()-36.0)
+    let total=inbox.matches.len()
+    let window=v.height()
+    let count=std.num.min(total,combined_page_size(window))
+    let start=if menu.index>=count && count>0 {menu.index+1-count}else{0u64}
+    v.row("commands",ui.Box {w:.Fill,h:.Fill,align:.Start,justify:.Center,pad:ui.Insets.xy(0.0,36.0),style:v.style(ui.Style {overlay:true,bg:.Some(ui.Color.from_rgb(0x08090c,0.52))})}) {mut v =>
+        v.col("menu",ui.Box {w:.Fixed(width),h:.Hug,pad:ui.Insets.all(14.0),gap:3.0,style:shell}) {mut v =>
+            v.row("heading",ui.Box {h:.Fixed(28.0),align:.Center,gap:10.0}) {mut v =>
+                symbol(mut v,"icon","tray.2",colors.accent)
+                v.text("title",if inbox.place=="inbox" {"Combined inbox"}else{"Combined search"},strong)
+                v.space()
+                if !(inbox.online is .Waiting(_,_) || inbox.online is .Queued(_)) {
+                    if pane_width(pane_space(s,v.width()),s.pane.width)>0.0 {
+                        chip(mut v,colors,"layout","Split view",.CombinedLayout)
+                    }
+                    chip(mut v,colors,"advanced","Advanced   ⌘ ⇧ F",.Advanced(.Open))
+                }
+                v.text("total","${inbox.unread} unread in inbox",blue)
+            }
+            v.text_box("accounts",combined_summary(inbox),.Fill,.Fixed(22.0),muted)
+            v.field("query","Search combined inbox   ·   in:all   account:   from:   subject:   is:unread",menu.query,ui.FieldSpec {h:.Fixed(40.0),style:field},command_text)
+            v.on_key(.Char(102),ui.Mods {cmd:true,shift:true},.Advanced(.Open))
+            v.on_key(.Up,ui.Mods {},.CommandStep(false))
+            v.on_key(.Down,ui.Mods {},.CommandStep(true))
+            v.on_key(.PageUp,ui.Mods {},.Jump(.PageUp,false,window))
+            v.on_key(.PageDown,ui.Mods {},.Jump(.PageDown,false,window))
+            v.on_key(.Up,ui.Mods {cmd:true},.Jump(.First,false,window))
+            v.on_key(.Down,ui.Mods {cmd:true},.Jump(.Last,false,window))
+            v.on_key(.Enter,ui.Mods {},.RunChoice(menu.index))
+            v.on_key(.Enter,ui.Mods {cmd:true},.SearchBodies)
+            v.on_key(.Escape,ui.Mods {},.Back)
+            if total==0 {v.text("empty",if inbox.problem.is_empty() {"No matching conversations"}else{inbox.problem.clone()},muted)}
+            for i in start..start+count {
+                let row=inbox.rows[inbox.matches[i]]
+                v.row("choice$i",ui.Box {align:.Center,h:.Fixed(54.0),gap:8.0,pad:ui.Insets.xy(10.0,0.0),style:if i==menu.index {selected}else{hover}}) {mut v =>
+                    v.on_click(.RunChoice(i))
+                    v.text_box("dot",if combined_unread(row,inbox.place) {"●"}else{""},.Fixed(12.0),.Hug,blue)
+                    v.col("who",ui.Box {w:.Fixed(200.0),gap:4.0}) {mut v =>
+                        v.text_box("sender",row.sender,.Fill,.Fixed(18.0),if combined_unread(row,inbox.place) {strong}else{normal})
+                        v.text_box("account",if inbox.place=="anywhere" && row.source!="all" {"${row.source} · ${row.email}"}else{row.email.clone()},.Fill,.Fixed(16.0),muted)
+                    }
+                    v.col("mail",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                        v.text_box("subject",row.subject,.Fill,.Fixed(18.0),if combined_unread(row,inbox.place) {strong}else{normal})
+                        v.text_box("preview",row.preview,.Fill,.Fixed(16.0),muted)
+                    }
+                    if row.count>1 {v.text("size","${row.count}",blue)}
+                    v.text("date",mail_date(s.zone,row.time,"%b %d"),muted)
+                }
+            }
+            v.row("footer",ui.Box {h:.Fixed(34.0),align:.Center,gap:8.0}) {mut v =>
+                v.text("keys","↑ ↓  Navigate      ↵  Open in account      Esc  Close",muted)
+                v.space()
+                if !s.offline && !menu.query.is_empty() && inbox.problem.is_empty() {
+                    match inbox.online {
+                        .Local=>chip(mut v,colors,"fetch","Search online   ⌘↵",.SearchBodies)
+                        .Retry=>chip(mut v,colors,"retry","Online search failed · Retry   ⌘↵",.SearchBodies)
+                        .Waiting(_,_) | .Queued(_)=>v.text("busy","Searching online…",blue)
+                        .Complete(_)=>v.text("complete","Search complete",muted)
+                    }
+                }
+                v.text("count",if total==0 {"0 results"}else{"${menu.index+1} of $total"},muted)
+            }
+        }
+    }
+}

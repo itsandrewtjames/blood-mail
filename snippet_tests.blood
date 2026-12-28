@@ -1,0 +1,49 @@
+namespace bloodmail
+
+test "snippet expansion uses only the first recipient and leaves unknown variables intact" {
+    let tokens="{FIRST_NAME} / {name} / {email} / {missing}"
+    assert expand_snippet(tokens,"Mira Chen <mira@example.org>, Theo <theo@example.org>")=="Mira / Mira Chen / mira@example.org / {missing}"
+    assert expand_snippet(tokens,"mira@example.org")=="mira / {name} / mira@example.org / {missing}"
+    assert expand_snippet(tokens,"")==tokens
+    assert expand_snippet("{name}",r#""Chen, Mira" <mira@example.org>, other@example.org"#)=="Chen, Mira"
+}
+
+test "snippet options rank shortcuts and exclude other accounts" {
+    let s=State {server:Server {account:"a"},offline:true}
+    s.mail.owner="a"
+    s.mail.identity.owner="a"
+    s.mail.identity.snippets=[Snippet {shortcut:"a",content:"review"},Snippet {shortcut:"reviews",content:"some"},Snippet {shortcut:"review",content:"exact"}]
+    let menu=snippet_menu(s,"ReView")
+    assert menu.choices.len()==3 && menu.choices[0].title=="/review" && menu.choices[1].title=="/reviews"
+    s.mail.identity.owner="b"
+    assert snippet_menu(s,"").choices.is_empty()
+}
+
+test "slash picker skips URL paths and inline fractions" {
+    let s=State {server:Server {},writing:true}
+    for value in ["https:/","example.com/","1/","a/"] {
+        s.lines=[ui.TextField {value:value.clone(),selection:ui.FieldSelection {anchor:value.len(),caret:value.len()}}]
+        assert slash_position(s).is_none()
+    }
+}
+
+test "saving a shortcut removes only the trigger and a late result cannot overwrite a new draft or another account" {
+    let s=State {server:Server {account:"a"},writing:true,draft:Draft {body:"Hi {name} /"}}
+    s.mail.owner="a"
+    s.mail.identity.owner="a"
+    load_editor(mut s)
+    let n=s.draft.body.len()
+    s.lines[0].select(n,n)
+    let item=Snippet {shortcut:"hello",content:"Hi {name}"}
+    apply_snippet(mut s,.Save(item.clone()))
+    assert s.draft.body=="Hi {name}" && s.snippet_save is .Queued(_,_)
+    s.snippet_save=.Saving("a")
+    s.draft.body="Later edit"
+    assert finish_snippet(mut s,"a",.Saved(item.clone()))
+    assert s.draft.body=="Later edit" && s.mail.identity.snippets.len()==1
+    s.snippet_save=.Saving("a")
+    s.server.account="b"
+    s.mail=Mailbox {owner:"b",identity:IdentityBook {owner:"b"}}
+    assert !finish_snippet(mut s,"a",.Saved(item.clone()))
+    assert s.mail.identity.snippets.is_empty() && s.snippet_save is .Idle
+}

@@ -1,0 +1,51 @@
+namespace bloodmail
+
+test "file mentions use whole words across supported languages" {
+    for line in ["I've ATTACHED it.", "adjunta", "Anbei die Rechnung.", "ci-joint", "Votre pièce jointe", "Files: attachments", "Bijgevoegd.", "Allegato", "angehängt"] {
+        assert mentions_file(line)
+    }
+    for line in ["reattachment", "unattached", "attached_file", "ci-jointure joint", "plain message"] {
+        assert !mentions_file(line)
+    }
+}
+
+test "placeholder is the first nonempty bracket pair on one line within the character limit" {
+    assert unfilled("[] [first\nsecond] [annual price] [next]")=="[annual price]"
+    assert unfilled("hello [[名字]]")=="[名字]"
+    let long=""
+    for i in 0..60 {long.push("é")}
+    assert unfilled("[$long]")=="[$long]"
+    assert unfilled("[${long}é]")==""
+}
+
+test "review ignores the signature and forwarded text and keeps the selected delivery" {
+    let s=State {server:Server {},writing:true,draft:Draft {to:"a@example.com",body:"Hi\n---------- Forwarded message ----------\nFrom: a\nattached [old]",signature_html:"[signature] attached"}}
+    assert !review_delivery(mut s,.Now)
+    s.draft.body="Attached is the quote for [company name]."
+    assert review_delivery(mut s,.Later(123,.Some(456)))
+    let .SendReview(r)=s.panel else {assert false;return}
+    assert r.missing && r.placeholder=="[company name]"
+    let .Later(at,reminder)=r.delivery else {assert false;return}
+    assert at==123 && reminder==.Some(456u64)
+    s.draft.attachments.push(DraftFile {id:"file",filename:"quote.txt",size:5})
+    assert review_delivery(mut s,.Now)
+    let .SendReview(again)=s.panel else {assert false;return}
+    assert !again.missing && again.placeholder=="[company name]"
+    s.draft.body="Attached is the quote."
+    assert !review_delivery(mut s,.Now)
+}
+
+test "a rejected attachment requires review even with an existing file and no mention" {
+    let d=Draft {to:"team@example.com",body:"Ready",attachment_failed:true,
+        attachments:[DraftFile {id:"one",filename:"first.txt",size:10}]}
+    let restored=std.json.Cursor.new(std.json.encode(d)).decode<Draft>() ?? Draft {}
+    let s=State {server:Server {},writing:true,draft:move restored}
+    assert review_delivery(mut s,.Now)
+    let .SendReview(r)=s.panel else {assert false;return}
+    assert r.failed && !r.missing
+    assert review_delivery(mut s,.Later(123,.Some(456)))
+    let .SendReview(later)=s.panel else {assert false;return}
+    assert later.failed && later.delivery is .Later(_,_)
+    s.draft.attachment_failed=false
+    assert !review_delivery(mut s,.Now)
+}

@@ -1,0 +1,18 @@
+namespace bloodmail
+
+test "mailbox navigation preserves detached reply identity while its save is pending" {
+    let s=saved_state()
+    s.writing=true
+    s.detached=true
+    s.draft=Draft {body:"Keep me",replyId:.Some("m1"),threadId:.Some("t1"),session:"original",sync:.Saving(12)}
+    filter_mail(mut s)
+    open_thread(mut s,1,true)
+    assert s.selected==.Some(1) && s.writing && s.minimized.is_none()
+    dismiss_view(mut s)
+    assert s.selected.is_none() && s.writing
+    show_folder(mut s,0)
+    assert s.writing && s.minimized.is_none() && s.draft.body=="Keep me"
+    assert s.draft.replyId==.Some("m1") && s.draft.threadId==.Some("t1")
+    assert accept_save(mut s.draft,s.server.account,SaveResult {account:s.server.account.clone(),session:"original",token:12,ok:true,id:"saved",message:"m",revision:"version"})
+    assert s.draft.id=="saved" && s.draft.sync is .Saved
+}

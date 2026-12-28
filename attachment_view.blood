@@ -1,0 +1,150 @@
+namespace bloodmail
+
+struct PreviewFile { message:str, part:FilePart }
+struct FilePreview { files:Vec<PreviewFile>, index:u64, data:Vec<u8>, content:FileContent }
+enum FileContent { Raster, Image(ui.ImageId,u32,u32), Text(u64), Table(Vec<Vec<str>>,u64,bool), Unsupported, Failed }
+
+fn safe_file_name(input:str)->str {
+    let name=input.replace("/","_").replace("\\","_").replace(":","_").replace("\r"," ").replace("\n"," ").trim()
+    if name.is_empty() || name.starts_with(".") {return "Attachment"}
+    short(name,220)
+}
+
+fn table_preview(bytes:[u8],tabs:bool)->FileContent fails {csv.Error} {
+    let opts=if tabs {csv.Options.tsv()}else{csv.Options.rfc4180()}
+    opts.max_fields_per_row=512
+    opts.max_field_bytes=65536
+    let cursor=csv.Cursor.new(csv.bom_len(bytes),1)
+    let rec=csv.OwnedRecord.new()
+    let rows=Vec.new<Vec<str>>()
+    let width=0u64
+    let limited=false
+    while cursor.next_record(bytes,opts,mut rec)? is .Some(row) {
+        if rows.len()>=101 {limited=true;break}
+        let cells=Vec.new<str>()
+        let count=std.num.min(8u64,row.fields)
+        width=std.num.max(width,count)
+        if count<row.fields {limited=true}
+        for i in 0..count {
+            let field=std.text.from_utf8_lossy(rec.field(i))
+            if field.len()>160 {limited=true}
+            cells.push(short(field,160))
+        }
+        rows.push(move cells)
+    }
+    if rows.is_empty() || width==0 {return .Unsupported}
+    .Table(move rows,width,limited)
+}
+
+fn file_content(filename:str,data:Vec<u8>)->FileContent {
+    let name=fold(filename)
+    for ext in [".png",".jpg",".jpeg",".webp",".gif"] {
+        if name.ends_with(ext) {return .Raster}
+    }
+    if name.ends_with(".csv") || name.ends_with(".tsv") {
+        return table_preview(data,name.ends_with(".tsv")) ?? .Unsupported
+    }
+    for ext in [".txt",".log",".md",".json",".xml",".html",".ics",".eml"] {
+        if name.ends_with(ext) {return .Text(0)}
+    }
+    .Unsupported
+}
+
+fn preview_file(mut s:State,move files:Vec<PreviewFile>,index:u64) needs {http.Client} {
+    if index>=files.len() {return}
+    let f=files[index]
+    let data=if sample_active(s) {sample_bytes(f.part)}else{download_attachment(mut s.server,f.message,f.part.attachmentId)}
+    let content=if s.server.error.is_empty() {file_content(f.part.filename,data)}else{FileContent.Failed}
+    s.server.error=""
+    s.panel=.File(FilePreview {files:move files,index,data:move data,content:move content})
+}
+
+fn preview_texture(panel:Panel)->ui.ImageId {
+    if panel is .File(file) {
+        if file.content is .Image(id,_,_) {return id}
+    }
+    ui.ImageId.none()
+}
+
+fn raster_texture(data:[u8],mut window:ui.Window)->FileContent needs {ui.WindowHost} {
+    let img=image.decode(data,image.Caps {max_pixels:12000000,max_chunks:16384}) ?? return .Unsupported
+    let id=window.upload_image(img.pixels,img.w.to_u64(),img.h.to_u64())
+    if id.is_none() {return .Unsupported}
+    .Image(id,img.w,img.h)
+}
+
+fn prepare_preview(mut panel:Panel,mut window:ui.Window) needs {ui.WindowHost} {
+    let .File(current)=panel else {return}
+    if !(current.content is .Raster) {return}
+    let .File(file)=std.mem.replace(mut panel,.Mail) else {return}
+    file.content=raster_texture(file.data,mut window)
+    panel=.File(move file)
+}
+
+fn file_view(s:State,file:FilePreview,mut v:ui.View<Msg>,colors:Palette) {
+    let part=file.files[file.index].part
+    let muted=font(mut v,colors.secondary,13.0,false)
+    let reg=font(mut v,colors.text,14.0,false)
+    let bold=font(mut v,colors.text,14.0,true)
+    let name=safe_file_name(part.filename)
+    v.row("title",ui.Box {gap:12.0,align:.Center}) {mut v =>
+        v.text_box("file",name,.Fill,.Hug,font(mut v,colors.text,20.0,true))
+        if !(file.content is .Failed) {chip(mut v,colors,"save","Download   ⌘ S",.SaveFile)}
+    }
+    v.row("controls",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        if file.files.len()>1 {
+            if file.index>0 {chip(mut v,colors,"prev","Previous   K",.PreviewAt(file.index-1))}
+            v.text("count","${file.index+1} of ${file.files.len()}",muted)
+            if file.index+1<file.files.len() {chip(mut v,colors,"next","Next   J",.PreviewAt(file.index+1))}
+        }
+        if !(file.content is .Failed) {v.text("bytes","${file.data.len()} bytes",muted)}
+    }
+    match file.content {
+        .Raster => {}
+        .Failed => {
+            v.text("fail","Could not download this attachment.",reg)
+            chip(mut v,colors,"retry","Try again",.PreviewAt(file.index))
+        }
+        .Unsupported => v.text_box("no","Preview unavailable. Download this file to open it in another app.",.Fill,.Hug,muted)
+        .Image(id,w,h) => {
+            let width=std.num.max(64.0,v.width()-rail_width(s)-88.0)
+            let height=std.num.max(64.0,v.height()-220.0)
+            let scale=std.num.min(1.0,std.num.min(width/w.to_f32(),height/h.to_f32()))
+            v.row("canvas",ui.Box {w:.Fill,justify:.Center,pad:ui.Insets.all(12.0),style:surface(mut v,colors.card,9.0)}) {mut v =>
+                v.image("preview",ui.Size {w:w.to_f32()*scale,h:h.to_f32()*scale},id)
+            }
+            v.text("dimensions","$w × $h",muted)
+        }
+        .Text(page) => {
+            let pages=(file.data.len()+SOURCE_PAGE-1)/SOURCE_PAGE
+            if pages>1 {
+                v.row("pages",ui.Box {gap:12.0,align:.Center}) {mut v =>
+                    if page>0 {chip(mut v,colors,"up","Previous page",.FilePage(false))}
+                    v.text("position","Page ${page+1} of $pages",muted)
+                    if page+1<pages {chip(mut v,colors,"down","Next page",.FilePage(true))}
+                }
+            }
+            v.text_box("text",source_text(file.data,page),.Fill,.Hug,reg)
+        }
+        .Table(rows,width,limited) => {
+            if limited {v.text_box("limit","Preview limited to 100 data rows, 8 columns and 160 bytes per cell.",.Fill,.Hug,muted)}
+            v.col("table",ui.Box {w:.Fill,gap:1.0}) {mut v =>
+                for i in 0..rows.len() {
+                    v.row("row$i",ui.Box {w:.Fill,gap:8.0,pad:ui.Insets.all(12.0),style:surface(mut v,if i==0 {colors.divider}else{colors.card},3.0)}) {mut v =>
+                        for j in 0..width {
+                            let cell=if j<rows[i].len() {rows[i][j].clone()}else{""}
+                            v.text_box("cell$j",cell,.Fill,.Hug,if i==0 {bold}else{reg})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_attachment(t:Thread,items:Vec<Message>)->bool {
+    for i in t.members {
+        if items[i].has_files || !items[i].files.is_empty() {return true}
+    }
+    false
+}

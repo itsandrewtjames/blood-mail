@@ -1,0 +1,113 @@
+namespace bloodmail
+
+test "sent mail replies preserve visible recipients and never copy blind recipients" {
+    let m=Message {id:"m",thread:"t",sender:"Studio <STUDIO@example.com>",roles:["sent"],subject:"",preview:"",read:true,starred:false,time:0,
+        to:["Mira <mira@example.com>","studio@example.com","Lee@example.com"],cc:["MIRA@example.com","proofs@example.com"],bcc:["private@example.com"]}
+    let (to,cc)=reply_as(m,"studio@example.com",true,[])
+    assert to=="mira@example.com, Lee@example.com"
+    assert cc=="proofs@example.com"
+    let (direct,copy)=reply_as(m,"studio@example.com",false,[])
+    assert direct==to && copy.is_empty()
+    let book=contact_book(Mailbox {owner:"studio",items:[m.clone()]},[Account {id:"studio",email:"studio@example.com"}])
+    assert contact_menu(book,Draft {to:"private"},.To).is_none()
+}
+
+test "reply all excludes sender duplicates and own mailbox regardless of address case" {
+    let m=Message {id:"m",thread:"t",sender:"Sam <sam@example.com>",roles:["inbox"],subject:"",preview:"",read:true,starred:false,time:0,
+        to:["Self <me@example.com>","lee@example.com"],cc:["SAM@example.com","Lee@example.com","ME@example.com"],bcc:["blind@example.com"]}
+    let (to,cc)=reply_as(m,"me@example.com",true,[])
+    assert to=="sam@example.com" && cc=="Lee@example.com"
+}
+
+test "message details follow the selected message and expand collapsed cards" {
+    let m=Message {id:"m",thread:"t",sender:"sam@example.com",roles:["inbox"],subject:"",preview:"",read:true,starred:false,time:0}
+    let s=State {server:Server {},mail:Mailbox {items:[Message {id:"new",..m.clone()},m.clone()]},selected:.Some(0),folded:["m"]}
+    s.visible.threads.push(Thread {id:"t",members:[0,1],unread:false,starred:false})
+    toggle_headers(mut s,0)
+    assert s.headers=="m" && s.folded.is_empty()
+    toggle_headers(mut s,1)
+    assert s.headers=="new" && s.focus==1
+    toggle_headers(mut s,1)
+    assert s.headers.is_empty()
+}
+
+test "message export strips path components and leaves MIME content inert" {
+    assert original_name("../outside")=="Message.eml"
+    assert original_name("Guide/v1: notes")=="Guide_v1_ notes.eml"
+    let data=std.bytes.of_str("<b>hello</b>\r\n")
+    assert source_text(data,0)=="<b>hello</b>\n"
+}
+
+test "source pages preserve a Unicode character across the byte limit" {
+    let data=Vec.new<u8>()
+    for _ in 0..4095 {data.push(65)}
+    for b in std.bytes.of_str("é!") {data.push(b)}
+    assert source_text(data,0).len()==4095
+    assert source_text(data,1)=="é!"
+}
+
+test "reply and reply all follow keyboard focus without leaking newer recipients" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        for all in [false,true] {
+            let s=State {server:action_server(),mail:split_fixture(),accounts:[Account {id:"a",email:"me@example.org"}]}
+            s.mail.owner="a"
+            s.mail.items[0].time=2
+            s.mail.items[0].cc=["private@example.org"]
+            s.mail.items[1].bcc=["hidden@example.org"]
+            filter_mail(mut s)
+            let index=for i in 0..s.visible.threads.len() {if s.visible.threads[i].id=="thread1" {break i}}else{99u64}
+            open_thread(mut s,index)
+            update(mut s,.Up)
+            if all {update(mut s,.ReplyAll)} else {update(mut s,.Reply)}
+            assert s.writing && s.draft.replyId==.Some("m2")
+            assert s.draft.to=="alex@other.org" && s.draft.bcc.is_empty()
+            if all {assert s.draft.cc=="anna@example.org"} else {assert s.draft.cc.is_empty()}
+        }
+    }
+}
+
+test "reply-to replaces the incoming sender and preserves distinct visible copies" {
+    let m=split_fixture().items[0]
+    m.reply_to=["Desk <desk@example.com>","DESK@example.com","second@example.com"]
+    m.to=["me@example.org","alias@example.org","dana@example.com"]
+    m.cc=["desk@example.com","copy@example.com"]
+    m.bcc=["blind@example.com"]
+    let aliases:Vec<Sender> = [Sender {email:"alias@example.org"}]
+    let (to,cc)=reply_as(m,"me@example.org",true,aliases)
+    assert to=="desk@example.com, second@example.com" && cc=="copy@example.com"
+    let (direct,only)=reply_as(m,"me@example.org",false,aliases)
+    assert direct==to && only.is_empty()
+    m.sender="me@example.org"
+    let (sent,_)=reply_as(m,"me@example.org",false,aliases)
+    assert sent=="dana@example.com"
+}
+
+test "the newest and unread messages open while older read mail starts folded" {
+    let s=State {server:Server {},mail:split_fixture()}
+    s.visible.threads=[Thread {id:"conversation",members:[0,1,2],unread:true,starred:false}]
+    open_thread(mut s,0)
+    assert s.focus==2 && s.folded.len()==1 && s.folded[0]=="m3"
+    fold_history(mut s,0,false)
+    assert s.folded.len()==2 && !s.folded.contains("m1")
+    s.visible.threads[0].drafts=[3]
+    open_thread(mut s,0)
+    assert s.folded.is_empty()
+}
+
+test "selected lines round trip as quoted text and leave the reply outside the quote" {
+    let d=Draft {}
+    assert quote_passage(mut d,"  Résumé & notes\n<review> 二 ")==2
+    d.body.push("Answer below")
+    assert styled_html(d)=="<blockquote><div>Résumé &amp; notes</div><div>&lt;review&gt; 二</div></blockquote><div>Answer below</div>"
+}
+
+test "search opens the newest full match even when a newer reply matches only one term" {
+    let s=State {server:Server {},mail:split_fixture(),offline:true,search:"subject:invoice from:alex"}
+    s.mail.items[1].read=true
+    s.visible=search_local(s.mail,s.search,[])
+    open_thread(mut s,0,true)
+    assert focused_message_index(s)==.Some(1) && !s.folded.contains("m2")
+    s.search="subject:invoice"
+    open_thread(mut s,0,true)
+    assert focused_message_index(s)==.Some(0) && s.folded.contains("m2")
+}

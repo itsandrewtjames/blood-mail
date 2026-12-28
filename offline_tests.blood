@@ -1,0 +1,184 @@
+namespace bloodmail
+
+fn saved_state() -> State {
+    State {server:delta_server(),mail:delta_fixture(),accounts:[Account {id:"a",email:"a@example.com"}],offline:true,cached:true}
+}
+
+test "offline undo after restart preserves earlier actions and untouched messages" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        queue_edit(mut s,["m2"],"read")
+        queue_edit(mut s,["m1","m2"],"archive")
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        assert saved.mail.edits.len()==2
+        assert !saved.mail.items[0].roles.contains("inbox")
+        s.mail=move saved.mail
+        undo_local(mut s)
+        assert s.mail.items[1].roles.contains("inbox")
+        assert s.mail.items[1].read
+        undo_local(mut s)
+        assert s.mail.items[0].read && !s.mail.items[1].read
+        assert s.mail.edits.is_empty()
+        queue_edit(mut s,["m1"],"trash")
+        assert s.mail.edits.is_empty()
+        s.server.account="b"
+        queue_edit(mut s,["m1"],"archive")
+        assert s.mail.edits.is_empty()
+    }
+}
+
+test "a lost write response blocks the next operation and permits inspection only across restarts" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        queue_edit(mut s,["m2"],"star")
+        queue_edit(mut s,["m2"],"read")
+        assert http.ClientStubCtrl.request_count()==0
+        http.ClientStubCtrl.on(.Put,.Prefix("/api/mail/v1/accounts/a/operations/"),503,"{}")
+        assert !settle_head(mut s)
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        s.mail=move saved.mail
+        assert s.mail.edits.len()==2 && s.mail.edits[0].submitted.is_some()
+        assert s.mail.edits[1].submitted.is_none()
+        undo_local(mut s)
+        undo_local(mut s)
+        assert s.mail.edits.len()==1 && !s.mail.items[1].read
+        s.server.error=""
+        http.ClientStubCtrl.on(.Post,.Prefix("/api/mail/v1/accounts/a/operations/"),200,r#"{"status":"confirmed","targets":[{"outcome":"applied"}]}"#)
+        assert settle_head(mut s)
+        assert s.mail.edits.is_empty()
+        assert http.ClientStubCtrl.request_count()==2
+        let .Some(done)=load_cache(s.server) else {assert false;return}
+        assert done.mail.edits.is_empty() && done.mail.items[1].starred
+    }
+}
+
+test "revocation prevents replay and preserves queued local changes for the original account" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        queue_edit(mut s,["m1"],"archive")
+        http.ClientStubCtrl.on_get("/api/user/email-accounts",401,"{}")
+        reconnect(mut s)
+        assert s.offline && s.server.error.contains("401")
+        assert http.ClientStubCtrl.request_count()==1
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        assert saved.mail.owner=="a" && saved.mail.edits[0].submitted.is_none()
+        assert !saved.mail.items[0].roles.contains("inbox")
+    }
+}
+
+test "a partial acknowledgement never advances a later conflicting change" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        queue_edit(mut s,["m2","m3"],"star")
+        queue_edit(mut s,["m2"],"unstar")
+        let partial=r#"{"status":"confirmed","targets":[{"outcome":"applied"}]}"#
+        http.ClientStubCtrl.on(.Put,.Prefix("/api/mail/v1/accounts/a/operations/"),200,partial)
+        assert !settle_head(mut s)
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        assert saved.mail.edits.len()==2
+        assert saved.mail.edits[0].submitted.is_some() && saved.mail.edits[1].submitted.is_none()
+        assert !saved.mail.items[1].starred && saved.mail.items[2].starred
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "an unlinked account never falls through to a different connected mailbox" {
+    provide {http.Client.Stub(.empty())} {
+        let s=saved_state()
+        http.ClientStubCtrl.on_get("/api/user/email-accounts",200,r#"{"emailAccounts":[{"id":"b","email":"b@example.com"}]}"#)
+        refresh(mut s)
+        assert s.server.error=="Reconnect the saved account"
+        assert s.server.account=="a" && s.accounts[0].id=="a" && s.mail.owner=="a"
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "online archive is durable before dispatch and confirmation never retargets the moved cursor" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        s.offline=false
+        queue_edit(mut s,["m1"],"archive",true)
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        assert saved.mail.edits.len()==1 && saved.mail.edits[0].submitted.is_some()
+        assert !saved.mail.items[0].roles.contains("inbox")
+        let id=saved.mail.edits[0].id
+        let active=ActiveEdit {owner:"a",id:id.clone(),anchor:ListAnchor {current:"old"}}
+        let ok=r#"{"status":"confirmed","targets":[{"outcome":"applied"}]}"#
+        s.cursor=1
+        assert !finish_edit(mut s,active,EditReply {owner:"a",id:"other",data:ok.clone()},100)
+        assert !finish_edit(mut s,active,EditReply {owner:"b",id:id.clone(),data:ok.clone()},100)
+        assert !s.mail.edits.is_empty() && s.undo.is_none()
+        assert finish_edit(mut s,active,EditReply {owner:"a",id:id.clone(),data:ok.clone()},200)
+        assert s.cursor==1 && s.mail.edits.is_empty()
+        let .Some(reversal)=s.undo else {assert false;return}
+        assert reversal.expires==15200 && reversal.anchor.current=="old"
+        let .Metadata(ids,action)=reversal.action else {assert false;return}
+        assert ids==["m1"] && action=="unarchive"
+        let .Some(done)=load_cache(s.server) else {assert false;return}
+        assert done.mail.edits.is_empty() && !done.mail.items[0].roles.contains("inbox")
+    }
+}
+
+test "an uncertain live edit survives restart and performs inspection instead of a second write" {
+    provide {http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        s.offline=false
+        queue_edit(mut s,["m1"],"archive",true)
+        let id=s.mail.edits[0].id.clone()
+        let active=ActiveEdit {owner:"a",id:id.clone(),anchor:ListAnchor {}}
+        assert finish_edit(mut s,active,EditReply {owner:"a",id:id.clone(),data:""},100)
+        assert s.offline && s.undo.is_none()
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        s=saved_state()
+        s.mail=move saved.mail
+        assert s.mail.edits[0].id==id && s.mail.edits[0].submitted.is_some()
+        http.ClientStubCtrl.on(.Post,.Prefix("/api/mail/v1/accounts/a/operations/"),200,r#"{"status":"confirmed","targets":[{"outcome":"applied"}]}"#)
+        assert settle_head(mut s) && s.mail.edits.is_empty()
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "batch dispatch preserves all and only changed IDs through navigation and confirmation" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        s.offline=false
+        filter_mail(mut s)
+        s.checked=["thread1","thread2"]
+        assert can_dispatch_edit(s,.Change("archive"))
+        let anchor=list_anchor(s)
+        let ids=changed_messages(s.mail,target_ids(s),"archive")
+        assert ids.len()==3 && !ids.contains("m4")
+        queue_edit(mut s,ids,"archive",true)
+        assert s.checked.is_empty() && s.visible.threads.is_empty()
+        assert !can_dispatch_edit(s,.Change("archive"))
+        let id=s.mail.edits[0].id.clone()
+        let active=ActiveEdit {owner:"a",id:id.clone(),anchor:move anchor}
+        let ok=r#"{"status":"confirmed","targets":[{"outcome":"applied"},{"outcome":"applied"},{"outcome":"applied"}]}"#
+        assert finish_edit(mut s,active,EditReply {owner:"a",id:id.clone(),data:move ok},200)
+        let .Some(reversal)=s.undo else {assert false;return}
+        let .Metadata(targets,action)=reversal.action else {assert false;return}
+        assert targets==ids && action=="unarchive"
+    }
+}
+
+test "background reader archive keeps the displayed identity and allows navigation but serializes writes" {
+    let s=saved_state()
+    s.offline=false
+    s.pane.mode=.Reader
+    filter_mail(mut s)
+    open_thread(mut s,0)
+    s.reader_load=.Idle
+    let request=Msg.ReaderArchive("a",archive_reader_id(s))
+    assert can_dispatch_edit(s,request) && edit_input(.PaneOpen(1)) && edit_input(.Back)
+    assert !edit_input(.Undo) && !edit_input(.Change("archive"))
+    open_thread(mut s,1)
+    s.reader_load=.Idle
+    assert !can_dispatch_edit(s,request)
+}

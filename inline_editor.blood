@@ -1,0 +1,61 @@
+namespace bloodmail
+
+// Keep one field value and undo history per paragraph. Each visual row
+// projects only its own glyph stops into that value's UTF-8 coordinates.
+fn layout_paragraph(mut v:ui.View<Msg>,d:Draft,initial:SpanCursor,start:u64,end:u64,width:f32,base:u64,highlight:bool,mut stops:Vec<ui.authority.GlyphStop>,mut parts:Vec<Fragment>)->bool {
+    if start>=end || end>d.body.len() || width<28.0 {return false}
+    let cursor=initial
+    let first=draft_span(d,mut cursor,start)
+    if !highlight && end-start<=4096 && first.end>=end && first.link.is_none() && (first.bits & (UNDERLINE | STRIKE))==0 {
+        let font=run_font(first.bits | base)
+        if v.measure_text(d.body[start..end],font)<=width {return false}
+    }
+    // Long runs would evict the host's bounded width cache on each keystroke.
+    // Reuse individual grapheme widths instead of caching every distinct prefix.
+    let long=end-start>768
+    let pos=start
+    let x=0.0
+    stops.push(ui.authority.GlyphStop {byte:0,x:0.0})
+    while pos<end {
+        let span=draft_span(d,mut cursor,pos)
+        let limit=std.num.min(end,span.end)
+        if limit<=pos {return false}
+        let bits=span.bits | base
+        if span.link.is_some() {bits=bits | UNDERLINE}
+        let font=run_font(bits)
+        let i=pos
+        let advance=0.0
+        let a=stops.len()-1
+        while i<limit && i-pos<96 {
+            let previous=i
+            i=d.body.next_grapheme(i)
+            if i>limit {return false}
+            if long {advance+=v.measure_text(d.body[previous..i],font)}
+            else {advance=v.measure_text(d.body[pos..i],font)}
+            stops.push(ui.authority.GlyphStop {byte:i-start,x:x+advance})
+        }
+        parts.push(Fragment {link:span.link,a,b:stops.len()-1,bits,width:advance})
+        x+=advance
+        pos=i
+    }
+    true
+}
+
+fn paint_visual_line(mut v:ui.View<Msg>,text:str,colors:Palette,parts:Vec<Fragment>,from:u64,stops:Vec<ui.authority.GlyphStop>,row:VisualLine) {
+    for n in from..parts.len() {
+        let part=parts[n]
+        if part.a>=row.last {break}
+        let a=std.num.max(row.first,part.a)
+        let b=std.num.min(row.last,part.b)
+        let left=4.0+stops[a].x-stops[row.first].x
+        let width=stops[b].x-stops[a].x
+        let ink=color(if part.link.is_some() {colors.accent}else{colors.text})
+        let _=v.paint_text(text[stops[a].byte..stops[b].byte],ui.PaintText {at:ui.Rect.new(left,5.0,width+3.0,19.0),color:ink,font:run_font(part.bits)})
+        for mark in [UNDERLINE,STRIKE] {
+            if (part.bits & mark)!=0 {
+                let y=if mark==UNDERLINE {22.0}else{15.0}
+                let _=v.paint_rect(ui.PaintRect {at:ui.Rect.new(left,y,width,1.0),fill:ink})
+            }
+        }
+    }
+}

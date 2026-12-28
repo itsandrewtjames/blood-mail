@@ -1,0 +1,484 @@
+namespace bloodmail
+
+test "mixed styles round trip overlapping selections and HTML-sensitive text" {
+    let d=Draft {body:"café & <tea>"}
+    d.formats=changed_styles(d.formats,0,7,BOLD)
+    d.formats=changed_styles(d.formats,6,13,ITALIC)
+    let html=styled_html(d)
+    assert html=="<strong>café </strong><strong><em>&amp;</em></strong><em> &lt;tea&gt;</em>"
+    let other=Draft {}
+    assert import_styles(mut other,html)
+    assert other.body==d.body && styled_html(other)==html
+    other.formats=changed_styles(other.formats,6,13,ITALIC)
+    assert styled_html(other)=="<strong>café &amp;</strong> &lt;tea&gt;"
+    other.formats=changed_styles(other.formats,1,6,0)
+    assert styled_html(other)=="<strong>c</strong>afé <strong>&amp;</strong> &lt;tea&gt;"
+}
+
+test "reopening known signatures preserves styled body and unsupported markup never passes through" {
+    let d=Draft {body:"backup"}
+    let book=IdentityBook {signatures:Signatures {signatureHtml:"<p>Sender</p>"}}
+    let markup="<strong>Hi</strong><br><u><s>Bye</s></u><br><br><div data-smartmail=\"gmail_signature\"><p>Sender</p></div>"
+    restore_identity(mut d,book,"",markup)
+    assert d.body=="Hi\nBye" && signed_html(d)==markup
+    assert !import_styles(mut d,"<b>ok</b><img src='foreign'>")
+    assert !import_styles(mut d,"<strong onclick='x'>Hi</strong>")
+    assert !import_styles(mut d,"<strong>Oops")
+    assert signed_html(d)==markup
+}
+
+test "typing and pasting around a selected UTF-8 range keep styles aligned" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"one 二!"}}
+    load_editor(mut s)
+    let sel=ui.FieldSelection {anchor:7,caret:4}
+    edit_field(mut s,0,ui.FieldChange {operation:.Select,selection:sel})
+    set_format(mut s,BOLD)
+    assert styled_html(s.draft)=="one <strong>二</strong>!"
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:sel,text:"A\r\nB"})
+    assert styled_html(s.draft)=="one <strong>A<br>B</strong>!"
+    assert s.lines.len()==2 && s.lines[1].selection.caret==1
+    edit_paragraph(mut s,1,false)
+    assert styled_html(s.draft)=="one <strong>AB</strong>!"
+    edit_paragraph(mut s,0,true)
+    assert styled_html(s.draft)=="one <strong>A</strong><br><strong>B</strong>!"
+    edit_field(mut s,1,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"ß"})
+    assert styled_html(s.draft)=="one <strong>A</strong><br><strong>ßB</strong>!"
+}
+
+test "caret toggle applies only to the next typed range and backspace restores neighbors" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"aa"}}
+    load_editor(mut s)
+    let caret=ui.FieldSelection {anchor:1,caret:1}
+    edit_field(mut s,0,ui.FieldChange {operation:.Select,selection:caret})
+    set_format(mut s,UNDERLINE)
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:caret,text:"a"})
+    assert styled_html(s.draft)=="a<u>a</u>a"
+    edit_field(mut s,0,ui.FieldChange {operation:.Backspace,selection:s.lines[0].selection})
+    assert styled_html(s.draft)=="aa"
+}
+
+test "foreign paragraph styles reopen with editable text and bounded nested formatting" {
+    let d=Draft {body:"fallback"}
+    let markup=r#"<div dir="ltr"><p><span style="font-weight: 700; font-style: italic">Café &amp; tea</span></p><div><br></div><div><b>Day <span style="font-weight: normal; text-decoration: underline line-through">二</span></b>!</div></div>"#
+    assert import_styles(mut d,markup)
+    assert d.body=="Café & tea\n\nDay 二!"
+    assert styled_html(d)=="<strong><em>Café &amp; tea</em></strong><br><br><strong>Day </strong><u><s>二</s></u>!"
+    let restored=Draft {}
+    assert import_styles(mut restored,styled_html(d))
+    assert restored.body==d.body && styled_html(restored)==styled_html(d)
+    assert import_styles(mut d,"<div><br><b>First</b></div><p>Second</p>")
+    assert styled_html(d)=="<br><strong>First</strong><br>Second"
+}
+
+test "foreign markup failures leave the existing draft intact" {
+    let d=Draft {body:"keep",formats:[FormatRun {start:0,end:4,style:BOLD}]}
+    for markup in [r#"<span style="display:none">hidden</span>"#,r#"<span style="font-weight:bold" onclick="x">bad</span>"#,"<p>one</div>","<a href='javascript:bad'>link</a>","<div><script>bad</script></div>"] {
+        assert !import_styles(mut d,markup)
+        assert styled_html(d)=="<strong>keep</strong>"
+    }
+}
+
+test "imported web links retain URL case and text styles through edits and cache" {
+    let d=Draft {}
+    let markup=r#"<p>Hello</p><p><a href="https://example.org/Plan?Ref=A&amp;b=2"><strong>Café</strong> plan</a> today</p>"#
+    assert import_styles(mut d,markup)
+    let copy=std.json.decode<Draft>(std.json.encode(d))?
+    assert copy.body=="Hello\nCafé plan today"
+    assert styled_html(copy)==r#"Hello<br><a href="https://example.org/Plan?Ref=A&amp;b=2"><strong>Café</strong> plan</a> today"#
+    replace_styles(mut copy,12,12,4,ITALIC)
+    copy.body="Hello\nCafé new plan today"
+    assert styled_html(copy)==r#"Hello<br><a href="https://example.org/Plan?Ref=A&amp;b=2"><strong>Café</strong> <em>new </em>plan</a> today"#
+    replace_styles(mut copy,6,20,3,0)
+    copy.body="Hello\nnew today"
+    assert copy.links.is_empty() && styled_html(copy)=="Hello<br>new today"
+}
+
+test "draft anchors reject unsafe URLs and never leak provider attributes" {
+    let d=Draft {body:"existing"}
+    for markup in ["<a href='file:///tmp/x'>link</a>","<a href='https://example.com' onclick='bad'>link</a>","<a href='https://u@example.com'>link</a>","<a href='https://one.org'><a href='https://two.org'>nested</a></a>"] {
+        assert !import_styles(mut d,markup)
+        assert d.body=="existing" && d.links.is_empty()
+    }
+    assert import_styles(mut d,"<a href='https://example.org/A'>one</a><a href='https://example.org/B'>two</a>")
+    replace_styles(mut d,3,3,1,0)
+    d.body="one two"
+    assert styled_html(d)==r#"<a href="https://example.org/A">one</a> <a href="https://example.org/B">two</a>"#
+}
+
+test "reopen styled provider links without forwarding browser attributes" {
+    let d=Draft {}
+    let markup=r#"<div dir="ltr" style="font-weight: bold"><A TARGET='_blank' rel="noopener noreferrer" STYLE = "font-style: italic" href="https://example.org/Map?A=1&amp;B=2">Café</A> today</div>"#
+    assert import_styles(mut d,markup)
+    let clean=r#"<a href="https://example.org/Map?A=1&amp;B=2"><strong><em>Café</em></strong></a><strong> today</strong>"#
+    assert styled_html(d)==clean
+    for bad in ["<a href='https://one.org' HREF='https://two.org'>two</a>","<a target='_blank'>missing</a>","<a href='https://one.org' target='_blank' onclick='bad'>one</a>","<span href='https://one.org'>bad</span>","<a href='https://one.org'rel='noopener'>bad</a>","<div dir='ltr' style='display:none'>hidden</div>","<a href='https://one.org' style='font-weight:bold' style='font-style:italic'>bad</a>"] {
+        assert !import_styles(mut d,bad)
+        assert styled_html(d)==clean
+    }
+}
+
+test "native table edits retain cell boundaries styles links and escaped text through recovery" {
+    let markup=r#"<table><tbody><tr><th>Studio</th><th>Spend</th></tr><tr><td><a href="https://example.org/A">Café</a></td><td><em>120</em></td></tr><tr><td>Rent</td><td></td></tr></tbody></table>"#
+    let s=State {writing:true,server:action_server(),mail:Mailbox {}}
+    restore_identity(mut s.draft,IdentityBook {},"",markup)
+    assert s.draft.table.is_some() && styled_html(s.draft)==markup
+    load_editor(mut s)
+    assert s.lines.len()==6 && s.lines[2].value=="Café"
+    let selection=ui.FieldSelection {anchor:0,caret:3}
+    edit_field(mut s,3,ui.FieldChange {operation:.Paste,selection,text:"<95 & fees>"})
+    edit_paragraph(mut s,3,true)
+    assert s.requested_focus==.Some(4)
+    edit_paragraph(mut s,3,false)
+    edit_field(mut s,5,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"A\nB"})
+    assert s.lines.len()==6 && s.lines[5].value.is_empty()
+    let restored=std.json.decode<Draft>(std.json.encode(s.draft))?
+    assert styled_html(restored)==markup.replace("120","&lt;95 &amp; fees&gt;")
+    let next=Draft {}
+    restore_identity(mut next,IdentityBook {},"",styled_html(restored))
+    assert next.body==restored.body && styled_html(next)==styled_html(restored)
+}
+
+test "single paragraph table cells keep links, empty fields and formatting on reopen" {
+    let source=r#"<table><tr><th><p>Place</p></th><th><div>Cost</div></th></tr><tr><td> <p><a href="https://example.org/A">Café</a></p> </td><td><p><em>120</em></p></td></tr><tr><td><p><br></p></td><td><div></div></td></tr></table>"#
+    let d=Draft {}
+    restore_identity(mut d,IdentityBook {},"",source)
+    assert d.table.is_some() && d.body=="Place\nCost\nCafé\n120\n\n"
+    assert styled_html(d)==r#"<table><tr><th>Place</th><th>Cost</th></tr><tr><td><a href="https://example.org/A">Café</a></td><td><em>120</em></td></tr><tr><td></td><td></td></tr></table>"#
+}
+
+test "unsafe or irregular table layouts never partially replace a protected draft" {
+    for bad in ["<tr><td><p>A</p><p>B</p></td></tr>","<tr><td><div><p>nested</p></div></td></tr>","<tr><td>A</td><td>B</td></tr><tr><td>C</td></tr>","<tr><td colspan='2'>A</td></tr>","<tr><td>x<br>y</td></tr>","<tr><th>Hi</td></tr>","<tr><td><script>ignored</script></td></tr>","<tr><td><table></table></td></tr>","<tr></tr>","<tr><td>One</td></tr>junk"] {
+        let d=Draft {body:"Keep me"}
+        restore_identity(mut d,IdentityBook {},"","<table>$bad</table>")
+        assert d.sync is .Unsupported && d.table.is_none() && d.body=="Keep me"
+    }
+}
+
+test "ordered lists reopen with styles links and numbered sections after Unicode edits" {
+    let html="<div>Plan</div><ol><li><strong>Café</strong></li><li><a href=\"https://example.org/\">Review</a></li></ol><ul><li>Share</li></ul>"
+    let s=State {server:Server {},writing:true}
+    assert import_body(mut s.draft,html)
+    assert styled_html(s.draft)==html
+    load_editor(mut s)
+    s.lines[1].select(5,5)
+    edit_paragraph(mut s,1,true)
+    assert list_kind(s.draft,2)==NUMBERS
+    edit_field(mut s,2,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"A & B\n二"})
+    assert styled_html(s.draft)==html.replace("</strong></li>","</strong></li><li>A &amp; B</li><li>二</li>")
+    assert list_kind(s.draft,5)==BULLETS
+    toggle_list(mut s,BULLETS)
+    assert styled_html(s.draft).contains("</ol><ul><li>二</li></ul><ol>")
+    let copy=Draft {}
+    assert import_body(mut copy,styled_html(s.draft))
+    assert copy.body==s.draft.body && styled_html(copy)==styled_html(s.draft)
+}
+
+test "empty list line exits and unsafe lists stay protected" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    toggle_list(mut s,NUMBERS)
+    edit_paragraph(mut s,0,true)
+    assert list_kind(s.draft,0)==0 && s.lines.len()==1
+    for bad in ["<ul><li>Nested<ul><li>Here</li></ul>after</li></ul>","<ol><li onclick='x'>x</li></ol>","<ul><li>one</li></ol>","<ol><li>open</li>"] {
+        assert !import_body(mut s.draft,bad) && s.draft.body.is_empty()
+    }
+}
+
+test "numbered draft sections restart once and continue across pasted lines and Return" {
+    let s=State {server:Server {},writing:true}
+    let html="<ol start=\"7\"><li>A</li></ol><ol><li>Next</li></ol>"
+    assert import_body(mut s.draft,html)
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"B\nC"})
+    edit_paragraph(mut s,0,true)
+    let counter=0u64
+    let marks=""
+    for kind in s.draft.lists {marks.push(list_mark(kind,mut counter))}
+    assert marks=="7.8.9.1."
+    let saved=styled_html(s.draft)
+    assert saved.contains("</ol><ol start=\"1\"><li>Next</li>")
+    let copy=Draft {}
+    assert import_body(mut copy,saved) && styled_html(copy)==saved
+    s.active_line=0
+    toggle_list(mut s,NUMBERS)
+    assert list_kind(s.draft,0)==0
+}
+
+test "explicit list starts reject malformed values and preserve a single zero item" {
+    let d=Draft {}
+    for value in ["","1.5","-1","10000","1\" reversed=\"1"," 1","007"] {
+        assert !import_body(mut d,"<ol start=\"$value\"><li>Plan</li></ol>")
+    }
+    let html="<ol start=\"0\"><li>Plan</li></ol>"
+    assert import_body(mut d,html) && styled_html(d)==html
+}
+
+test "quoted paragraphs keep adjacent lists, inline styles and linked Unicode text" {
+    let html=r#"<ol start="9999"><li>Before</li></ol><blockquote><div><strong>Café</strong></div><div><a href="https://example.org/">東京</a></div></blockquote><ol><li>After</li></ol>"#
+    let s=State {server:Server {},writing:true}
+    assert import_body(mut s.draft,html)
+    assert styled_html(s.draft)==html
+    load_editor(mut s)
+    s.lines[1].select(5,5)
+    edit_paragraph(mut s,1,true)
+    assert list_kind(s.draft,2)==QUOTED_LINE
+    edit_paragraph(mut s,2,true)
+    assert list_kind(s.draft,2)==0
+    assert styled_html(s.draft).contains("</blockquote><div><br></div><blockquote>")
+}
+
+test "flat quotes normalize on save and unsupported quote markup stays protected" {
+    let d=Draft {}
+    assert import_body(mut d,"<blockquote>A &amp; B</blockquote>")
+    assert styled_html(d)=="<blockquote><div>A &amp; B</div></blockquote>"
+    for bad in ["<blockquote>","<blockquote></blockquote>","<blockquote><div>Text</div>","<blockquote><blockquote>inner</blockquote></blockquote>","<blockquote><div onclick='x'>x</div></blockquote>","<blockquote><script>bad</script></blockquote>"] {
+        assert !import_body(mut d,bad)
+        assert d.body=="A & B"
+    }
+}
+
+test "nested list edits preserve sibling numbering, links and child styles" {
+    let s=State {server:Server {},writing:true}
+    let markup=r#"<ol start="4"><li>Plan<ul><li><strong>Café</strong></li><li><a href="https://example.org/path">Details</a><ol><li>Map</li></ol></li></ul></li><li>Review</li></ol>"#
+    assert import_body(mut s.draft,markup)
+    assert s.draft.body=="Plan\nCafé\nDetails\nMap\nReview"
+    assert styled_html(s.draft)==markup
+    load_editor(mut s)
+    s.active_line=2
+    shift_list(mut s,false)
+    assert styled_html(s.draft).contains("</ul></li></ol><ul><li><a")
+    shift_list(mut s,true)
+    assert styled_html(s.draft)==markup
+    let counters=Vec.new<u64>()
+    let marks=""
+    for item in s.draft.lists {marks.push(nested_mark(item,mut counters))}
+    assert marks=="4.••1.5."
+    s.active_line=0
+    shift_list(mut s,true)
+    assert styled_html(s.draft)==markup
+    for bad in ["<ul><li>A<ul><li>B</li></ul>tail</li></ul>","<ol><li>x<ul><li>y</li></ol></li></ul>","<ul><li>x<ul><li>z</li></ul></ul>","<ul><li>x<ul><li onclick='x'>z</li></ul></li></ul>"] {
+        assert !import_body(mut s.draft,bad)
+        assert styled_html(s.draft)==markup
+    }
+}
+
+test "indentation stays bounded and removing a nested parent preserves its child groups" {
+    let s=State {server:Server {},writing:true}
+    let tree="<ul><li>A<ul><li>B<ul><li>C<ul><li>D</li></ul></li><li>E</li></ul></li></ul></li></ul>"
+    assert import_body(mut s.draft,tree)
+    assert !import_body(mut s.draft,tree.replace(">D<",">D<ul><li>F</li></ul><"))
+    load_editor(mut s)
+    s.active_line=1
+    toggle_list(mut s,BULLETS)
+    assert styled_html(s.draft)=="<ul><li>A</li></ul><div>B</div><ul><li>C<ul><li>D</li></ul></li><li>E</li></ul>"
+}
+
+test "completed domains link on space and multiline paste preserves punctuation" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"二 example.com/docs"})
+    assert s.draft.links.is_empty()
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:s.lines[0].selection,text:" "})
+    assert styled_html(s.draft)=="二 <a href=\"https://example.com/docs\">example.com/docs</a> "
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:s.lines[0].selection,text:"More at example.org/help.\r\n(https://example.net/A_(B))"})
+    assert s.draft.links.len()==3
+    assert styled_html(s.draft).contains("example.org/help</a>.<br>(<a href=\"https://example.net/A_(B)\">https://example.net/A_(B)</a>)")
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {anchor:16,caret:16},text:"x"})
+    assert !styled_html(s.draft).contains("https://example.com/docs")
+    assert s.draft.links.len()==2
+}
+
+test "automatic links skip email, credentials, other schemes and malformed domains" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"me@example.org https://me@example.com javascript:example.net x..org file:///example.com 3.14"})
+    assert s.draft.links.is_empty()
+}
+
+test "return completes a URL and extending a pasted address updates its destination" {
+    let s=State {server:Server {},writing:true}
+    load_editor(mut s)
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"example.org"})
+    edit_field(mut s,0,ui.FieldChange {operation:.Type,selection:s.lines[0].selection,text:"/Details"})
+    edit_paragraph(mut s,0,true)
+    assert styled_html(s.draft)=="<a href=\"https://example.org/Details\">example.org/Details</a><br>"
+    let restored=Draft {}
+    assert import_styles(mut restored,styled_html(s.draft))
+    assert styled_html(restored)==styled_html(s.draft)
+}
+
+test "unlink at the caret preserves styled text, adjacent links and undo history" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"éA\nBC",
+        formats:[FormatRun {start:0,end:3,style:BOLD}],
+        links:[DraftLink {start:0,end:3,url:"https://example.org/a"},
+               DraftLink {start:4,end:5,url:"https://example.org/b"},
+               DraftLink {start:5,end:6,url:"https://example.org/c"}]}}
+    load_editor(mut s)
+    let original=styled_html(s.draft)
+    select_body(mut s,5,5)
+    remove_links(mut s)
+    assert s.draft.links.len()==2 && s.draft.links[1].start==4
+    restore_body(mut s,false)
+    assert styled_html(s.draft)==original
+    select_body(mut s,5,2)
+    remove_links(mut s)
+    assert styled_html(s.draft)==r#"<strong>éA</strong><br>B<a href="https://example.org/c">C</a>"#
+    restore_body(mut s,false)
+    assert styled_html(s.draft)==original
+    restore_body(mut s,true)
+    assert s.draft.links.len()==1 && s.draft.links[0].start==5
+    select_body(mut s,4,4)
+    assert selected_links(s).is_none()
+    select_body(mut s,6,6)
+    assert selected_links(s).is_some()
+}
+
+test "nested quotations retain linked text and return to the enclosing paragraph" {
+    let s=State {server:Server {},writing:true}
+    let html=r#"<blockquote><div>First</div><blockquote><div><strong>Résumé</strong></div><blockquote><div><a href="https://example.org/">東京</a></div></blockquote></blockquote><div>Last</div></blockquote><div>Reply</div>"#
+    assert import_body(mut s.draft,html)
+    assert s.draft.body=="First\nRésumé\n東京\nLast\nReply"
+    assert styled_html(s.draft)==html
+    load_editor(mut s)
+    s.active_line=1
+    shift_list(mut s,false)
+    assert list_depth(s.draft.lists[1])==0 && list_depth(s.draft.lists[2])==1
+    shift_list(mut s,true)
+    assert styled_html(s.draft)==html
+    toggle_list(mut s,BULLETS)
+    assert styled_html(s.draft).contains("</blockquote><ul><li><strong>Résumé</strong></li></ul><blockquote>")
+    restore_body(mut s,false)
+    assert styled_html(s.draft)==html
+}
+
+test "malformed or over-deep quotes leave the draft untouched" {
+    let d=Draft {body:"original"}
+    let level="<blockquote><div>line</div>"
+    let close="</blockquote>"
+    for bad in ["$level$level$close","$level<blockquote></blockquote>$close","$level$level$level$level$level$close$close$close$close$close","$level<blockquote><div onclick='bad'>text</div>$close$close"] {
+        assert !import_body(mut d,bad)
+        assert d.body=="original"
+    }
+    assert import_body(mut d,"$level$level$level$level$close$close$close$close")
+    assert styled_html(d)=="$level$level$level$level$close$close$close$close"
+}
+
+test "cutting a quote parent beside a list keeps its child out of the list" {
+    let s=State {server:Server {},writing:true}
+    assert import_body(mut s.draft,"<ul><li>A</li></ul><blockquote><div>B</div><blockquote><div>C</div><blockquote><div>D</div></blockquote></blockquote></blockquote>")
+    load_editor(mut s)
+    replace_body_range(mut s,ui.FieldSelection {anchor:1,caret:3},"")
+    assert styled_html(s.draft)=="<ul><li>A</li></ul><blockquote><div>C</div><blockquote><div>D</div></blockquote></blockquote>"
+}
+
+test "inline paragraphs around a list keep their links styles and blank lines after editing" {
+    let s=State {server:Server {},writing:true}
+    let source=r#"<b>Héllo</b><br>See <a href="https://example.org/">東京</a><ul><li>One</li><li>Two</li></ul><i>Thank you</i><br><br>Sam"#
+    assert import_body(mut s.draft,source)
+    assert s.draft.body=="Héllo\nSee 東京\nOne\nTwo\nThank you\n\nSam"
+    assert s.draft.lists==[0,0,BULLETS,BULLETS,0,0,0]
+    load_editor(mut s)
+    edit_field(mut s,2,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"Updated "})
+    let saved=styled_html(s.draft)
+    assert saved==r#"<div><strong>Héllo</strong></div><div>See <a href="https://example.org/">東京</a></div><ul><li>Updated One</li><li>Two</li></ul><div><em>Thank you</em></div><div><br></div><div>Sam</div>"#
+    let copy=Draft {}
+    assert import_body(mut copy,saved) && styled_html(copy)==saved
+}
+
+test "unsafe or unbalanced text around lists cannot partially replace an existing draft" {
+    let group="<ol><li>Item</li></ol>"
+    for source in ["<script>alert(1)</script>$group","$group<img src='https://example.org'>","<b>start$group</b>","$group<a href='javascript:bad'>end</a>","<li>orphan</li>$group","<div style='display:none'>hidden</div>$group"] {
+        let d=Draft {body:"saved",lists:[BULLETS]}
+        assert !import_body(mut d,source)
+        assert styled_html(d)=="<ul><li>saved</li></ul>"
+    }
+}
+
+test "editor list paragraphs preserve nested styles links and empty items" {
+    let markup=r#"<ol start="3"><li><p>Review <strong>Café</strong></p><ul><li><p><a href="https://example.org/">東京</a></p></li><li><p></p></li></ul></li><li> <div>Ship &amp; share</div> </li></ol>"#
+    let draft=Draft {}
+    restore_identity(mut draft,IdentityBook {},"",markup)
+    assert !(draft.sync is .Unsupported)
+    assert draft.body=="Review Café\n東京\n\nShip & share"
+    let canonical=styled_html(draft)
+    assert canonical.contains("<li>Review <strong>Café</strong><ul>")
+    assert canonical.contains("<li><a href=\"https://example.org/\">東京</a></li>")
+    assert canonical.ends_with("<li>Ship &amp; share</li></ol>")
+    let reopened=Draft {}
+    assert import_body(mut reopened,canonical)
+    assert reopened.body==draft.body && reopened.lists==draft.lists && styled_html(reopened)==canonical
+}
+
+test "unrepresentable list paragraphs leave the saved draft untouched" {
+    for item in ["<p>One</p><p>Two</p>","<p>One</p>tail","<p>One<br>Two</p>","<p><p>One</p></p>","<div>One</p>","<p onclick='x'>One</p>"] {
+        let draft=Draft {body:"Original"}
+        restore_identity(mut draft,IdentityBook {},"","<ul><li>First</li><li>$item</li></ul>")
+        assert draft.sync is .Unsupported && draft.body=="Original" && draft.lists.is_empty()
+    }
+}
+
+test "table row groups survive an edit, draft serialization and reopen" {
+    let source=r#"<table><thead><tr><th>Site</th><th>Hours</th></tr><tr><td>June</td><td>Week 1</td></tr></thead><tbody><tr><td><a href="https://example.org/Lyon">Lyon</a></td><td>30</td></tr></tbody><tfoot><tr><th>Total</th><td><strong>30</strong></td></tr></tfoot></table>"#
+    let s=State {writing:true,server:action_server()}
+    restore_identity(mut s.draft,IdentityBook {},"",source)
+    assert s.draft.table.is_some() && styled_html(s.draft)==source
+    load_editor(mut s)
+    assert s.lines.len()==8 && s.lines[7].value=="30"
+    edit_field(mut s,7,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {anchor:0,caret:2},text:"30 & more"})
+    let recovered=std.json.decode<Draft>(std.json.encode(s.draft))?
+    let expected=source.replace("<strong>30</strong>","<strong>30 &amp; more</strong>")
+    assert styled_html(recovered)==expected
+    let reopened=Draft {}
+    restore_identity(mut reopened,IdentityBook {},"",expected)
+    assert styled_html(reopened)==expected
+    let bare=source.replace("<tbody>","").replace("</tbody>","")
+    assert import_table(mut reopened,bare) && styled_html(reopened)==bare
+}
+
+test "invalid row groups never partially replace draft content" {
+    let row="<tr><td>Price</td></tr>"
+    for bad in ["<thead></thead>$row","<thead>$row</thead>","<tbody>$row</tbody>$row","<thead>$row</thead><tbody><tr><td>A</td><td>B</td></tr></tbody>","$row<tfoot>$row</tfoot>$row","<thead>$row</thead><thead>$row</thead>$row","$row<tfoot><tr><td colspan='2'>Total</td></tr></tfoot>"] {
+        let d=Draft {body:"Keep"}
+        restore_identity(mut d,IdentityBook {},"","<table>$bad</table>")
+        assert d.sync is .Unsupported && d.table.is_none() && d.body=="Keep"
+    }
+}
+
+test "new tables add rows and undo restores the cell without rolling back the draft revision" {
+    let s=State {writing:true,server:action_server(),mail:Mailbox {}}
+    load_editor(mut s)
+    create_table(mut s,2)
+    assert s.lines.len()==4 && s.requested_focus==.Some(0)
+    edit_field(mut s,3,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"£42"})
+    s.lines[3].select(4,2)
+    append_table_row(mut s)
+    assert s.lines.len()==6 && s.active_line==4 && s.requested_focus==.Some(4)
+    assert styled_html(s.draft)=="<table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td></td><td>£42</td></tr><tr><td></td><td></td></tr></tbody></table>"
+    s.draft.revision="saved"
+    restore_body(mut s,false)
+    assert s.draft.revision=="saved" && s.active_line==3 && s.lines.len()==4 && s.lines[3].selected()=="42"
+    restore_body(mut s,true)
+    assert s.lines.len()==6 && s.active_line==4
+    restore_body(mut s,false)
+    restore_body(mut s,false)
+    restore_body(mut s,false)
+    assert s.draft.table.is_none() && s.lines.len()==1 && s.draft.body.is_empty()
+    restore_body(mut s,true)
+    assert s.draft.table.is_some() && s.lines.len()==4
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {},text:"Price"})
+    create_table(mut s,3)
+    assert s.lines.len()==4 && s.lines[0].value=="Price"
+}
+
+test "table creation cannot replace existing content and adding rows preserves the footer" {
+    let s=State {writing:true,server:action_server(),draft:Draft {body:"Do not replace"}}
+    load_editor(mut s)
+    create_table(mut s,2)
+    assert s.draft.table.is_none() && s.draft.body=="Do not replace"
+    let html="<table><tr><td>A</td></tr><tfoot><tr><th><strong>Total</strong></th></tr></tfoot></table>"
+    assert import_table(mut s.draft,html)
+    load_editor(mut s)
+    append_table_row(mut s)
+    assert styled_html(s.draft)==html.replace("<tfoot>","<tr><td></td></tr><tfoot>")
+    assert s.active_line==1 && s.lines[2].value=="Total"
+}

@@ -1,0 +1,73 @@
+namespace bloodmail
+
+@derive(Copy)
+enum LinkProvider { Google, Microsoft }
+enum LinkIntent { Add(LinkProvider), Reconnect(str) }
+
+fn linking_request(accounts:Vec<Account>,intent:LinkIntent)->Option<(LinkProvider,str)> {
+    let (provider,query)=match intent {
+        .Add(p) => (p,"")
+        .Reconnect(id) => {
+            if id.is_empty() {return .None}
+            let p=for a in accounts {
+                if a.id!=id {continue}
+                match a.account.provider {
+                    "google" => break LinkProvider.Google
+                    "microsoft" => break LinkProvider.Microsoft
+                    _ => return .None
+                }
+            } else {return .None}
+            (p,"?emailAccountId=${url_part(id)}")
+        }
+    }
+    let path=match provider {.Google=>"/api/google/linking/auth-url",.Microsoft=>"/api/outlook/linking/auth-url"}
+    .Some((provider,"$path$query"))
+}
+
+// Only transfer the opaque signed state. The backend rebuilds the provider URL
+// after checking the browser session belongs to the same Inbox Zero user.
+fn linking_handoff(origin:str,provider:LinkProvider,authorization:str,protected:bool=false)->Option<str> {
+    if !local_url(origin) && !(protected && https_origin(origin)) {return .None}
+    let q=authorization.find("?") ?? return .None
+    let state=""
+    let query=authorization[q+1..authorization.len()].clone()
+    for pair in query.split("&") {
+        if !pair.starts_with("state=") {continue}
+        if !state.is_empty() {return .None}
+        state=pair[6..pair.len()].clone()
+        if state.is_empty() || state.len()>4096 {return .None}
+        for i in 0..state.len() {
+            let c=state.byte(i)
+            if (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==46 {continue}
+            return .None
+        }
+    }
+    if state.is_empty() {return .None}
+    let name=match provider {.Google=>"google",.Microsoft=>"microsoft"}
+    .Some("$origin/api/oauth/linking/browser-start?provider=$name&state=$state")
+}
+
+fn begin_link(mut s:State,intent:LinkIntent) needs {http.Client,ui.desktop.Host,std.sys.Env,std.sys.Fs} {
+    let .Some((provider,path))=linking_request(s.accounts,intent) else {s.notice="Refresh accounts before reconnecting";return}
+    let data=request(mut s.server,path,"GET","")
+    if !s.server.error.is_empty() {return}
+    let url=std.json.Cursor.new(data).str_or("url","") ?? ""
+    let .Some(handoff)=linking_handoff(s.server.url,provider,url,s.server.store is .Protected(_,_)) else {s.server.error="Cannot start account linking";return}
+    browser_handoff(mut s,handoff,"link.url")
+}
+
+fn browser_handoff(mut s:State,handoff:str,file:str) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs} {
+    if std.os.args().contains("--headless-render") {
+        let dir=std.sys.Env.var("BLOOD_MAIL_RUN") ?? ""
+        if !dir.starts_with("/") || dir=="/" {return}
+        let bytes=std.bytes.Bytes.new()
+        bytes.push_str(handoff)
+        std.sys.Fs.write(std.path.join(dir,file),bytes.into_vec()) catch {std.sys.IoError {..}=>{s.server.error="Could not hand off sign-in";return}}
+    } else {
+        ui.desktop.open_url(handoff) catch {ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl {..} | ui.desktop.Error.InvalidInput {..} | ui.desktop.Error.Failed {..} => {
+            s.server.error="Could not open sign-in"
+            return
+        }}
+    }
+    s.notice="Finish in browser, then refresh"
+}

@@ -1,0 +1,177 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct AppliedRule {name:str}
+@derive(std.Json)
+struct RuleAction {type:str,label:Option<str> = .None,executionStatus:Option<str> = .None}
+@derive(std.Json)
+struct RuleRecord {
+    messageId:str, threadId:str, status:str, reason:Option<str> = .None,
+    rule:Option<AppliedRule> = .None, actionItems:Vec<RuleAction>
+}
+struct RuleDetail {name:str,reason:str,status:str,actions:Vec<str>,issues:Vec<str>}
+enum ReasonState { Queued, Waiting, Ready(Vec<RuleDetail>), Failed, Offline }
+struct ReasonPanel {key:ReaderKey,phase:ReasonState}
+struct ReasonResult {key:ReaderKey,items:Option<Vec<RuleRecord>>}
+
+fn show_reason(mut s:State,n:u64) {
+    let .Some(key)=reader_key(s,n) else {s.notice="Message unavailable";return}
+    s.focus=n
+    s.panel=.Reasons(ReasonPanel {key:key.clone(),phase:if s.offline {.Offline}else{.Queued}})
+}
+
+fn read_records(data:str,key:ReaderKey)->Option<Vec<RuleRecord>> fails {std.json.Bad} {
+    let page=std.json.Cursor.new(data).field("rulesMap")?
+    let .Some(rows)=page.get_field(key.message)? else {return .Some([])}
+    let items=rows.decode<Vec<RuleRecord>>()?
+    for row in items {
+        if row.messageId!=key.message || row.threadId!=key.thread {return .None}
+    }
+    .Some(move items)
+}
+
+fn fetch_reasons(mut server:Server,key:ReaderKey)->Option<Vec<RuleRecord>> needs {http.Client} {
+    if server.account!=key.owner {return .None}
+    server.error=""
+    let data=request(mut server,"/api/user/executed-rules/batch?messageIds=${url_part(key.message)}","GET","")
+    read_records(data,key) ?? .None
+}
+
+fn start_reasons(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Reasons(panel)=s.panel else {return false}
+    if !(panel.phase is .Queued) || s.offline || reader_key(s,s.focus)!=.Some(panel.key.clone()) {return false}
+    if requests.try_send(.Reasons(s.server.clone(),panel.key.clone())) is .Ok(_) {
+        s.panel=.Reasons(ReasonPanel {key:panel.key.clone(),phase:.Waiting})
+        return true
+    }
+    false
+}
+
+fn accept_reasons(mut s:State,move result:ReasonResult)->bool {
+    let .Reasons(panel)=s.panel else {return false}
+    if !(panel.phase is .Waiting) || result.key!=panel.key || s.offline || reader_key(s,s.focus)!=.Some(result.key.clone()) {return false}
+    let phase=if result.items is .Some(rows) {
+        let details=Vec.new<RuleDetail>()
+        for row in rows {details.push(rule_detail(row,outlook_labels(s)))}
+        ReasonState.Ready(move details)
+    }else{ReasonState.Failed}
+    s.panel=.Reasons(ReasonPanel {key:move result.key,phase:move phase})
+    true
+}
+
+fn action_title(kind:str,label:str,outlook:bool)->str {
+    match kind {
+        "LABEL"=>if outlook {"Categorize as '$label'"}else{"Label as '$label'"}
+        "DRAFT_EMAIL"=>"Draft Reply"
+        "ARCHIVE"=>"Archive"
+        "MARK_SPAM"=>"Mark as spam"
+        "MARK_READ"=>"Mark as read"
+        "REPLY"=>"Reply"
+        "SEND_EMAIL"=>"Send email"
+        "FORWARD"=>"Forward"
+        "MOVE_FOLDER"=>"Move to folder"
+        "DELETE"=>"Delete"
+        "STAR"=>"Star"
+        "INTEGRATION"=>"Integration"
+        "NOTIFY_SENDER"=>"Notify sender"
+        "DIGEST"=>"Add to digest"
+        "CALL_WEBHOOK"=>"Call webhook"
+        "DRAFT_MESSAGING_CHANNEL"=>"Draft channel reply"
+        "NOTIFY_MESSAGING_CHANNEL"=>"Notify channel"
+        _=>"Rule action"
+    }
+}
+
+fn issue_text(kind:str)->str {
+    match kind {
+        "INTEGRATION"=>"The integration action could not be completed."
+        "NOTIFY_SENDER"=>"The sender notification could not be completed."
+        "MOVE_FOLDER"=>"The email could not be moved to the folder."
+        "DRAFT_MESSAGING_CHANNEL"=>"The draft reply action could not be completed."
+        "NOTIFY_MESSAGING_CHANNEL"=>"The messaging channel notification could not be completed."
+        _=>"An action could not be completed."
+    }
+}
+
+fn rule_detail(row:RuleRecord,outlook:bool)->RuleDetail {
+    let name=if row.rule is .Some(rule) {rule.name.clone()}else{"Deleted rule"}
+    let issues=Vec.new<str>()
+    let failed=Set.new<str>()
+    let lines=Vec.new<str>()
+    for line in html.decode_entities(row.reason ?? "").split("\n") {
+        let value=if line.contains("<") {blocks_text(html_blocks(line))}else{line.trim().clone()}
+        if value.starts_with("Action failures:") {
+            for part in value[16..value.len()].clone().split(",") {
+                let code=part.trim()
+                if code.is_empty() {continue}
+                let kind=code[0..(code.find(":") ?? code.len())].clone()
+                failed.insert(kind.clone())
+                issues.push(issue_text(kind))
+            }
+        } else {lines.push(value.clone())}
+    }
+    let actions=Vec.new<str>()
+    for a in row.actionItems {
+        let title=action_title(a.type,a.label ?? "",outlook)
+        if a.executionStatus is .Some("FAILED") && !failed.contains(a.type) {issues.push("$title failed.")}
+        if a.executionStatus is .Some("SKIPPED") {issues.push("$title was skipped.")}
+        actions.push(move title)
+    }
+    RuleDetail {name:move name,status:row.status.clone(),reason:std.text.join(lines,"\n").trim().clone(),actions:move actions,issues:move issues}
+}
+
+fn action_heading(item:RuleDetail)->str {
+    if item.status=="APPLIED" && item.issues.is_empty() {"Actions applied"}else{"Rule actions"}
+}
+
+fn draw_reasons(s:State,p:ReasonPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let .Some(i)=s.selected else {return}
+    if reader_key(s,s.focus)!=.Some(p.key.clone()) {return}
+    let members=s.visible.threads[i].members
+    let m=s.mail.items[reader_member(members,s.focus)]
+    let title=font(mut v,colors.text,22.0,true)
+    let body=font(mut v,colors.text,15.0,false)
+    let small=font(mut v,colors.secondary,13.0,false)
+    let strong=font(mut v,colors.text,15.0,true)
+    v.row("top",ui.Box {align:.Center,gap:10.0}) {mut v =>
+        v.text("title","Matched reason",title)
+        v.space()
+        if s.focus>0 {chip(mut v,colors,"previous","Earlier   ↑",.Reason(s.focus-1))}
+        v.text("position","${s.focus+1} of ${members.len()}",small)
+        if s.focus+1<members.len() {chip(mut v,colors,"next","Later   ↓",.Reason(s.focus+1))}
+    }
+    v.text_box("subject",m.subject,.Fill,.Hug,strong)
+    v.text_box("from","${name_of(m)}   ·   ${mail_date(s.zone,m.time,"%b %d, %Y  %H:%M")}",.Fill,.Hug,small)
+    v.text_box("snippet",preview_text(m,155),.Fill,.Hug,body)
+    match p.phase {
+        .Queued | .Waiting=>v.text("loading","Checking rules…",small)
+        .Offline=>v.text("offline","Reconnect to check matched rules.",small)
+        .Failed=>{
+            v.text("failed","Couldn’t load the rules for this message.",body)
+            chip(mut v,colors,"retry","Try again   R",.Reason(s.focus))
+        }
+        .Ready(items)=>{
+            if items.is_empty() {v.text("empty","No matched rules for this message.",small)}
+            for n in 0..items.len() {
+                let item=items[n]
+                v.col("rule$n",ui.Box {w:.Fill,gap:12.0,pad:ui.Insets.all(18.0),style:surface(mut v,colors.card,10.0)}) {mut v =>
+                    v.row("heading",ui.Box {w:.Fill,gap:10.0,align:.Center}) {mut v =>
+                        symbol(mut v,"rule","bolt",colors.accent)
+                        v.text_box("name",item.name,.Fill,.Hug,strong)
+                        v.text("status",if item.status=="APPLIED" && !item.issues.is_empty() {"Action issue"}else{item.status.clone()},small)
+                    }
+                    if !item.reason.is_empty() {v.text_box("reason",item.reason,.Fill,.Hug,body)}
+                    for j in 0..item.issues.len() {
+                        v.text_box("issue$j",item.issues[j],.Fill,.Hug,font(mut v,colors.danger,14.0,true))
+                    }
+                    if !item.actions.is_empty() {
+                        v.text("section",action_heading(item),small)
+                        for j in 0..item.actions.len() {
+                            v.text_box("action$j","•   ${item.actions[j]}",.Fill,.Hug,body)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

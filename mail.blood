@@ -1,0 +1,287 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Message {
+    external_url:Option<str> = .None,
+    reply_to:Vec<str> = [],
+    hydrated:bool=false, invitation:bool=false,
+    blocks:Vec<BodyBlock> = [],
+    files: Vec<FilePart> = [],
+    id: str, thread: str, subject: str, sender: str, preview: str,
+    roles: Vec<str>, read: bool, starred: bool, time: u64, scope: str = "", removed: bool = false, text: str = "", to: Vec<str> = [], cc: Vec<str> = [], bcc:Vec<str> = [],
+    labels: Vec<str> = [], categories: Vec<str> = [], section: str = "", has_files: bool = false
+}
+
+@derive(std.Json)
+struct Query { messages: Vec<Message>, folder: str, search: str, checked: Vec<str> }
+
+@derive(std.Json)
+struct Thread { wake:u64=0, bundle:Option<BundleRow> = .None, drafts:Vec<u64> = [], id: str, members: Vec<u64>, unread: bool, starred: bool }
+
+@derive(std.Json)
+struct Projection { threads: Vec<Thread>, unread: u64, targets: Vec<u64> }
+
+fn visible_in_folder(m:Message,folder:str)->bool {
+    m.roles.contains(folder) || folder == "all" ||
+            (folder == "starred" && m.starred) ||
+            (folder == "archive" && !m.roles.contains("inbox") && !m.roles.contains("sent") && !m.roles.contains("draft"))
+}
+
+@derive(Copy)
+struct ThreadSlot { count:u64=0, visible:bool=false, inbox_unread:bool=false, row:u64=0 }
+
+fn select_threads(messages: [Message], folder: str, search: str, checked: Vec<str>) -> Projection {
+    // Remember each message's slot so we can allocate the large thread rows once.
+    let slots = Vec.with_capacity<u64>(messages.len)
+    let indices = Map.with_capacity<str,u64>(messages.len)
+    let groups = Vec.with_capacity<ThreadSlot>(messages.len)
+    // Drafts are keyed by message ID. Spam and Trash omit inbox messages entirely.
+    let separate_badge=folder=="draft" || folder=="spam" || folder=="trash"
+    let outside=Set.new<str>()
+    let unread=0u64
+    let drafts=Vec.new<u64>()
+    let needle = fold(search.trim())
+    for i in 0..messages.len {
+        let m = messages[i]
+        slots.push(messages.len)
+        if m.removed { continue }
+        let badge=!m.read && matches_place(m,"inbox") && !m.roles.contains("draft")
+        if separate_badge && badge {outside.insert(m.thread.clone())}
+        let hidden = m.roles.contains("spam") || m.roles.contains("trash")
+        if !hidden && m.roles.contains("draft") { drafts.push(i) }
+        if hidden && folder!="spam" && folder!="trash" { continue }
+        if (folder == "spam" || folder == "trash") && !m.roles.contains(folder) { continue }
+        let draft = m.roles.contains("draft")
+        if draft && folder != "draft" { continue }
+        let key = if draft { m.id.clone() } else { m.thread.clone() }
+        if !draft && folder == "draft" { continue }
+        let index = indices.lookup(key) ?? indices.len()
+        if index == indices.len() {
+            indices.insert(move key, index)
+            groups.push(ThreadSlot {})
+        }
+        slots[i]=index
+        groups[index].count+=1
+        if !separate_badge && badge && !groups[index].inbox_unread {
+            groups[index].inbox_unread=true
+            unread+=1
+        }
+        if !groups[index].visible && visible_in_folder(m,folder) && (needle.is_empty() || contains_folded(m.sender,needle) ||
+            contains_folded(m.subject,needle) || contains_folded(m.preview,needle)) {
+            groups[index].visible = true
+        }
+    }
+    // A later message can qualify an earlier conversation. Preserve first-seen order.
+    let count=0u64
+    for i in 0..groups.len() {
+        if groups[i].visible {groups[i].row=count;count+=1}
+    }
+    let threads = Vec.with_capacity<Thread>(count)
+    for i in 0..messages.len {
+        let slot=slots[i]
+        if slot==messages.len || !groups[slot].visible { continue }
+        let m=messages[i]
+        let index=groups[slot].row
+        if index==threads.len() {
+            let key=if folder=="draft" {m.id.clone()} else {m.thread.clone()}
+            let members=Vec.with_capacity<u64>(groups[slot].count)
+            threads.push(Thread { id: move key, members: move members, unread: false, starred: false })
+        }
+        threads[index].members.push(i)
+        if !m.read { threads[index].unread = true }
+        if m.starred { threads[index].starred = true }
+    }
+    link_drafts(mut threads,indices,drafts,messages,groups)
+    let projection=Projection {threads:move threads,unread:unread+outside.len(),targets:[]}
+    if folder!="draft" {select_targets(mut projection,checked)}
+    move projection
+}
+
+fn select_targets(mut visible:Projection,checked:Vec<str>) {
+    visible.targets.clear()
+    if checked.is_empty() {return}
+    let selected=Set.new<str>()
+    for id in checked {selected.insert(id.clone())}
+    for t in visible.threads {
+        if selected.contains(t.id) {
+            for i in t.members {visible.targets.push(i)}
+        }
+    }
+}
+
+// Drafts are independently editable and must never become conversation mutation targets.
+fn link_drafts(mut rows:Vec<Thread>,index:Map<str,u64>,drafts:Vec<u64>,items:[Message],groups:Vec<ThreadSlot> = []) {
+    for i in drafts {
+        let draft=items[i]
+        if draft_row(index,groups,draft.id) is .Some(row) {
+            if rows[row].members[0]==i { rows[row].drafts.push(i) }
+        }
+        if draft_row(index,groups,draft.thread) is .Some(row) {
+            if !items[rows[row].members[0]].roles.contains("draft") { rows[row].drafts.push(i) }
+        }
+    }
+}
+
+fn draft_row(index:Map<str,u64>,groups:Vec<ThreadSlot>,id:str)->Option<u64> {
+    let .Some(slot)=index.lookup(id) else {return .None}
+    // Search indexes visible rows directly. Folder views can hide intervening slots.
+    if groups.is_empty() {return .Some(slot)}
+    if groups[slot].visible {.Some(groups[slot].row)}else{.None}
+}
+
+fn row_labels(t:Thread,items:Vec<Message>,labels:Vec<Label>)->Vec<u64> {
+    let indices=Vec.new<u64>()
+    for i in 0..labels.len() {
+        if !has_label(t,items,labels[i].id) {continue}
+        let duplicate=for j in indices {if labels[j].name==labels[i].name {break true}}else{false}
+        if !duplicate {indices.push(i)}
+    }
+    move indices
+}
+
+// The query is normalized once by the parser. Preserve Unicode lowercasing for non-ASCII mail.
+fn contains_folded(value:str,needle:str)->bool {
+    let bytes:[u8]=value
+    if !std.bytes.is_ascii(bytes) {return fold(value).contains(needle)}
+    let _=std.text.find_fold_from(value,needle,0) ?? return false
+    true
+}
+
+fn fold(s: str) -> str { std.text.lower(s) }
+
+test "the inbox badge counts each unread conversation once even outside its folder" {
+    let m=Message {id:"a",thread:"one",subject:"Hello",sender:"",preview:"",roles:["inbox"],read:false,starred:false,time:1}
+    let items:Vec<Message>=[m.clone(),Message {id:"b",..m.clone()},Message {id:"c",thread:"two",..m.clone()},
+        Message {id:"d",thread:"three",roles:["draft","inbox"],..m.clone()},
+        Message {id:"e",thread:"four",roles:["trash","inbox"],..m.clone()},
+        Message {id:"f",thread:"five",roles:["spam","inbox"],..m.clone()},
+        Message {id:"g",thread:"six",removed:true,..m.clone()},
+        Message {id:"h",thread:"seven",read:true,..m.clone()}]
+    for folder in ["inbox","all","sent","starred","draft","trash","spam"] {
+        assert select_threads(items,folder,"absent",[]).unread==2
+        assert select_threads(items,folder,"",[]).unread==2
+    }
+}
+
+test "search finds the whole thread but excludes trashed copies" {
+    let m = Message { id: "1", thread: "a", subject: "Café", sender: "", preview: "", roles: ["inbox"], read: false, starred: false, time: 1 }
+    let q = Query { checked: [], folder: "inbox", search: "CAFÉ", messages: [m.clone(), Message { id: "2", roles: ["sent"], ..m.clone() }, Message { id: "3", roles: ["trash"], ..m.clone() }] }
+    let p = select_threads(q.messages,q.folder,q.search,q.checked)
+    assert p.unread == 1
+    assert p.threads[0].members.len() == 2
+}
+
+@derive(std.Json)
+struct Compose {
+    sender:str="",
+    to: str, cc: str, bcc: str, subject: str, html: str,
+    message: Option<str>, conversation: Option<str>,
+    draft: str, session: str, now: u64, hold: u64
+}
+
+@derive(std.Json)
+struct SendIntent {
+    from:str="",
+    kind: str,
+    frozenDraftId: str,
+    frozenDraftRevision: u64,
+    to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
+    subject: str, html: str,
+    quotedHtml: str,
+    providerDraftId: str,
+    replacesDraftOfSession: str,
+    replyToMessageId: Option<str>,
+    replyToConversationId: Option<str>,
+    queuedAtMs: u64, sendAtMs: u64
+}
+
+fn freeze(draft: Compose) -> Option<SendIntent> {
+    if draft.message.is_some() != draft.conversation.is_some() ||
+        draft.draft.is_empty() || draft.session.is_empty() || draft.to.trim().is_empty() ||
+        draft.hold > 60000 || draft.now > std.u64.MAX - draft.hold { return .None }
+    .Some(SendIntent {
+        from:draft.sender.clone(),kind: "send", frozenDraftId: draft.session.clone(), frozenDraftRevision: 1,
+        to: recipients(draft.to), cc: recipients(draft.cc), bcc: recipients(draft.bcc),
+        subject: draft.subject.clone(), html: draft.html.clone(), quotedHtml: "",
+        providerDraftId: draft.draft.clone(), replacesDraftOfSession: draft.session.clone(),
+        replyToMessageId: draft.message.clone(), replyToConversationId: draft.conversation.clone(),
+        queuedAtMs: draft.now, sendAtMs: draft.now + draft.hold
+    })
+}
+
+fn recipients(value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for address in value.split(",") {
+        let clean = address.trim()
+        if !clean.is_empty() { result.push(clean.clone()) }
+    }
+    result
+}
+
+test "a held reply preserves the provider draft and requires both reply identifiers" {
+    let draft = Compose { to: "a@example.org, b@example.org", cc: "", bcc: "", subject: "Hello", html: "Hi", message: .Some("m"), conversation: .Some("t"), draft: "file-draft", session: "s", now: 500, hold: 5000 }
+    let intent = freeze(draft)
+    assert intent.is_some()
+    if intent is .Some(v) {
+        assert v.to.len() == 2
+        assert v.sendAtMs == 5500
+        assert v.providerDraftId == "file-draft"
+    }
+    assert freeze(Compose { conversation: .None, ..draft.clone() }).is_none()
+}
+
+test "drafts in the same conversation can be edited independently" {
+    let m = Message { id: "1", thread: "a", subject: "", sender: "", preview: "", roles: ["draft"], read: true, starred: false, time: 1 }
+    let q = Query { checked: [], folder: "draft", search: "", messages: [m.clone(), Message { id: "2", ..m.clone() }, Message { id: "3", roles: ["inbox"], ..m.clone() }] }
+    let p = select_threads(q.messages,q.folder,q.search,q.checked)
+    assert p.threads.len() == 2
+    assert p.threads[1].members[0] == 1
+}
+
+test "bulk actions include visible thread members once and omit hidden selections" {
+    let m = Message { id: "1", thread: "a", subject: "blue", sender: "", preview: "", roles: ["inbox"], read: true, starred: false, time: 1 }
+    let q = Query { folder: "inbox", search: "blue", checked: ["b","a","a","missing"], messages: [
+        m.clone(), Message { id: "2", roles: ["sent"], ..m.clone() },
+        Message { id: "3", thread: "b", subject: "green", ..m.clone() },
+        Message { id: "4", roles: ["trash"], ..m.clone() }
+    ] }
+    let p = select_threads(q.messages,q.folder,q.search,q.checked)
+    assert p.targets.len() == 2
+    assert p.targets[0] == 0
+    assert p.targets[1] == 1
+}
+
+@derive(std.Json)
+struct FilePart { attachmentId:str, filename:str, contentId:Option<str> = .None, mimeType:str="", size:u64=0 }
+
+test "draft badges count active reply drafts without adding them to bulk actions or read state" {
+    let m=Message { id:"a",thread:"t",subject:"Notes",sender:"",preview:"",roles:["inbox"],read:true,starred:false,time:1 }
+    let d=Message { id:"d",roles:["draft"],read:false,starred:true,..m.clone() }
+    let mail=Mailbox {items:[d.clone(),m.clone(),Message {id:"d2",..d.clone()},
+        Message {id:"other",thread:"elsewhere",..d.clone()},
+        Message {id:"deleted",removed:true,..d.clone()},Message {id:"trash",roles:["draft","trash"],..d.clone()}]}
+    let inbox=select_threads(mail.items,"inbox","",["t"])
+    assert inbox.threads.len()==1
+    assert inbox.threads[0].drafts.len()==2
+    assert inbox.threads[0].drafts[0]==0 && inbox.threads[0].drafts[1]==2
+    assert !inbox.threads[0].unread && !inbox.threads[0].starred
+    assert inbox.targets.len()==1 && inbox.targets[0]==1
+    let search=search_local(mail,"in:inbox Notes",[])
+    assert search.threads[0].drafts.len()==2
+    let drafts=select_threads(mail.items,"draft","",[])
+    assert drafts.threads.len()==3 && drafts.threads[0].drafts.len()==1
+}
+
+test "thread badges resolve user labels and categories on older replies once" {
+    let m=Message {id:"a",thread:"t",subject:"",sender:"",preview:"",roles:["inbox"],read:true,starred:false,time:1}
+    let items:Vec<Message>=[m.clone(),Message {id:"b",labels:["INBOX","project"],categories:["blue","project"],..m.clone()}]
+    let labels:Vec<Label>=[Label {id:"project",name:"Project",r#type:.None},Label {id:"blue",name:"Blue",r#type:.None}]
+    let row=select_threads(items,"inbox","",[]).threads[0]
+    let badges=row_labels(row,items,labels)
+    assert badges.len()==2 && labels[badges[0]].name=="Project" && labels[badges[1]].name=="Blue"
+}
+
+// Match the desktop mailbox query when several threads share a timestamp.
+fn sort_messages(mut items:Vec<Message>) {
+    items.sort_by {a,b=>if a.time==b.time {a.thread.cmp(b.thread)}else{b.time.cmp(a.time)}}
+}

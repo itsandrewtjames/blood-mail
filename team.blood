@@ -1,0 +1,406 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct TeamAccount {id:str}
+@derive(std.Json)
+struct TeamMembership {id:str,emailAccount:TeamAccount}
+@derive(std.Json)
+struct TeamMemberships {memberships:Vec<TeamMembership>}
+@derive(std.Json)
+struct TeamAddress {email:str}
+@derive(std.Json)
+struct TeamPeer {id:str,emailAccount:TeamAddress}
+@derive(std.Json)
+struct TeamParticipant {memberId:str,name:str}
+@derive(Copy,std.Json)
+struct TeamRights {manage:bool,comment:bool}
+@derive(std.Json)
+struct TeamShare {
+    id:str,publisherMemberId:str,revision:u64,generation:u64,
+    capabilities:TeamRights,participants:Vec<TeamParticipant>
+}
+@derive(std.Json)
+struct TeamSource {source:Option<TeamShare>,teammates:Vec<TeamPeer>}
+@derive(std.Json)
+struct TeamAuthor {name:str}
+@derive(std.Json)
+struct TeamComment {author:Option<TeamAuthor>,body:Option<str>}
+@derive(std.Json)
+struct TeamHistory {comments:Vec<TeamComment>,revision:u64,nextCursor:Option<u64>}
+@derive(std.Json)
+struct TeamThread {emailAccountId:str,threadId:str}
+@derive(std.Json)
+struct TeamGrant {memberId:str,source:TeamThread,participantMemberIds:Vec<str>}
+@derive(std.Json)
+struct TeamPost {
+    memberId:str,body:str,clientMutationId:str,mentionedMemberIds:Vec<str>,
+    expectedRevision:u64,expectedGeneration:u64
+}
+@derive(std.Json)
+struct SharedRow {id:str,publisher:str,commentCount:u64,unread:bool,muted:bool,updatedAt:str}
+@derive(std.Json)
+struct SharedList {conversations:Vec<SharedRow>}
+@derive(std.Json)
+struct SharedLetter {attachments:Vec<SharedAttachment>,from:str,subject:str,text:str,html:Option<str>}
+@derive(std.Json)
+struct SharedContent {status:str,complete:bool,messages:Vec<SharedLetter>}
+@derive(std.Json)
+struct SharedMute {memberId:str,muted:bool}
+@derive(std.Json)
+struct SharedRead {memberId:str,throughRevision:u64}
+@derive(Eq)
+enum TeamTarget {Source(ReaderKey), Inbox(str), Received(str,str)}
+enum TeamAction {File(u64,u64),Inbox, Mute(u64), Refresh, Move(bool), Read(u64), Open, Cancel, Choose(u64), Confirm, Edit(str), Mention(u64), Post, Stop, Older}
+enum TeamWork {Load, Mute(str,bool), Share(TeamGrant), Post(str,TeamPost), Stop(str,str), Older(str,u64)}
+struct TeamJob {key:TeamTarget,token:str,work:TeamWork}
+struct Discussion {letters:Vec<SharedLetter> = [],member:str,share:TeamShare,page:TeamHistory,text:str="",mention:Option<TeamParticipant> = .None}
+enum TeamPhase {
+    Expired, List(Vec<SharedRow>,u64), Queued(TeamWork), Waiting, Failed, NoTeam, Private(str,Vec<TeamPeer>),
+    Review(str,TeamPeer), Active(Discussion), Revoke(Discussion)
+}
+struct TeamPanel {lease:SharedLease = .Inactive,key:TeamTarget,token:str,phase:TeamPhase}
+struct TeamResult {key:TeamTarget,token:str,phase:TeamPhase}
+
+fn team_member(list:TeamMemberships,owner:str)->Option<str> {
+    let member:Option<str> = .None
+    for item in list.memberships {
+        if item.emailAccount.id==owner {
+            if member.is_some() || item.id.is_empty() {return .None}
+            member=.Some(item.id.clone())
+        }
+    }
+    move member
+}
+
+fn team_owner(key:TeamTarget)->str {
+    match key {
+        .Source(k)=>k.owner.clone()
+        .Inbox(owner) | .Received(owner,_)=>owner.clone()
+    }
+}
+
+fn team_fetch(mut server:Server,job:TeamJob)->TeamPhase needs {http.Client} {
+    if server.account.is_empty() || server.account!=team_owner(job.key) {return .Failed}
+    server.error=""
+    let root="/api/team-comments/conversations"
+    let list=std.json.decode<TeamMemberships>(request(mut server,root,"GET","")) ?? return .Failed
+    let member=team_member(list,server.account) ?? return .NoTeam
+    let query="memberId=${url_part(member)}"
+    if job.key is .Inbox(_) {
+        if job.work is .Mute(id,muted) {
+            let change=SharedMute {memberId:member.clone(),muted}
+            let _=request(mut server,"$root/${url_part(id)}/mute","POST",std.json.encode(change))
+            if !server.error.is_empty() {return .Failed}
+        }
+        let rows=std.json.decode<SharedList>(request(mut server,"$root?$query","GET","")) ?? return .Failed
+        if job.work is .Mute(id,muted) {
+            for i in 0..rows.conversations.len() {
+                if rows.conversations[i].id==id {
+                    if rows.conversations[i].muted!=muted {return .Failed}
+                    return .List(move rows.conversations,i)
+                }
+            }
+        }
+        return .List(move rows.conversations,0)
+    }
+    let before=""
+    match job.work {
+        .Load=>{}
+        .Mute(_,_)=>return .Failed
+        .Share(grant)=>{
+            let .Source(key)=job.key else {return .Failed}
+            if grant.memberId!=member || grant.source.emailAccountId!=server.account || grant.source.threadId!=key.thread {return .Failed}
+            let shared=std.json.decode<TeamShare>(request(mut server,root,"POST",std.json.encode(grant))) ?? return .Failed
+            if shared.publisherMemberId!=member {return .Failed}
+        }
+        .Post(id,post)=>{
+            if post.memberId!=member {return .Failed}
+            let saved=std.json.decode<TeamComment>(request(mut server,"$root/${url_part(id)}/comments","POST",std.json.encode(post))) ?? return .Failed
+            if saved.body.is_none() {return .Failed}
+        }
+        .Stop(id,owner)=>{
+            if owner!=member {return .Failed}
+            let _=request(mut server,"$root/${url_part(id)}?$query","DELETE","")
+            if !server.error.is_empty() {return .Failed}
+        }
+        .Older(_,cursor)=>before="&beforeRevision=$cursor"
+    }
+    let letters=Vec.new<SharedLetter>()
+    let share=match job.key {
+        .Inbox(_)=>return .Failed
+        .Source(key)=>{
+            let data=request(mut server,"$root?$query&emailAccountId=${url_part(server.account)}&threadId=${url_part(key.thread)}","GET","")
+            let source=std.json.decode<TeamSource>(data) ?? return .Failed
+            let .Some(info)=source.source else {return .Private(move member,move source.teammates)}
+            if info.publisherMemberId!=member || !info.capabilities.manage || info.id.is_empty() {return .Failed}
+            info.clone()
+        }
+        .Received(_,id)=>{
+            let path="$root/${url_part(id)}"
+            let info=std.json.decode<TeamShare>(request(mut server,"$path?$query","GET","")) ?? return .Failed
+            if info.id!=id {return .Failed}
+            let data=request(mut server,"$path/messages?$query","GET","")
+            let thread=std.json.decode<SharedContent>(data) ?? return .Failed
+            if thread.status!="available" || !thread.complete || thread.messages.is_empty() {return .Failed}
+            letters=move thread.messages
+            move info
+        }
+    }
+    if job.work is .Older(id,_) && id!=share.id {return .Failed}
+    let history=request(mut server,"$root/${url_part(share.id)}/comments?$query&limit=100$before","GET","")
+    let page=std.json.decode<TeamHistory>(history) ?? return .Failed
+    if page.revision!=share.revision {return .Failed}
+    if job.key is .Received(_,_) && before.is_empty() {
+        let mark=SharedRead {memberId:member.clone(),throughRevision:page.revision}
+        let _=request(mut server,"$root/${url_part(share.id)}/read","POST",std.json.encode(mark))
+        if !server.error.is_empty() {return .Failed}
+    }
+    .Active(Discussion {letters:move letters,member:move member,share:move share,page:move page})
+}
+
+fn team_current(s:State,p:TeamPanel)->bool {
+    if s.offline || s.writing || s.server.account.is_empty() || s.server.account!=team_owner(p.key) || s.mail.owner!=s.server.account {return false}
+    if p.key is .Source(key) {return reader_key(s,s.focus)==.Some(key.clone())}
+    true
+}
+
+fn start_team(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Team(p)=s.panel else {return false}
+    let .Queued(work)=p.phase else {return false}
+    if !team_current(s,p) {return false}
+    let job=TeamJob {key:p.key.clone(),token:p.token.clone(),work:work.clone()}
+    if requests.try_send(.Team(s.server.clone(),move job)) is .Ok(_) {
+        s.panel=.Team(TeamPanel {key:p.key.clone(),token:p.token.clone(),phase:.Waiting})
+        return true
+    }
+    false
+}
+
+fn accept_team(mut s:State,move result:TeamResult,now:u64=0)->bool {
+    let .Team(p)=s.panel else {return false}
+    if !(p.phase is .Waiting) || p.token!=result.token || p.key!=result.key || !team_current(s,p) {return false}
+    let lease=if result.key is .Received(_,_) && result.phase is .Active(_) {SharedLease.Valid(now+15000)}else{SharedLease.Inactive}
+    s.panel=.Team(TeamPanel {lease:move lease,key:move result.key,token:move result.token,phase:move result.phase})
+    true
+}
+
+fn team_event(mut s:State,move action:TeamAction) needs {std.sys.Random} {
+    if s.offline || s.writing || s.server.account.is_empty() || s.server.account!=s.mail.owner {return}
+    if action is .Open || action is .Inbox {
+        let key=if action is .Open {TeamTarget.Source(reader_key(s,s.focus) ?? return)}else{TeamTarget.Inbox(s.server.account.clone())}
+        let token=action_id()
+        if !token.is_empty() {s.panel=.Team(TeamPanel {key:move key,token:move token,phase:.Queued(.Load)})}
+        return
+    }
+    let .Team(panel)=s.panel else {return}
+    if !team_current(s,panel) {return}
+    let p=panel.clone()
+    match action {
+        .Open | .Inbox=>return
+        .File(j,k)=>{
+            let .Valid(until)=panel.lease else {return}
+            let .Active(d)=panel.phase else {return}
+            if j>=d.letters.len() || k>=d.letters[j].attachments.len() {return}
+            let part=d.letters[j].attachments[k]
+            p.lease=.Download(SharedFile {letter:j,index:k,name:part.filename.clone(),size:part.size},until)
+        }
+        .Refresh=>{
+            if p.phase is .Waiting || p.phase is .Queued(_) {return}
+            p.phase=.Queued(.Load)
+        }
+        .Move(down)=>{
+            let .List(rows,i)=panel.phase else {return}
+            if rows.is_empty() {return}
+            let next=if down && i+1<rows.len() {i+1}else if !down && i>0 {i-1}else{return}
+            p.phase=.List(rows.clone(),next)
+        }
+        .Mute(i)=>{
+            let .List(rows,_)=panel.phase else {return}
+            if i>=rows.len() || rows[i].id.is_empty() {return}
+            p.phase=.Queued(.Mute(rows[i].id.clone(),!rows[i].muted))
+        }
+        .Read(i)=>{
+            let .List(rows,_)=panel.phase else {return}
+            if i>=rows.len() || rows[i].id.is_empty() {return}
+            p.key=.Received(s.server.account.clone(),rows[i].id.clone())
+            p.phase=.Queued(.Load)
+        }
+        .Cancel=>{
+            let .Revoke(d)=p.phase else {return}
+            p.phase=.Active(d.clone())
+        }
+        .Choose(i)=>{
+            let .Private(member,peers)=p.phase else {return}
+            if i>=peers.len() {return}
+            p.phase=.Review(member.clone(),peers[i].clone())
+        }
+        .Confirm=>{
+            if p.phase is .Review(member,peer) {
+                let .Source(key)=p.key else {return}
+                p.phase=.Queued(.Share(TeamGrant {memberId:member.clone(),source:TeamThread {emailAccountId:key.owner.clone(),threadId:key.thread.clone()},participantMemberIds:[peer.id.clone()]}))
+            }else if p.phase is .Revoke(d) {
+                p.phase=.Queued(.Stop(d.share.id.clone(),d.member.clone()))
+            }else{return}
+        }
+        .Stop | .Edit(_) | .Mention(_) | .Post | .Older=>{
+            let .Active(current)=p.phase else {return}
+            let d=current.clone()
+            match action {
+                .Stop=>{
+                    if !d.share.capabilities.manage || d.member!=d.share.publisherMemberId {return}
+                    p.phase=.Revoke(move d)
+                }
+                .Older=>{
+                    let cursor=d.page.nextCursor ?? return
+                    if !d.text.is_empty() {return}
+                    p.phase=.Queued(.Older(d.share.id.clone(),cursor))
+                }
+                .Edit(text)=>{
+                    d.text=move text
+                    p.phase=.Active(move d)
+                }
+                .Mention(i)=>{
+                    if i>=d.share.participants.len() || d.share.participants[i].memberId==d.member {return}
+                    if d.mention is .Some(person) && person.memberId==d.share.participants[i].memberId {
+                        d.mention=.None
+                    }else{d.mention=.Some(d.share.participants[i].clone())}
+                    p.phase=.Active(move d)
+                }
+                .Post=>{
+                    if !d.share.capabilities.comment || d.text.trim().is_empty() || d.text.len()>9800 {return}
+                    let ids=Vec.new<str>()
+                    let body=d.text.trim().clone()
+                    if d.mention is .Some(person) {
+                        ids.push(person.memberId.clone())
+                        body="@${person.name} $body"
+                    }
+                    let id=action_id()
+                    if id.is_empty() {return}
+                    p.phase=.Queued(.Post(d.share.id.clone(),TeamPost {memberId:d.member.clone(),body:move body,clientMutationId:move id,mentionedMemberIds:move ids,expectedGeneration:d.share.generation,expectedRevision:d.share.revision}))
+                }
+                _=>return
+            }
+        }
+    }
+    s.panel=.Team(move p)
+}
+
+fn team_text(move text:str)->Msg {.Team(.Edit(move text))}
+
+fn draw_team(s:State,p:TeamPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let title=font(mut v,colors.text,22.0,true)
+    let strong=font(mut v,colors.text,15.0,true)
+    let body=font(mut v,colors.text,15.0,false)
+    let muted=font(mut v,colors.secondary,14.0,false)
+    v.text("title",if p.key is .Inbox(_) {"Shared conversations"}else{"Team comments"},title)
+    if !team_current(s,p) {v.text("missing","Reopen the thread when connected.",muted);return}
+    if p.key is .Source(_) {
+        let i=s.selected ?? return
+        let members=s.visible.threads[i].members
+        v.text_box("subject",s.mail.items[reader_member(members,s.focus)].subject,.Fill,.Hug,strong)
+    }else if p.key is .Received(_,_) {
+        chip(mut v,colors,"inbox","All shared conversations",.Team(.Inbox))
+    }
+    match p.phase {
+        .List(rows,selected)=>{
+            v.row("tools",ui.Box {w:.Fill,align:.Center,gap:10.0}) {mut v =>
+                v.text("help","J / K   Navigate      ↩   Open      M   Toggle mute",muted)
+                v.space()
+                if selected<rows.len() {
+                    chip(mut v,colors,"mute",if rows[selected].muted {"Unmute"}else{"Mute"},.Team(.Mute(selected)))
+                }
+                chip(mut v,colors,"refresh","Refresh",.Team(.Refresh))
+            }
+            if rows.is_empty() {v.text("empty","No shared conversations for this account.",body)}
+            let start=(selected/7)*7
+            for n in start..rows.len() {
+                if n>=start+7 {break}
+                let row=rows[n]
+                let status=if row.unread {"Unread"}else if row.muted {"Muted"}else{"Read"}
+                v.row("item$n",ui.Box {w:.Fill,align:.Center,gap:16.0,pad:ui.Insets.all(15.0),style:surface(mut v,colors.card,8.0)}) {mut v =>
+                    v.on_click(.Team(.Read(n)))
+                    v.text("marker",if n==selected {"›"}else{" "},title)
+                    v.text_box("publisher",row.publisher,.Fill,.Hug,strong)
+                    v.text("count",if row.commentCount==1 {"1 comment"}else{"${row.commentCount} comments"},muted)
+                    v.text("status",status,if row.unread {strong}else{muted})
+                    v.text("date",local_timestamp(s.zone,row.updatedAt),muted)
+                }
+            }
+            if rows.len()>7 {
+                v.row("pages",ui.Box {align:.Center,gap:12.0}) {mut v =>
+                    if selected>0 {chip(mut v,colors,"prev","Previous",.Team(.Move(false)))}
+                    v.text("position","${selected+1} of ${rows.len()}",muted)
+                    if selected+1<rows.len() {chip(mut v,colors,"next","Next",.Team(.Move(true)))}
+                }
+            }
+        }
+        .Waiting | .Queued(_)=>v.text("loading","Checking team access…",muted)
+        .Expired=>v.text_box("expired","Access to this discussion could not be confirmed. Reopen Shared conversations to check your access.",.Fill,.Hug,body)
+        .NoTeam=>v.text("none","No unique team membership for this account.",muted)
+        .Failed=>{
+            v.text("failed","Couldn’t confirm this discussion. Refresh before trying again.",body)
+            chip(mut v,colors,"refresh","Refresh",.Team(.Refresh))
+        }
+        .Private(_,peers)=>{
+            v.text("private","Private thread   ·   Choose a teammate to review sharing.",muted)
+            if peers.is_empty() {v.text("empty","No teammates available.",body)}
+            for n in 0..peers.len() {chip(mut v,colors,"peer$n",peers[n].emailAccount.email,.Team(.Choose(n)))}
+        }
+        .Review(_,peer)=>{
+            v.text_box("who","Share this thread with ${peer.emailAccount.email}?",.Fill,.Hug,strong)
+            v.text_box("scope","This grants access to the conversation, including messages, attachments and team comments. Only share with someone who should see the full thread.",.Fill,.Hug,body)
+            chip(mut v,colors,"confirm","Share thread   ⌘ ↩",.Team(.Confirm))
+            chip(mut v,colors,"cancel","Cancel",.Team(.Open))
+        }
+        .Revoke(_)=>{
+            v.text("question","Stop sharing with all teammates?",strong)
+            v.text_box("details","Teammates will lose access. This does not erase comments or copies they already saved.",.Fill,.Hug,body)
+            chip(mut v,colors,"confirm","Stop sharing   ⌘ ↩",.Team(.Confirm))
+            chip(mut v,colors,"cancel","Cancel",.Team(.Cancel))
+        }
+        .Active(d)=>{
+            if !d.letters.is_empty() {
+                v.text_box("subject",d.letters[0].subject,.Fill,.Hug,strong)
+                for j in 0..d.letters.len() {
+                    let letter=d.letters[j]
+                    let text=if letter.text.trim().is_empty() {blocks_text(html_blocks(letter.html ?? ""))}else{letter.text.clone()}
+                    v.col("letter$j",ui.Box {w:.Fill,gap:8.0,pad:ui.Insets.all(14.0),style:surface(mut v,colors.card,10.0)}) {mut v =>
+                        v.text_box("from",letter.from,.Fill,.Hug,strong)
+                        v.text_box("message",text,.Fill,.Hug,body)
+                        for k in 0..letter.attachments.len() {
+                            let filename=safe_file_name(letter.attachments[k].filename)
+                            chip(mut v,colors,"attachment$k","Download   $filename",.Team(.File(j,k)))
+                        }
+                    }
+                }
+            }
+            v.row("controls",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+                v.text("private","Private discussion   ·   Never sent as email",muted)
+                v.space()
+                chip(mut v,colors,"refresh","Refresh",.Team(.Refresh))
+                if d.share.capabilities.manage {chip(mut v,colors,"stop","Stop sharing",.Team(.Stop))}
+            }
+            for n in 0..d.share.participants.len() {
+                let person=d.share.participants[n]
+                if person.memberId!=d.member {
+                    chip(mut v,colors,"person$n","@${person.name}",.Team(.Mention(n)))
+                }
+            }
+            if d.share.capabilities.comment {
+                if d.mention is .Some(person) {v.text("mention","Mentioning @${person.name}",strong)}
+                let field=v.style(ui.Style {bg:.Some(color(colors.card)),color:.Some(color(colors.text)),font:ui.Font.sized(16.0,0u8),pad:ui.Insets.xy(12.0,5.0)})
+                v.field("comment","Write a private comment…",d.text,ui.FieldSpec {h:.Fixed(46.0),style:field},team_text)
+                chip(mut v,colors,"post","Post comment   ⌘ ↩",.Team(.Post))
+            }
+            if d.page.nextCursor.is_some() && d.text.is_empty() {chip(mut v,colors,"older","Earlier comments",.Team(.Older))}
+            if d.page.comments.is_empty() {v.text("empty","No comments yet.",muted)}
+            for n in 0..d.page.comments.len() {
+                let c=d.page.comments[n]
+                v.col("entry$n",ui.Box {w:.Fill,gap:8.0,pad:ui.Insets.all(16.0),style:surface(mut v,colors.card,10.0)}) {mut v =>
+                    v.text("author",if c.author is .Some(person) {person.name.clone()}else{"Former teammate"},strong)
+                    v.text_box("body",c.body ?? "Comment removed",.Fill,.Hug,body)
+                }
+            }
+        }
+    }
+}

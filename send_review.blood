@@ -1,0 +1,99 @@
+namespace bloodmail
+
+@derive(Copy)
+enum Delivery { Now, Done, Demo(u64), Later(u64,Option<u64>) }
+struct SendReview { delivery:Delivery, missing:bool, failed:bool, placeholder:str }
+
+fn delivery_message(delivery:Delivery)->Msg {
+    match delivery {
+        .Now => .Send
+        .Done => .SendDone
+        .Demo(delay) => .DemoLater(delay)
+        .Later(at,reminder) => .SendLater(at,reminder)
+    }
+}
+
+fn mentions_file(text:str)->bool {
+    let words=fold(text)
+    if words.contains("pièce jointe") || words.contains("pièces jointes") {return true}
+    let token=""
+    let ci=false
+    for ch in words.chars() {
+        if std.text.is_alphanumeric(ch) || ch==95 {
+            token.push_char(ch)
+        } else {
+            if file_word(token) || (ci && token=="joint") {return true}
+            ci=token=="ci" && ch==45
+            token=""
+        }
+    }
+    file_word(token) || (ci && token=="joint")
+}
+
+fn file_word(word:str)->bool {
+    match word {
+        "attach" | "attached" | "attaching" | "attachment" | "attachments" | "enclosed" |
+        "adjunto" | "adjunta" | "adjuntos" | "adjuntas" | "anexo" | "anexos" | "anexado" |
+        "anbei" | "anhang" | "angehängt" | "allegato" | "allegati" | "bijlage" | "bijgevoegd" => true
+        _ => false
+    }
+}
+
+fn unfilled(text:str)->str {
+    let candidate=""
+    let count=0u64
+    for ch in text.chars() {
+        if ch==91 {candidate="[";count=0}
+        else if !candidate.is_empty() {
+            if ch==93 && count>0 {return "$candidate]"}
+            if ch==10 || ch==13 || ch==93 || count>=60 {candidate=""}
+            else {candidate.push_char(ch);count+=1}
+        }
+    }
+    ""
+}
+
+fn review_delivery(mut s:State,move delivery:Delivery)->bool {
+    if recipients(s.draft.to).is_empty() || s.draft.files_unconfirmed || s.draft.upload.is_some() {return false}
+    let body=s.draft.body
+    let end=body.find("---------- Forwarded message ----------\nFrom: ") ?? body.len()
+    let text=body[0..end]
+    let missing=s.draft.forward.is_none() && s.draft.attachments.is_empty() && mentions_file(text)
+    let placeholder=unfilled(text)
+    let failed=s.draft.attachment_failed
+    if !(delivery is .Done) && !failed && !missing && placeholder.is_empty() {return false}
+    s.panel=.SendReview(SendReview {delivery:move delivery,missing,failed,placeholder:move placeholder})
+    true
+}
+
+fn review_view(review:SendReview,colors:Palette,mut v:ui.View<Msg>) {
+    let width=std.num.min(460.0,v.width()-32.0)
+    let later=review.delivery is .Later(_,_) || review.delivery is .Demo(_)
+    let done=review.delivery is .Done
+    let heading=if done {"Send and mark done?"}else if later {"Schedule anyway?"}else{"Send anyway?"}
+    let label=if done {"Send & archive"}else if later {"Schedule anyway"}else{"Send anyway"}
+    let shell=v.style(ui.Style {bg:.Some(color(colors.background)),border:.Some(color(colors.composeBorder)),border_w:1.0,radius:14.0})
+    let normal=font(mut v,colors.text,14.0,false)
+    v.row("review",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,style:v.style(ui.Style {overlay:true,bg:.Some(ui.Color.from_rgb(0x08090c,0.58))})}) {mut v =>
+        v.col("check",ui.Box {w:.Fixed(width),h:.Hug,pad:ui.Insets.all(22.0),gap:14.0,style:shell}) {mut v =>
+            v.key(.Escape,ui.Mods {},.Back)
+            v.text("heading",heading,font(mut v,colors.text,20.0,true))
+            if done {
+                v.key(.Enter,ui.Mods {cmd:true},.ApproveDelivery)
+                v.text_box("explain","Archive the current inbox messages after delivery. Undo send keeps them in your inbox.",.Fill,.Hug,normal)
+            }
+            if review.failed {v.text_box("file","An attachment was left out. Go back to attach it or continue without it.",.Fill,.Hug,normal)}
+            else if review.missing {v.text_box("file","You mention an attachment, but nothing is attached.",.Fill,.Hug,normal)}
+            if !review.placeholder.is_empty() {v.text_box("blank","Unfilled placeholder: ${review.placeholder}",.Fill,.Hug,normal)}
+            v.row("actions",ui.Box {w:.Fill,h:.Fixed(36.0),align:.Center,gap:12.0}) {mut v =>
+                v.space()
+                chip(mut v,colors,"back","Go back   Esc",.Back)
+                v.on_key(.Escape,ui.Mods {},.Back)
+                v.row("confirm",ui.Box {w:.Fixed(150.0),h:.Fixed(36.0),align:.Center,justify:.Center,style:surface(mut v,colors.primary,8.0)}) {mut v =>
+                    v.on_click(.ApproveDelivery)
+                    v.text("label",label,font(mut v,0xffffff,14.0,true))
+                }
+            }
+        }
+    }
+}

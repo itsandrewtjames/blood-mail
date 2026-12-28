@@ -1,0 +1,81 @@
+namespace bloodmail
+
+fn alert_fixture(s:State)->PollResult {
+    let mail=s.mail.clone()
+    mail.items.push(Message {id:"fresh",thread:"different",time:110,read:false,..mail.items[0].clone()})
+    PollResult {owner:"a",base:0,sequence:1,mail:.Some(move mail),error:""}
+}
+
+test "only a current background poll with new unread inbox mail may alert" {
+    let s=State {server:delta_server(),mail:delta_fixture()}
+    let reply=alert_fixture(s)
+    assert incoming_alert(s,.Reading,reply,100,120).is_none()
+    s.pane.alerts=true
+    for phase in [PollPhase.Manual,.Connecting,.Discard] {assert incoming_alert(s,phase,reply,100,120).is_none()}
+    assert incoming_alert(s,.Reading,reply,110,120).is_none()
+    assert incoming_alert(s,.Reading,reply,100,109).is_none()
+    assert incoming_alert(s,.Reading,reply,100,300110).is_none()
+    assert incoming_alert(s,.Reading,reply,100,120).is_some()
+    s.mail.items.push(Message {id:"fresh",time:110,..s.mail.items[0].clone()})
+    assert incoming_alert(s,.Reading,reply,100,120).is_none()
+    s.server.account="other"
+    assert incoming_alert(s,.Reading,reply,100,120).is_none()
+}
+
+test "an opaque notification click opens exactly the arriving conversation once" {
+    provide {ui.desktop.Host.Memory} {
+        let s=State {server:delta_server(),mail:delta_fixture(),pane:ReadingPane {alerts:true}}
+        filter_mail(mut s)
+        let reply=alert_fixture(s)
+        let .Some(alert)=incoming_alert(s,.Reading,reply,100,120) else {assert false;return}
+        assert apply_poll(mut s,.Reading,move reply,120)
+        let active:Option<MailAlert> = .None
+        assert post_alert(mut active,alert.clone())
+        let notes=ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes.len()==1 && notes[0].body=="New mail in your inbox" && notes[0].title=="Blood Mail"
+        assert notes[0].identifier==.Some(alert.key.clone())
+        ui.desktop.MemoryDesktopCtrl.push_notification_click("unknown")
+        assert !check_alert(mut active,mut s,125)
+        ui.desktop.MemoryDesktopCtrl.push_notification_click(alert.key)
+        assert check_alert(mut active,mut s,130)
+        let .Some(i)=s.selected else {assert false;return}
+        assert s.visible.threads[i].id=="different"
+        assert s.navigation.past.len()==1
+        assert active.is_none() && ui.desktop.MemoryDesktopCtrl.dismissed_notifications()==[alert.key.clone()]
+    }
+}
+
+test "notification clicks cannot cross accounts or replace a draft or open stale mail" {
+    for event in ["switch","read","draft","disable","expired","trash","locked"] {
+        provide {ui.desktop.Host.Memory} {
+            let s=State {server:delta_server(),mail:delta_fixture(),pane:ReadingPane {alerts:true}}
+            filter_mail(mut s)
+            let reply=alert_fixture(s)
+            let .Some(alert)=incoming_alert(s,.Reading,reply,100,120) else {assert false;return}
+            assert apply_poll(mut s,.Reading,move reply,120)
+            let active:Option<MailAlert> = .None
+            assert post_alert(mut active,alert.clone())
+            ui.desktop.MemoryDesktopCtrl.push_notification_click(alert.key)
+            if event=="switch" {s.server.account="b"}
+            if event=="read" {s.mail.items[4].read=true}
+            if event=="draft" {s.writing=true;s.draft.body="keep"}
+            if event=="disable" {s.pane.alerts=false}
+            if event=="trash" {s.mail.items[4].roles=["trash"]}
+            if event=="locked" {s.panel=.Locked}
+            assert !check_alert(mut active,mut s,if event=="expired" {300110}else{125})
+            assert active.is_none() && s.selected.is_none()
+            if event=="draft" {assert s.writing && s.draft.body=="keep"}
+        }
+    }
+}
+
+test "failed notification delivery leaves no clickable route" {
+    provide {ui.desktop.Host.Memory} {
+        let s=State {server:delta_server(),mail:delta_fixture(),pane:ReadingPane {alerts:true}}
+        let .Some(alert)=incoming_alert(s,.Reading,alert_fixture(s),100,120) else {assert false;return}
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        let active:Option<MailAlert> = .None
+        assert !post_alert(mut active,move alert)
+        assert active.is_none() && ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
+    }
+}

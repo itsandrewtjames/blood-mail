@@ -1,0 +1,106 @@
+namespace bloodmail
+
+test "shrinking a range removes only the far end and resolves message IDs across threads" {
+    let s=saved_state()
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    extend_range(mut s,true)
+    assert s.checked.len()==2 && s.cursor==1
+    let ids=target_ids(s)
+    assert ids.contains("m1") && ids.contains("m3")
+    extend_range(mut s,false)
+    assert s.checked.len()==1 && s.cursor==0
+    let first=target_ids(s)
+    assert first.len()<ids.len()
+    assert first.contains(s.mail.items[s.visible.threads[0].members[0]].id)
+}
+
+test "command filters dispatch the original index even with hidden nonmatches" {
+    let s=saved_state()
+    s.splits=[Split {id:"all",name:"All"},Split {id:"news",name:"Reading"}]
+    let menu=command_menu(s,"READING")
+    assert menu.choices.len()==1
+    let .Tab(i)=menu.choices[0].action else {assert false;return}
+    assert i==1
+    let reminders=command_menu(s,"snooze")
+    assert reminders.choices.len()==1 && reminders.choices[0].action is .Folder(8)
+}
+
+test "jumps respect search focus and share the selection anchor with arrow keys" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        let s=saved_state()
+        filter_mail(mut s)
+        s.layout.field_focused=true
+        update(mut s,.Jump(.Last,true,500.0))
+        assert s.cursor==0 && s.checked.is_empty()
+        s.layout.field_focused=false
+        update(mut s,.Jump(.Last,false,500.0))
+        assert s.cursor==1 && s.checked.is_empty()
+        update(mut s,.Jump(.First,true,500.0))
+        assert s.cursor==0 && s.checked.len()==2
+        update(mut s,.Extend(true))
+        assert s.checked.len()==1 && s.checked[0]==s.visible.threads[1].id
+        update(mut s,.Jump(.First,false,500.0))
+        update(mut s,.Jump(.PageUp,true,500.0))
+        assert s.checked.len()==2 && s.checked.contains(s.visible.threads[0].id) && s.checked.contains(s.visible.threads[1].id)
+    }
+}
+
+test "range reversal preserves individual checks including rows inside the range" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        let s=State {server:Server {}}
+        for id in ["a","b","c","d","e"] {
+            s.visible.threads.push(Thread {id:id.clone(),members:[],unread:false,starred:false})
+        }
+        update(mut s,.Toggle(4))
+        update(mut s,.Toggle(1))
+        update(mut s,.Extend(true))
+        update(mut s,.Extend(true))
+        assert s.checked.len()==4 && s.checked.contains("a") && s.checked.contains("b") && s.checked.contains("c") && s.checked.contains("e")
+        update(mut s,.Extend(false))
+        update(mut s,.Extend(false))
+        assert s.checked.len()==3 && s.checked.contains("a") && s.checked.contains("b") && s.checked.contains("e")
+        update(mut s,.Toggle(1))
+        update(mut s,.Extend(true))
+        assert s.checked.len()==3 && s.checked.contains("b") && s.checked.contains("e")
+        update(mut s,.Extend(false))
+        assert s.checked.len()==2 && s.checked.contains("a") && s.checked.contains("e")
+    }
+}
+
+test "shift click follows the last toggle by ID across reordering and resets on escape" {
+    provide {std.sys.Host,http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+        let s=State {server:Server {}}
+        for id in ["a","b","c","d","e"] {
+            s.visible.threads.push(Thread {id:id.clone(),members:[],unread:false,starred:false})
+        }
+        update(mut s,.RangeClick(3))
+        assert s.checked.len()==1 && s.checked.contains("d")
+        update(mut s,.RangeClick(1))
+        assert s.checked.len()==3 && s.checked.contains("b") && s.checked.contains("c")
+        update(mut s,.Toggle(4))
+        s.visible.threads.remove(0)?
+        update(mut s,.RangeClick(2))
+        assert s.checked.len()==4 && s.checked.contains("e")
+        update(mut s,.Back)
+        update(mut s,.RangeClick(0))
+        assert s.checked.len()==1 && s.checked.contains("b")
+        s.visible.threads.remove(0)?
+        update(mut s,.RangeClick(1))
+        assert s.checked.len()==2 && s.checked.contains("d")
+    }
+}
+
+test "period scopes commands to the open conversation and keeps its focused message" {
+    let s=saved_state()
+    filter_mail(mut s)
+    assert thread_actions(s,"").choices.is_empty()
+    open_thread(mut s,0)
+    let menu=thread_actions(s,"recipients")
+    assert menu.kind is .ThreadActions && menu.choices.len()==1
+    let .Headers(n)=menu.choices[0].action else {assert false;return}
+    assert n==s.focus
+    assert thread_actions(s,"sign out").choices.is_empty()
+    assert thread_actions(s,"go to").choices.is_empty()
+    assert thread_actions(s,"archive").choices[0].action is .Change("archive")
+}

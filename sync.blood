@@ -1,0 +1,316 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SplitFilter { kind: str, value: Option<str> = .None }
+
+@derive(std.Json)
+struct Split {
+    id: str, name: str, bundleInInbox:bool=false, matchAll: bool = true, hideFromAll: bool = false,
+    filters: Vec<SplitFilter> = [], preferred: bool = false, originalName: Option<str> = .None
+}
+
+@derive(std.Json)
+struct SplitSettings { groupBySender:bool=false, bundleInbox:bool=false, splits: Vec<Split>, defaultSplitId: Option<str> }
+
+fn load_splits(mut server: Server,mut grouping:Grouping) -> Vec<Split> needs { http.Client } {
+    let data = request(mut server,"/api/mail/settings","GET","")
+    if !server.error.is_empty() { return [] }
+    let caps = request(mut server,"/api/mail/v1/accounts/${server.account}/capabilities","GET","")
+    let strategy = std.json.Cursor.new(caps).str_or("strategy","") ?? ""
+    let settings = std.json.decode<SplitSettings>(data) catch { std.json.Bad { .. } => {
+        server.error = "Invalid inbox settings"
+        return []
+    } }
+    grouping=Grouping {bundleInbox:settings.bundleInbox,groupBySender:settings.groupBySender}
+    split_tabs(move settings, strategy == "account_history")
+}
+
+fn split_tabs(move settings: SplitSettings, google: bool) -> Vec<Split> {
+    let tabs = settings.splits.clone()
+    for i in 0..tabs.len() {
+        let tab = tabs[i].name.clone()
+        if !google { tabs[i].hideFromAll = false }
+        else if fold(tab.trim()) == "other" { tabs[i].originalName=.Some(tab.clone()); tabs[i].name = "$tab (custom)" }
+    }
+    if google {
+        tabs.push(Split { id: "other-inbox", name: "Other" })
+    }
+    if settings.defaultSplitId is .Some(id) {
+        for tab in mut tabs { tab.preferred = tab.id == id }
+    }
+    move tabs
+}
+
+fn preferred_split(splits: Vec<Split>) -> u64 {
+    for i in 0..splits.len() { if splits[i].preferred { return i } }
+    0
+}
+
+fn split_address(header: str, wanted: str) -> bool {
+    let normalized = fold(address(header).trim())
+    let target = fold(wanted.trim())
+    if target.starts_with("@") { normalized.ends_with(target) }
+    else { normalized == target }
+}
+
+fn split_condition(m: Message, filter: SplitFilter, now_ms: u64) -> bool {
+    if filter.kind == "UNREAD" { return !m.read }
+    if filter.kind == "STARRED" { return m.starred }
+    let .Some(value) = filter.value else { return false }
+    if value.is_empty() { return false }
+    if filter.kind == "LABEL" { return m.labels.contains(value) }
+    if filter.kind == "CATEGORY" {
+        return m.section == value || m.categories.contains(value) || m.labels.contains(value)
+    }
+    if filter.kind == "FROM" { return split_address(m.sender,value) }
+    if filter.kind == "TO" {
+        for addr in m.to { if split_address(addr,value) { return true } }
+        for addr in m.cc { if split_address(addr,value) { return true } }
+    }
+    if filter.kind == "OLDER_THAN" {
+        let days: u64 = if value == "3d" { 3 } else if value == "1w" { 7 } else if value == "1m" { 30 } else { return false }
+        let window = days*86_400_000
+        return now_ms > window && m.time < now_ms-window
+    }
+    false
+}
+
+fn matches_split(t: Thread, mail: Mailbox, split: Split, now_ms: u64) -> bool {
+    // Even for a mixed-label conversation, a conjunction must match a single inbox message.
+    for i in t.members {
+        let m = mail.items[i]
+        if m.removed || !m.roles.contains("inbox") { continue }
+        let matched = split.matchAll
+        for filter in split.filters {
+            matched = split_condition(m,filter,now_ms)
+            if matched != split.matchAll { break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+fn in_split(t: Thread, mail: Mailbox, tabs: Vec<Split>, index: u64, now_ms: u64) -> bool {
+    if index >= tabs.len() { return true }
+    let tab = tabs[index]
+    if !tab.filters.is_empty() { return matches_split(t,mail,tab,now_ms) }
+    for candidate in tabs {
+        if candidate.filters.is_empty() { continue }
+        if (tab.id == "other-inbox" || candidate.hideFromAll) && matches_split(t,mail,candidate,now_ms) { return false }
+    }
+    true
+}
+
+fn split_count(visible: Projection, mail: Mailbox, splits: Vec<Split>, index: u64, now_ms: u64) -> u64 {
+    let count: u64 = 0
+    for t in visible.threads {
+        if in_split(t,mail,splits,index,now_ms) { count += 1 }
+    }
+    count
+}
+
+fn apply_split(mut visible: Projection, mail: Mailbox, splits: Vec<Split>, index: u64, checked: Vec<str>, now_ms: u64) {
+    visible.threads.retain { t => in_split(t,mail,splits,index,now_ms) }
+    select_targets(mut visible,checked)
+}
+
+@derive(std.Json)
+struct SyncKey { accountId: str, messageId: str }
+
+fn complete_gmail(mut server: Server, mut mail: Mailbox) needs { http.Client } fails { std.json.Bad } {
+    // Gmail's normal list omits spam and trash, even when the history feed covers them.
+    let indices = Map.new<str,u64>()
+    for i in 0..mail.items.len() { indices.insert(mail.items[i].id.clone(),i) }
+    for role in ["spam","trash"] {
+        let token: Option<str> = .None
+        loop {
+            let data = post(mut server,"search","\"predicate\":{\"kind\":\"mailbox\",\"mailbox\":\"$role\"},\"page\":${std.json.encode(token)},\"pageSize\":50")
+            let page = std.json.Cursor.new(data)
+            let keys = page.field("matches")?.decode<Vec<SyncKey>>()?
+            keys.retain { key => key.accountId == server.account && indices.lookup(key.messageId).is_none() }
+            let start: u64 = 0
+            while start < keys.len() {
+                let end = std.num.min(start+20,keys.len())
+                let ids = std.json.encode(keys.slice(start,end))
+                let detail = post(mut server,"hydration","\"keys\":$ids,\"purpose\":\"body\"")
+                merge_page(mut mail,mut indices,std.json.Cursor.new(detail),server.account)?
+                start = end
+            }
+            let next = page.field("nextPage")?.decode<Option<str>>()?
+            if next.is_none() { break }
+            if next == token { server.error = "Mailbox search stopped advancing"; return }
+            token = move next
+        }
+    }
+    sort_messages(mut mail.items)
+}
+
+enum SyncStep { Done, More, Reset, Failed(str) }
+
+struct Delta {
+    original: Map<str,u64> = Map.new<str,u64>()
+    staged: Map<str,u64> = Map.new<str,u64>()
+    updates: Mailbox = Mailbox {}
+}
+
+fn stage_page(mut delta: Delta, current: Mailbox, page: std.json.Cursor, account: str) -> bool fails { std.json.Bad } {
+    // Copy only affected records. The common no-change poll builds no mailbox index.
+    let patches = page.field("changes")?
+    loop {
+        let .Some(patch) = patches.next_elem()? else { break }
+        let .Some(key) = patch.get_field("key")? else { continue }
+        if key.str_or("accountId","")? != account { return false }
+        let id = key.field("messageId")?.as_str()?
+        if delta.staged.lookup(id).is_some() { continue }
+        if delta.original.is_empty() {
+            for i in 0..current.items.len() { delta.original.insert(current.items[i].id.clone(),i) }
+        }
+        if delta.original.lookup(id) is .Some(i) {
+            delta.staged.insert(id.clone(),delta.updates.items.len())
+            delta.updates.items.push(current.items[i].clone())
+        }
+    }
+    merge_page(mut delta.updates,mut delta.staged,page,account)?
+    true
+}
+
+fn commit_delta(mut mail: Mailbox, move delta: Delta) {
+    let removed = false
+    let reorder = false
+    for m in move delta.updates.items {
+        if delta.original.lookup(m.id) is .Some(i) {
+            removed = removed || m.removed
+            reorder = reorder || m.time != mail.items[i].time || m.thread != mail.items[i].thread
+            mail.items[i] = move m
+        } else if !m.removed {
+            mail.items.push(move m)
+            reorder = true
+        }
+    }
+    if removed { mail.items.retain { m => !m.removed } }
+    if reorder { sort_messages(mut mail.items) }
+}
+
+fn read_delta(mut delta: Delta, current: Mailbox, result: std.json.Cursor, account: str,
+              mut pos: Position, request_id: str) -> SyncStep fails { std.json.Bad } {
+    if result.str_or("requestId","")? != request_id { return .Failed("Mismatched sync request") }
+    let status = result.str_or("status","")?
+    if status == "reset_required" { return .Reset }
+    if status == "blocked_auth" { return .Failed("Sign in again to sync mail") }
+    if status == "paused" {
+        let wait = result.u64_or("retryAfterMs",1000)? / 1000 + 1
+        return .Failed("Sync paused · retry in ${wait}s")
+    }
+    if status != "page" { return .Failed("Unknown sync response") }
+    let page = result.field("page")?
+    let session = page.field("session")?
+    let start = page.field("from")?.decode<Position>()?
+    let next = page.field("to")?.decode<Position>()?
+    if session.str_or("accountId","")? != account || session.str_or("generation","")? != pos.generation ||
+       page.str_or("requestId","")? != request_id || start.streamId != pos.streamId || next.streamId != pos.streamId ||
+       start.generation != pos.generation || next.generation != pos.generation || start.checkpoint != pos.checkpoint {
+        return .Failed("Unexpected mailbox checkpoint")
+    }
+    let done = page.field("roundComplete")?.as_bool()?
+    if !done && next.checkpoint == pos.checkpoint { return .Failed("Mailbox sync stopped advancing") }
+    if !stage_page(mut delta,current,page,account)? { return .Failed("Mismatched update account") }
+    pos = move next
+    if done { .Done } else { .More }
+}
+
+// Stage every account round independently: a pause, stale cursor or malformed page
+// must never advance one folder's checkpoint while dropping another folder's move.
+fn delta_round(mut server: Server, current: Mailbox, mut positions: Vec<Position>, mut delta: Delta) -> SyncStep
+    needs { http.Client } fails { std.json.Bad } {
+    let pending = Vec.new<u64>()
+    for i in 0..positions.len() { pending.push(i) }
+    let start: u64 = 0
+    while start < pending.len() {
+        let end = std.num.min(start+20,pending.len())
+        let reads = Vec.new<str>()
+        for i in start..end {
+            let position = std.json.encode(positions[pending[i]])
+            reads.push("{\"requestId\":\"delta-$i\",\"position\":$position}")
+        }
+        let payload = post(mut server,"changes/batch","\"pageSize\":20,\"reads\":[${std.text.join(reads,",")}]")
+        let results = std.json.Cursor.new(payload).field("results")?
+        for i in start..end {
+            let .Some(result) = results.next_elem()? else { return .Failed("Missing folder update") }
+            let stream = pending[i]
+            let step = read_delta(mut delta,current,result,server.account,mut positions[stream],"delta-$i")?
+            match move step {
+                .Done => {}
+                .More => pending.push(stream)
+                .Reset => return .Reset
+                .Failed(err) => return .Failed(move err)
+            }
+        }
+        if results.next_elem()?.is_some() { return .Failed("Unexpected folder update") }
+        start = end
+    }
+    .Done
+}
+
+fn rebuild_mail(mut server: Server, mut mail: Mailbox) -> bool needs { http.Client } fails { std.json.Bad } {
+    let fresh = enumerate(mut server)?
+    if fresh.positions.len() == 1 && fresh.positions[0].streamId == "primary" {
+        complete_gmail(mut server,mut fresh)?
+    }
+    if !server.error.is_empty() { return false }
+    fresh.identity=mail.identity.clone()
+    fresh.folders=mail.folders.clone()
+    fresh.grouping=mail.grouping
+    fresh.reminders=mail.reminders.clone()
+    fresh.reminders_stale=mail.reminders_stale
+    mail = move fresh
+    true
+}
+
+fn sync_round(mut server: Server, mut mail: Mailbox) -> bool needs { http.Client } fails { std.json.Bad } {
+    if mail.owner != server.account { mail = Mailbox {} }
+    if mail.positions.is_empty() { return rebuild_mail(mut server,mut mail)? }
+    let positions = mail.positions.clone()
+    let delta = Delta {}
+    let step = delta_round(mut server,mail,mut positions,mut delta)?
+    match move step {
+        .Reset => return rebuild_mail(mut server,mut mail)?
+        .Failed(err) => { server.error = move err; return false }
+        .More => return false
+        .Done => {}
+    }
+    commit_delta(mut mail,move delta)
+    mail.positions = move positions
+    true
+}
+
+fn sync_mail(mut server: Server, mut mail: Mailbox) -> bool needs { http.Client } {
+    if !server.error.is_empty() || server.account.is_empty() { return false }
+    sync_round(mut server,mut mail) catch { std.json.Bad { .. } => {
+        if server.error.is_empty() { server.error = "Incomplete mailbox update" }
+        false
+    } }
+}
+
+// Gmail may acknowledge a thread label change without returning a history entry.
+// Read back just the affected keys before projecting the folder again.
+fn readback_spam(mut server:Server, mut mail:Mailbox, ids:Vec<str>) -> bool needs {http.Client} {
+    if mail.positions.len()!=1 || mail.positions[0].streamId!="primary" {return true}
+    let delta=Delta {}
+    let start=0u64
+    while start<ids.len() {
+        let keys=Vec.new<SyncKey>()
+        let end=std.num.min(start+20,ids.len())
+        for i in start..end {
+            keys.push(SyncKey {accountId:server.account.clone(),messageId:ids[i].clone()})
+        }
+        let data=post(mut server,"hydration","\"keys\":${std.json.encode(keys)},\"purpose\":\"body\"")
+        if !server.error.is_empty() {return false}
+        if !(stage_page(mut delta,mail,std.json.Cursor.new(data),server.account) ?? false) {
+            server.error="Unable to verify spam folder changes"
+            return false
+        }
+        start=end
+    }
+    commit_delta(mut mail,move delta)
+    true
+}

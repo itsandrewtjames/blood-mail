@@ -1,0 +1,63 @@
+namespace bloodmail
+
+test "reminders keep server order and return time even for mail outside the inbox" {
+    let s=State {server:Server {},folder:SNOOZED,mail:split_fixture()}
+    let first=Reminder {threadId:"thread2",status:"PENDING",scheduledFor:"2027-01-02T03:04:05.000Z"}
+    s.mail.reminders=[first.clone(),first.clone(),Reminder {threadId:"thread1",..first.clone()}]
+    s.mail.items[2].roles=[]
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    assert s.visible.threads[0].id=="thread2"
+    assert mail_date(time.TimeZone.utc(),s.visible.threads[0].wake,"%F %H:%M")=="2027-01-02 03:04"
+    assert s.visible.threads[1].id=="thread1"
+    s.checked=["thread1","thread2"]
+    s.selected=.Some(0)
+    let only=reminder_targets(s)
+    assert only.len()==1 && only[0]=="thread2"
+    s.selected=.None
+    let requested=reminder_targets(s)
+    filter_mail(mut s)
+    finish_reminder(mut s,requested,["thread2"],.None)
+    assert s.checked.len()==1 && s.checked[0]=="thread1"
+    assert s.notice.contains("1 of 2")
+}
+
+test "custom reminder requires a valid local minute and preserves the date over UTC midnight" {
+    let east=time.TimeZone.fixed(7200,"EET")
+    let ms=typed_wake(east,"2027-01-01 00:15") ?? 0
+    assert mail_date(time.TimeZone.utc(),ms,"%F %H:%M")=="2026-12-31 22:15"
+    let s=State {server:Server {},now:ms,zone:east.clone()}
+    assert time_menu(s,.Wake,"2027-01-01 00:15").choices.is_empty()
+    assert time_menu(s,.Wake,"2027-02-29 12:00").choices.is_empty()
+    assert time_menu(s,.Wake,"2027-01-01 00:17").choices.len()==1
+    assert time_menu(s,.Wake,"2027-01-01 23:61").choices.is_empty()
+}
+
+test "local reminder rejects skipped and ambiguous times across DST transitions" {
+    let w=std.bytes.Writer.new()
+    w.push_bytes("TZif")
+    for _ in 0..16 {w.push_u8(0)}
+    for n in [0u32,0u32,0u32,2u32,2u32,8u32,86400u32,172800u32] {w.push_u32_be(n)}
+    w.push_u8(1);w.push_u8(0)
+    w.push_u32_be(0);w.push_u8(0);w.push_u8(0)
+    w.push_u32_be(3600);w.push_u8(1);w.push_u8(4)
+    w.push_bytes("STD");w.push_u8(0);w.push_bytes("DST");w.push_u8(0)
+    let zone=time.TimeZone.parse(w.into_vec())?
+    assert local_wake(zone,86400+1800).is_none()
+    assert local_wake(zone,172800+1800).is_none()
+    assert local_wake(zone,86400+7200)==.Some(90000000)
+}
+
+test "loss of reminders does not stall mail checkpoints and preserves the last saved reminder" {
+    provide {http.Client.Stub(.empty())} {
+        let server=delta_server()
+        let mail=delta_fixture()
+        mail.reminders=[Reminder {threadId:"old",status:"PENDING",scheduledFor:"2027-01-01T00:00:00Z"}]
+        let result=delta_result("")
+        http.ClientStubCtrl.on_post("/api/mail/v1/accounts/a/changes/batch",200,"{\"results\":[$result]}")
+        http.ClientStubCtrl.on_get(WAKE_API,503,"Unavailable")
+        assert sync_inbox(mut server,mut mail)
+        assert mail.positions[0].checkpoint==.Some("c2") && server.error.is_empty()
+        assert mail.reminders_stale && mail.reminders.len()==1
+    }
+}

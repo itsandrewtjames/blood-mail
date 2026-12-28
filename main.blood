@@ -1,0 +1,1931 @@
+namespace bloodmail
+
+const FOLDERS: [str; 9] = ["inbox","starred","sent","draft","archive","all","spam","trash","snoozed"]
+const TITLES: [str; 9] = ["Inbox","Starred","Sent","Drafts","Archive","All mail","Spam","Trash","Snoozed"]
+
+enum Msg { Setup(SetupAction), Team(TeamAction), SampleAttach(u64), SampleImage(u64), ReviewEdits, KeepEdits, Advanced(FilterAction), SendDone, ProviderKey, OpenProvider, CopyThread, BodyRange(u64,u64), BodyClipboard(bool), Snippet(SnippetAction), ToggleMessages, ReaderFocus(u64),SelectPassage(u64,u64,ui.DragEvent,Vec<Vec<Fragment>>), FocusSearch, ThreadActions, ToggleAlerts, PopOut, Jump(ListJump,bool,f32), Print(PrintAction), Translate(TranslateAction), Meeting(MeetingAction), SearchBodies, Opens(u64), Reason(u64), Sender(SenderAction), PasteBody(u64), PasteLink, RemoveLinks, ApplyLink(str), FormatPreview, Format(u64), Indent(bool), ListStyle(u64), CreateTable(u64), AddTableRow, ApproveDelivery, Identity(IdentityAction), BrowseFolder(str), MovePicker, FileInto(str), Tag(TagAction), PreviewFile(u64,u64), PreviewAt(u64), SaveFile, FilePage(bool), CopyCode(str), Original(u64,bool), SaveOriginal, SourcePage(bool), PickDelivery, DemoLater(u64), FollowUp(u64), SendLater(u64,Option<u64>), WakePicker, Delay(u64), Unsnooze, ToggleGroup(u64), Splits(SplitAction), Headers(u64), ContactStep(bool), ContactPick(u64), ContactDismiss, Login(LinkProvider), ReviewSignOut, ConfirmSignOut, ReviewRemoval(str), ConfirmRemoval, LinkAccount(LinkIntent), CombinedInbox, CombinedLayout, ViewOptions, TogglePreview, History(bool), ToggleTheme, ToggleRail, SetPane(PaneMode), ResizePane(f32,bool), PaneOpen(u64), ParentStep(bool), ParentChoice(u64), RecoverUpload(bool), RemoveFile(str), RefreshFiles, Fold(u64), Quote(u64), LoadPicture(u64,u64), ReviewLink(str), VisitLink, Suggestions, Forget, Find(str), Commands, CommandQuery(str), CommandStep(bool), ReorderAccount(bool), RunChoice(u64), Extend(bool), RangeClick(u64), SelectAll, ForkDraft, Discard, ChooseAccount, Account(str), Help, Labels, Membership(str,bool), Scheduled, ChangeSchedule(str,ScheduleChange), Snooze, Line(u64,ui.FieldChange), Break(u64), Join(u64), Focus(u64), SearchNow, Download(u64,u64), Attach(bool), Schedule, Extra, Edit(str), Forward, ReplyAll, Tab(u64), More, Label(u64), Toggle(u64), Change(str), ReaderArchive(str,str), Save, Send, Undo, Cc(str), Bcc(str), Up, Down, Enter, Back, Folder(u64), Open(u64), Search(str), Refresh, New, Reply, Close, To(str), Subject(str), Body(str) }
+
+struct State {
+    checkpoint:Checkpoint=.Idle,
+    sample:Option<SampleMailbox> = .None,
+    passage:Option<Passage> = .None,
+    reader_load:ReaderLoad=.Idle,
+    provider_prefix:Option<u64> = .None,
+    clipboard_email:Option<str> = .None,
+    read_after_frame:Option<ReadTarget> = .None,
+    request_refresh:bool=false,
+    after_save:Option<SendAfterSave> = .None,
+    reader_images:Vec<ReaderImage> = [],
+    body_display:SignatureDisplay=SignatureDisplay {},show_signature:bool=false, signature_display:SignatureDisplay=SignatureDisplay {},
+    directory:Directory=.Idle,
+    custom:str="",
+    expanded_groups:Vec<str> = [],
+    tracking_sequence:u64=0,
+    open_sequence:u64=0,
+    headers:str="",
+    contacts:Option<ContactMenu> = .None, book:Option<ContactBook> = .None,
+    combined:Combined=Combined {},
+    navigation:Navigation=Navigation {},
+    pane:ReadingPane=ReadingPane {}, pane_scroll:f32=0.0, pane_height:f32=0.0,
+    zone:time.TimeZone=time.TimeZone.utc(),
+    search_phase:SearchPhase = .Local, recent:Vec<str> = [], folded:Vec<str> = [], revealed:Vec<str> = [],
+    selection_range:Option<SelectionRange> = .None, last_toggle:Option<str> = .None,
+    panel:Panel=.Mail, undo:Option<Reversal> = .None,
+    layout:RowLayout=RowLayout {},
+    format_preview:bool=false,
+    snippet_save:SnippetSave=.Idle,
+    history:BodyHistory=BodyHistory {},
+    body_range:Option<ui.FieldSelection> = .None, active_line:u64=0, typing_style:Option<u64> = .None,
+    lines: Vec<ui.TextField> = [], requested_focus: Option<u64> = .None,
+    splits: Vec<Split> = [], split: u64 = 0, counts: Vec<u64> = [], now: u64 = 0,
+    labels: Vec<Label> = [], label: Option<u64> = .None, more: bool = false, checked: Vec<str> = [],
+    minimized: Option<Draft> = .None,
+    draft: Draft = Draft {}, sending: PendingSend = PendingSend {}, notice: str = "", focus: u64 = 0,
+    offline: bool = false, cached: bool = false, last_inspect: u64 = 0,
+    pending: Vec<Msg> = [], cursor: u64 = 0,
+    server: Server, accounts: Vec<Account> = [], account_order:Vec<str> = [], mail: Mailbox = Mailbox {},
+    visible: Projection = Projection { threads: [], unread: 0, targets: [] },
+    folder: u64 = 0, selected: Option<u64> = .None, search: str = "",
+    detached:bool=false, extra: bool = false, writing: bool = false
+}
+
+fn filter_mail(mut s: State) {
+    s.search_phase=.Local
+    defer { s.layout=compute_rows(s.zone,s.mail,s.visible,s.pane.expanded,s.now) }
+    let inbox = s.folder == 0 && s.search.is_empty() && s.label.is_none()
+    let folder = if s.folder!=CUSTOM_FOLDER && s.folder!=SNOOZED && s.search.is_empty() && s.label.is_none() { FOLDERS[s.folder] } else { "all" }
+    clear_selection(mut s)
+    if !s.search.is_empty() {
+        s.visible=search_local(s.mail,s.search,s.labels)
+        s.selected=.None
+        s.cursor=0
+        return
+    }
+    s.visible = select_threads(s.mail.items,folder,s.search,s.checked)
+    if s.folder==CUSTOM_FOLDER && s.label.is_none() {
+        let items=s.mail.items
+        let id=s.custom.clone()
+        s.visible.threads.retain {t=> in_folder(t,items,id)}
+    }
+    if s.folder==SNOOZED && s.label.is_none() {snoozed_rows(mut s.visible,s.mail.reminders)}
+    if inbox {
+        s.counts.clear()
+        for i in 0..s.splits.len() { s.counts.push(split_count(s.visible,s.mail,s.splits,i,s.now)) }
+        if s.split < s.splits.len() { apply_split(mut s.visible,s.mail,s.splits,s.split,s.checked,s.now) }
+        bundle_inbox(mut s)
+    }
+    if s.label is .Some(i) {
+        let id = s.labels[i].id.clone()
+        let items = s.mail.items
+        s.visible.threads.retain { t => has_label(t,items,id) }
+    }
+    s.selected = .None
+    s.cursor = 0
+}
+
+fn refresh(mut s: State,project:bool=true) needs { http.Client } {
+    s.server.error = ""
+    let data = request(mut s.server,"/api/user/email-accounts","GET","")
+    if !s.server.error.is_empty() { return }
+    let accounts = std.json.decode<Accounts>(data) ?? Accounts { emailAccounts: [] }
+    if accounts.emailAccounts.is_empty() { s.server.error="No connected accounts"; return }
+    let selected=0u64
+    for i in 0..accounts.emailAccounts.len() {
+        if accounts.emailAccounts[i].id==s.server.account {selected=i;break}
+    }
+    if !s.server.account.is_empty() && s.server.account!=accounts.emailAccounts[selected].id {
+        s.server.error="Reconnect the saved account"
+        return
+    }
+    s.accounts=move accounts.emailAccounts
+    if selected!=0 {
+        let first=s.accounts[0].clone()
+        s.accounts[0]=s.accounts[selected].clone()
+        s.accounts[selected]=move first
+    }
+    s.server.account = s.accounts[0].id.clone()
+    if s.accounts[0].account.disconnectedAt.is_some() {
+        s.server.error="Reconnect from Command-K"
+        return
+    }
+    let old = if s.split<s.splits.len() { s.splits[s.split].id.clone() } else { "" }
+    let grouping=s.mail.grouping
+    s.splits = load_splits(mut s.server,mut grouping)
+    s.split = preferred_split(s.splits)
+    for i in 0..s.splits.len() { if s.splits[i].id==old { s.split=i } }
+    let .Some(updated)=read_labels(mut s.server) else {s.server.error="Could not load labels";return}
+    s.labels=move updated
+    s.label=.None
+    if !sync_inbox(mut s.server,mut s.mail) { return }
+    if outlook_labels(s) {load_folders(mut s)}
+    s.mail.grouping=grouping
+    if project {filter_mail(mut s)}
+}
+
+fn open_thread(mut s: State, i: u64,mark:bool=false) {
+    if i >= s.visible.threads.len() { return }
+    if folded_bundle(s.visible.threads[i]) {toggle_group(mut s,i);return}
+    s.passage=.None
+    s.headers=""
+    fold_history(mut s,i,true)
+    s.revealed.clear()
+    s.layout.reveal=true
+    s.selected = .Some(i)
+    s.focus=s.visible.threads[i].members.len()-1
+    if !s.search.is_empty() {focus_search_match(mut s,i,parse_search(s.search,s.labels),false)}
+    s.cursor = i
+    if !s.detached {s.writing=false}
+    s.reader_load=transition_reader(s.reader_load,.Clear)
+    s.read_after_frame=.None
+    if mark && sample_active(s) && s.folder==3 {
+        let id=s.visible.threads[i].id.clone()
+        let _=sample_open(mut s,id)
+    }
+    if s.offline {return}
+    for j in s.visible.threads[i].members {
+        if !body_ready(s.mail.items[j]) {s.reader_load=transition_reader(s.reader_load,.Open(mark));return}
+    }
+    if mark && s.server.error.is_empty() {s.read_after_frame=reader_target(s,i)}
+}
+
+fn address(sender: str) -> str {
+    let left = sender.find("<") ?? return sender.clone()
+    let right = sender.find(">") ?? return sender.clone()
+    if left >= right { return sender.clone() }
+    sender[left+1..right].clone()
+}
+
+fn dismiss_view(mut s:State) {
+    s.layout.reveal=true
+    if s.panel is .SenderInfo(card) && card.phase is .ReviewUnsubscribe(enabled) {
+        let next=card.clone()
+        next.phase=.Ready(enabled)
+        s.panel=.SenderInfo(move next)
+        return
+    }
+    if s.panel is .SenderInfo(card) && card.phase is .Review(enable,was_unsubscribed) {
+        let next=card.clone()
+        next.phase=if was_unsubscribed {.Unsubscribed(!enable)}else{.Ready(!enable)}
+        s.panel=.SenderInfo(move next)
+        return
+    }
+    if !(s.panel is .Mail) && !s.writing {s.panel=.Mail;return}
+    if s.writing && !s.detached { minimize_editor(mut s) }
+    else if s.selected.is_some() {
+        s.selected=.None
+        if s.folder==0 && s.search.is_empty() && s.label.is_none() && s.split<s.splits.len() && s.cursor<s.visible.threads.len() {
+            if !in_split(s.visible.threads[s.cursor],s.mail,s.splits,s.split,s.now) {
+                let a=list_anchor(s)
+                filter_mail(mut s)
+                restore_anchor(mut s,a)
+            }
+        }
+    }
+    else if !s.search.is_empty() { s.search=""; filter_mail(mut s) }
+    else { clear_selection(mut s) }
+}
+
+@derive(Copy)
+enum ActionContext { Direct, ApprovedDelivery, QueueMetadata }
+
+fn update(mut s: State, move msg: Msg,context:ActionContext=.Direct) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ui.desktop.Host, ui.desktop.CredentialHost } {
+    if !(msg is .ProviderKey) {s.provider_prefix=.None}
+    if s.passage.is_some() && msg is .Back && s.panel is .Mail && !s.writing {s.passage=.None;return}
+    if !(msg is .Enter) {s.passage=.None}
+    defer {if searching(s.search_phase) && !can_search(s) {s.search_phase=.Local}}
+    if s.after_save.is_some() {
+        match msg {
+            .Send | .SendDone | .Schedule | .DemoLater(_) | .SendLater(_,_) | .PickDelivery=>return
+            .Back | .Close=>{s.after_save=.None;s.notice="Send cancelled";return}
+            .Focus(_) => {}
+            .Line(_,change) => {if !(change.operation is .Select) {s.after_save=.None}}
+            _=>s.after_save=.None
+        }
+    }
+    if s.panel is .Tracking(p) {
+        if msg is .Back || msg is .Close {
+            if p.phase is .Review || p.phase is .Unknown {s.panel=.Mail}
+        }else if msg is .Identity(.ConfirmTracking) {confirm_tracking(mut s)}
+        return
+    }
+    if s.panel is .SendReview(review) {
+        if msg is .Back || msg is .Close {s.panel=.Mail;return}
+        if !(msg is .ApproveDelivery) {return}
+        let action=delivery_message(review.delivery)
+        s.panel=.Mail
+        if s.writing {apply_message(mut s,move action,.ApprovedDelivery)}
+        return
+    }
+    apply_message(mut s,move msg,context)
+}
+
+fn apply_message(mut s: State, move msg: Msg,context:ActionContext) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ui.desktop.Host, ui.desktop.CredentialHost } {
+    let approved=context is .ApprovedDelivery
+    let done=msg is .SendDone
+    let immediate=if done {Delivery.Done}else{Delivery.Now}
+    if s.panel is .Cleanup(pending) {
+        if msg is .Refresh {finish_cleanup(mut s,pending.clone())}
+        return
+    }
+    if s.panel is .SignedOut {return}
+    if s.writing && s.panel is .Commands(open_menu) {
+        match msg {
+            .Back => {
+                if open_menu.kind is .Snippets || open_menu.kind is .NameSnippet || open_menu.kind is .WriteSnippet {s.requested_focus=.Some(s.active_line)}
+                s.panel=.Mail
+                return
+            }
+            .CommandStep(_) | .CommandQuery(_) | .RunChoice(_) => {}
+            _ => return
+        }
+    }
+    match msg {
+        .ContactStep(_) => {}
+        .ContactPick(_) => clear_directory(mut s)
+        .LinkAccount(_) | .Refresh => {s.directory=.Idle;s.contacts=.None}
+        _ => {clear_directory(mut s);s.contacts=.None}
+    }
+    defer {if !s.writing {s.show_signature=false;s.book=.None;s.contacts=.None}}
+    // An early return may reject Attach before the file picker even opens.
+    let previous_failure=s.draft.attachment_failed
+    if s.writing && msg is .Attach(_) {s.draft.attachment_failed=true}
+    s.now=action_time()
+    if copy_required(s.draft) {
+        match msg {
+            .Send | .SendDone | .Schedule | .DemoLater(_) | .SendLater(_,_) | .Save | .Attach(_) | .RemoveFile(_) | .RefreshFiles => return
+            _ => {}
+        }
+    }
+    if s.draft.sync is .Review {
+        match msg {
+            .Send | .SendDone | .Schedule | .DemoLater(_) | .SendLater(_,_) | .Attach(_) | .RemoveFile(_) => {
+                s.server.error="Check Drafts and save before continuing."
+                return
+            }
+            _ => {}
+        }
+    }
+    if s.writing && s.draft.sender_request.is_some() {
+        match msg {
+            .Send | .SendDone | .Schedule | .DemoLater(_) | .SendLater(_,_) | .Attach(_) | .Save => {s.server.error="Waiting for sender settings";return}
+            _ => {}
+        }
+    }
+    if saving(s.draft.sync) {
+        let delivery:Option<Delivery>=match msg {
+            .Send | .SendDone=>.Some(immediate)
+            .SendLater(at,reminder)=>.Some(.Later(at,reminder))
+            _=>.None
+        }
+        if delivery is .Some(choice) && s.writing && !s.offline && s.panel is .Mail && s.server.account==s.mail.owner {
+            s.server.error=""
+            if recipients(s.draft.to).is_empty() {s.server.error="Add a recipient";return}
+            s.after_save=wait_to_send(s.server.account,s.draft,choice)
+            return
+        }
+        match msg {
+            .Send | .SendDone | .Save | .DemoLater(_) | .SendLater(_,_) | .Discard | .Attach(_) | .RemoveFile(_) | .RefreshFiles | .RecoverUpload(_) => {
+                s.server.error="Draft save in progress. Try again when saved."
+                return
+            }
+            _ => {}
+        }
+    }
+    s.notice=""
+    s.server.error=""
+    let archive:Option<LocalEdit>=if done {
+        if !s.writing || !(s.panel is .Mail) {return}
+        let ids=done_targets(s)
+        if ids.is_empty() {s.server.error="No inbox messages to archive";return}
+        let id=action_id()
+        if id.is_empty() {s.server.error="Cannot prepare archive";return}
+        .Some(LocalEdit {id:move id,owner:s.server.account.clone(),action:"archive",ids:move ids})
+    }else{.None}
+    if sample_active(s) {
+        match msg {
+            .Send | .SendDone=>{
+                if !s.writing || (!approved && review_delivery(mut s,immediate)) {return}
+                if sample_send(mut s,action_id(),s.now) {s.sending.archive=move archive}
+                return
+            }
+            .Membership(id,present)=>{
+                let ids=target_ids(s)
+                sample_membership(mut s,ids,id,present)
+                return
+            }
+            .Attach(inline_image)=>{
+                s.draft.attachment_failed=previous_failure
+                let files=if inline_image {sample_image_menu(s,"")}else{sample_file_menu(s,"")}
+                if files.choices.is_empty() {s.notice="All sample files attached";return}
+                s.panel=.Commands(move files)
+                return
+            }
+            .RemoveFile(id)=>{sample_remove_file(mut s,id);return}
+            .SaveFile=>{s.notice="Sample files stay in this demo";return}
+            .Scheduled=>{s.panel=.Scheduled(sample_scheduled(s));return}
+            .ChangeSchedule(id,change)=>{
+                if change is .RetrySend {return}
+                let event=if change is .CancelSend {SampleEvent.CancelSend}else{SampleEvent.CancelReminder}
+                let _=sample_step(mut s,id,event,s.now)
+                return
+            }
+            .DemoLater(delay)=>{
+                if !s.writing || (!approved && review_delivery(mut s,.Demo(delay))) {return}
+                let at=s.now+5000
+                let _=sample_schedule(mut s,action_id(),s.now,at,.Some(at+delay))
+                return
+            }
+            .Schedule=>{update(mut s,.SendLater(s.now+3600000,.None));return}
+            .SendLater(at,reminder)=>{
+                if !s.writing || (!approved && review_delivery(mut s,.Later(at,reminder))) {return}
+                let _=sample_schedule(mut s,action_id(),s.now,at,reminder)
+                return
+            }
+            .Save=>{let _=sample_save(mut s,action_id(),s.now);return}
+            .Edit(id)=>{let _=sample_open(mut s,id);return}
+            .Undo=>{
+                if s.sending.status=="accepted" {
+                    let _=sample_finish(mut s,s.sending.id.clone(),s.now,true)
+                    return
+                }
+            }
+            .Refresh=>{s.notice="Sample mailbox stays local";return}
+            _=>{}
+        }
+    }
+    if s.offline {
+        match msg {
+            .LinkAccount(.Add(_)) | .Send | .SendDone | .Schedule | .DemoLater(_) | .SendLater(_,_) | .Scheduled | .ChangeSchedule(_,_) | .FileInto(_) | .Membership(_,_) | .Attach(_) | .RemoveFile(_) | .RefreshFiles | .RecoverUpload(_) | .WakePicker | .Delay(_) | .Unsnooze | .Snooze | .Download(_,_) | .Original(_,_) | .Edit(_) => {s.notice="Reconnect for that action";return}
+            .PreviewFile(_,_) | .PreviewAt(_) => {if !sample_active(s) {s.notice="Reconnect for that action";return}}
+            .Undo => {undo_local(mut s);return}
+            _ => {}
+        }
+    }
+    if s.sending.status=="accepted" || s.sending.status=="uncertain" {
+        match msg {
+            .New | .Reply | .ReplyAll | .Forward | .Send | .SendDone | .Edit(_) => { s.notice="Check pending send first"; return }
+            _ => {}
+        }
+    }
+    if s.minimized.is_some() || s.writing {
+        if s.combined.pane.is_some() && (msg is .PaneOpen(_) || msg is .CombinedLayout) {
+            s.notice="Save or discard your current draft first"
+            return
+        }
+        match msg {
+            .CombinedInbox | .Account(_) | .Reply | .ReplyAll | .Forward | .Edit(_) => {s.notice="Save or discard your current draft first";return}
+            .New => {
+                if s.minimized is .Some(d) {s.draft=d.clone();s.minimized=.None;s.writing=true}
+                return
+            }
+            .BrowseFolder(_) | .Folder(_) | .Open(_) | .PaneOpen(_) | .Enter => { if s.writing && !s.detached {minimize_editor(mut s)} }
+            _ => {}
+        }
+    }
+    match msg {
+        .Extend(_) | .Jump(_,true,_) => {}
+        _ => s.selection_range=.None
+    }
+    let acting_on_reader=s.selected.is_some() && match msg {
+        .Change(_) | .FileInto(_) | .Membership(_,_) | .Snooze | .Delay(_) | .Unsnooze => true
+        _ => false
+    }
+    let checks=if acting_on_reader {s.checked.clone()}else{Vec.new<str>()}
+    let stay:Option<Destination> = .None
+    let successor=""
+    defer {
+        if acting_on_reader && s.selected.is_none() {
+            restore_checks(mut s,checks)
+            if s.server.error.is_empty() {
+                if stay is .Some(page) {restore_reader(mut s,page)}
+                else if !successor.is_empty() && s.cursor<s.visible.threads.len() && s.visible.threads[s.cursor].id==successor {
+                    open_thread(mut s,s.cursor,true)
+                }
+            }
+        }
+    }
+    if s.combined.pane is .Some(menu) && s.panel is .Mail && !s.writing {
+        match msg {
+            .Jump(kind,false,window) => {
+                if s.selected.is_none() {
+                    s.combined.pane=.Some(combined_jump(menu,s.combined.matches.len(),kind,window,true))
+                    s.layout.reveal=true
+                }
+                return
+            }
+            .PaneOpen(i) => {
+                open_combined(mut s,i)
+                return
+            }
+            .Up | .Down => {
+                if s.selected.is_none() {
+                    let next=menu.clone()
+                    if msg is .Up && next.index>0 {next.index-=1}
+                    if msg is .Down && next.index+1<s.combined.matches.len() {next.index+=1}
+                    s.combined.pane=.Some(move next)
+                    s.layout.reveal=true
+                    return
+                }
+            }
+            .Back => {
+                if s.selected.is_some() {dismiss_view(mut s)}
+                else {s.combined=Combined {}}
+                return
+            }
+            .Refresh | .Reply | .ReplyAll | .Forward | .ReaderFocus(_) | .CombinedLayout | .ResizePane(_,_) | .ToggleRail | .ToggleTheme | .Fold(_) | .Quote(_) | .ToggleMessages | .Headers(_) => {}
+            _ => {s.combined=Combined {}}
+        }
+    }
+    let previous:Option<Destination> = match msg {
+        .FocusSearch | .Enter | .Open(_) | .PaneOpen(_) | .SetPane(_) | .Tab(_) | .BrowseFolder(_) | .Folder(_) | .Label(_) | .Find(_) | .Back => .Some(destination(s))
+        .Search(q) => {
+            if s.search.is_empty() || q.is_empty() {.Some(destination(s))}
+            else {s.navigation.future.clear();.None}
+        }
+        _ => .None
+    }
+    defer {if previous is .Some(page) {remember_page(mut s,page.clone())}}
+    let all=msg is .ReplyAll
+    match move msg {
+        .Print(action)=>{if action is .Open {prepare_print(mut s)}}
+        .ReaderArchive(owner,id) => {
+            if can_archive_reader(s,owner,id) {update(mut s,.Change("archive"),context)}
+        }
+        .ProviderKey => provider_key(mut s,s.now)
+        .OpenProvider => review_provider(mut s)
+        .CopyThread => {
+            s.clipboard_email=copy_conversation(s)
+            if s.clipboard_email.is_none() {s.notice="Open a fully loaded conversation to copy it"}
+        }
+        .SelectPassage(_,_,_,_) | .CopyCode(_) => {}
+        .ReaderFocus(n) => {
+            if s.selected is .Some(i) && i<s.visible.threads.len() && n<s.visible.threads[i].members.len() {s.focus=n}
+        }
+        .Translate(action)=>translate_action(mut s,action)
+        .Meeting(action) => meeting_action(mut s,action)
+        .Opens(n) => show_opens(mut s,n)
+        .Team(a)=>team_event(mut s,move a)
+        .Reason(n) => show_reason(mut s,n)
+        .Sender(action) => sender_action(mut s,action)
+        .Original(n,save) => {
+            let .Some(i)=s.selected else {return}
+            if i>=s.visible.threads.len() {return}
+            let members=s.visible.threads[i].members
+            if n>=members.len() {return}
+            s.focus=n
+            let m=s.mail.items[reader_member(members,n)]
+            let data=original_bytes(mut s.server,m.id)
+            if !s.server.error.is_empty() {
+                s.panel=.SourceUnavailable(n,save)
+                s.server.error=""
+                return
+            }
+            let name=original_name(m.subject)
+            if save {s.notice=save_bytes(name,data,"original.eml")}
+            else {s.panel=.Original(Original {name:move name,data:move data})}
+        }
+        .SaveOriginal => {
+            if s.panel is .Original(o) {s.notice=save_bytes(o.name,o.data,"original.eml")}
+        }
+        .SourcePage(next) => {
+            if !(s.panel is .Original(_)) {return}
+            let .Original(o)=std.mem.replace(mut s.panel,.Mail) else {return}
+            if next && (o.page+1)*SOURCE_PAGE<o.data.len() {o.page+=1}
+            if !next && o.page>0 {o.page-=1}
+            s.panel=.Original(move o)
+        }
+        .Headers(n) => toggle_headers(mut s,n)
+        .ToggleMessages => {
+            if s.selected is .Some(index) {
+                s.headers=""
+                if s.folded.is_empty() {fold_history(mut s,index,false)}
+                else {s.folded.clear()}
+            }
+        }
+        .Fold(n) => toggle_content(mut s,n,false)
+        .LoadPicture(n,b) => load_picture(mut s,n,b)
+        .Quote(n) => toggle_content(mut s,n,true)
+        .ReviewLink(dest) => {
+            let link=web_link(dest)
+            if !link.is_empty() {s.panel=.Link(move link)}
+        }
+        .VisitLink => confirm_external(mut s)
+        .ViewOptions => s.panel=.Commands(Menu {kind:.ViewOptions,choices:view_choices(s)})
+        .FocusSearch => {
+            if s.selected.is_some() {dismiss_view(mut s)}
+            clear_selection(mut s)
+        }
+        .ThreadActions => if s.selected.is_some() {s.panel=.Commands(thread_actions(s,""))}
+        .Commands => s.panel=.Commands(command_menu(s,""))
+        .Advanced(action) => {
+            if edit_filters(mut s,move action) is .Some(q) {update(mut s,.Find(move q))}
+        }
+        .Suggestions => {
+            s.recent=recent_queries(s.server)
+            s.panel=.Commands(find_menu(s,""))
+        }
+        .Forget => {
+            if save_queries(s.server,[]) {s.recent.clear();s.notice="Recent searches cleared"}
+            else {s.notice="Could not clear recent searches"}
+        }
+        .Find(q) => {
+            s.search=move q
+            filter_mail(mut s)
+            update(mut s,.SearchNow)
+        }
+        .CommandQuery(q) => {
+            if s.panel is .Commands(menu) {
+                let next=match menu.kind {
+                    .SampleImages => sample_image_menu(s,q)
+                    .SampleFiles => sample_file_menu(s,q)
+                    .DiscardOptions => discard_options(s,q)
+                    .Accounts => account_menu(s,q)
+                    .Combined => combined_menu(mut s.combined,q,menu.query)
+                    .Search => find_menu(s,q)
+                    .Snippets => snippet_menu(s,q)
+                    .NameSnippet | .WriteSnippet => save_snippet_menu(s,menu.kind,q,menu.shortcut)
+                    .Identity => identity_menu(s,q)
+                    .Filing => move_menu(s,q)
+                    .ThreadActions => thread_actions(s,q)
+                    .Commands => command_menu(s,q)
+                    .Wake | .Delivery | .FollowUp(_) => time_menu(s,menu.kind,q)
+                    .ViewOptions => filtered_menu(.ViewOptions,q,view_choices(s))
+                }
+                s.panel=.Commands(move next)
+            }
+        }
+        .ReorderAccount(down) => reorder_account(mut s,down)
+        .CommandStep(forward) => {
+            if s.panel is .Commands(menu) {
+                let next=menu.clone()
+                let count=if menu.kind is .Combined {s.combined.matches.len()}else{next.choices.len()}
+                if forward && next.index+1<count {next.index+=1}
+                if !forward && next.index>0 {next.index-=1}
+                s.panel=.Commands(move next)
+            }
+        }
+        .RunChoice(i) => {
+            if s.panel is .Commands(menu) {
+                if menu.kind is .Combined {open_combined(mut s,i);return}
+                if i>=menu.choices.len() {return}
+                let action=menu.choices[i].action.clone()
+                s.panel=.Mail
+                update(mut s,move action)
+            }
+        }
+        .SelectAll => {
+            clear_selection(mut s)
+            for t in s.visible.threads {s.checked.push(t.id.clone())}
+        }
+        .Jump(kind,extend,height) => {
+            if s.panel is .Commands(menu) && menu.kind is .Combined {
+                s.panel=.Commands(combined_jump(menu,s.combined.matches.len(),kind,height,false))
+                return
+            }
+            if s.selected.is_none() && !s.layout.field_focused && s.cursor<s.visible.threads.len() && s.layout.offsets.len()==s.visible.threads.len() {
+                let target=jump_target(s.layout,s.cursor,kind,list_height(height))
+                if extend {select_range_to(mut s,target)}
+                else {s.cursor=target;s.layout.reveal=true}
+            }
+        }
+        .Extend(forward) => extend_range(mut s,forward)
+        .ForkDraft => {if s.writing {fork_draft(mut s.draft)}}
+        .ReviewEdits => {if s.writing {s.panel=.Commands(discard_options(s,""))}}
+        .KeepEdits => {}
+        .SampleImage(index) => sample_insert_image(mut s,index)
+        .SampleAttach(index) => sample_attach(mut s,index)
+        .Discard => {
+            if s.draft.upload is .Some(record) {let _=retire_upload(s.server,upload_slot(record))}
+            s.writing=false; s.draft=Draft {}; s.notice="Local edits discarded" }
+        .Splits(action) => manage_splits(mut s,action)
+        .Help => s.panel=.Shortcuts
+        .Scheduled => s.panel=.Scheduled(scheduled_mail(mut s.server))
+        .ChangeSchedule(id,change) => {
+            if change_schedule(mut s.server,id,change) {
+                s.panel=.Scheduled(scheduled_mail(mut s.server))
+                s.notice=match change {
+                    .CancelSend => "Schedule cancelled"
+                    .CancelReminder => "Reminder cancelled"
+                    .RetrySend => "Retry queued"
+                }
+            }
+        }
+        .Tag(action) => tag_action(mut s,move action)
+        .MovePicker => move_picker(mut s)
+        .FileInto(id) => file_into(mut s,id)
+        .Labels => s.panel=.Labels(0)
+        .Membership(id,present) => {
+            let ids=target_ids(s)
+            let kind=if outlook_labels(s) {"category"}else{"label"}
+            if label_mail(mut s.server,ids,kind,id,present) {
+                s.panel=.Mail
+                refresh(mut s)
+                s.notice="Labels updated"
+            }
+        }
+        .PickDelivery => {
+            if s.writing && (!s.offline || sample_active(s)) {s.panel=.Commands(time_menu(s,.Delivery,""))}
+            else {s.notice="Reconnect to schedule a message"}
+        }
+        .FollowUp(at) => {
+            if s.writing {s.panel=.Commands(time_menu(s,.FollowUp(at),""))}
+        }
+        .WakePicker => {
+            if s.visible.threads.is_empty() || s.folder==3 {return}
+            if s.selected.is_none() && targets_bundle(s) {s.notice="Expand the group to choose conversations";return}
+            s.panel=.Commands(time_menu(s,.Wake,""))
+        }
+        .Snooze => change_reminder(mut s,.Some(s.now+3600000))
+        .Delay(at) => change_reminder(mut s,.Some(at))
+        .Unsnooze => change_reminder(mut s,.None)
+        .Setup(_) | .Login(_) => {}
+        .ReviewSignOut => {
+            s.notice=check_signout(s)
+            if s.notice.is_empty() {s.panel=.SignOut}
+        }
+        .ConfirmSignOut => sign_out(mut s)
+        .ReviewRemoval(id) => review_removal(mut s,id)
+        .ConfirmRemoval => confirm_removal(mut s)
+        .LinkAccount(intent) => begin_link(mut s,intent)
+        .SearchBodies => search_missing(mut s)
+        .CombinedLayout => toggle_combined_layout(mut s)
+        .CombinedInbox => show_combined(mut s)
+        .ChooseAccount => s.panel=.Commands(account_menu(s,""))
+        .Account(id) => switch_account(mut s,id)
+        .BodyRange(a,b)=>select_body(mut s,a,b)
+        .BodyClipboard(_) | .PasteBody(_) | .PasteLink => {}
+        .RemoveLinks => remove_links(mut s)
+        .ApplyLink(value) => paste_link(mut s,value)
+        .FormatPreview => {s.format_preview=!s.format_preview;if !s.format_preview {s.requested_focus=.Some(s.active_line)}}
+        .Indent(inward) => shift_list(mut s,inward)
+        .CreateTable(columns) => create_table(mut s,columns)
+        .AddTableRow => append_table_row(mut s)
+        .ListStyle(kind) => toggle_list(mut s,kind)
+        .Format(flag) => set_format(mut s,flag)
+        .Snippet(action) => apply_snippet(mut s,action)
+        .Line(i,c) => {
+            edit_field(mut s,i,c)
+            if c.operation is .Type && c.text=="/" && slash_position(s).is_some() {
+                s.panel=.Commands(snippet_menu(s,""))
+            }
+        }
+        .Break(i) => edit_paragraph(mut s,i,true)
+        .Join(i) => edit_paragraph(mut s,i,false)
+        .Focus(i) => {clear_body_range(mut s);s.requested_focus=.Some(i)}
+        .SearchNow => {
+            let plan=parse_search(s.search,s.labels)
+            if !plan.problem.is_empty() {s.search_phase=.Invalid(plan.problem.clone());return}
+            if !s.search.is_empty() {
+                remember_query(s.server,s.search)
+                if s.offline {s.notice="Searching saved mail";return}
+                s.search_phase=.Queued
+            }
+        }
+        .Extra => s.extra=!s.extra
+        .PreviewFile(i,j) => {
+            let .Some(selected)=s.selected else {return}
+            let files=Vec.new<PreviewFile>()
+            let start:Option<u64>=.None
+            let members=s.visible.threads[selected].members
+            for n in 0..members.len() {
+                let index=reader_member(members,n)
+                let m=s.mail.items[index]
+                for k in 0..m.files.len() {
+                    if index==i && k==j {start=.Some(files.len());s.focus=n}
+                    files.push(PreviewFile {message:m.id.clone(),part:m.files[k].clone()})
+                }
+            }
+            if start is .Some(at) {preview_file(mut s,move files,at)}
+        }
+        .PreviewAt(index) => {
+            if s.panel is .File(file) {
+                let files=file.files.clone()
+                preview_file(mut s,move files,index)
+            }
+        }
+        .SaveFile => {
+            if s.panel is .File(file) && !(file.content is .Failed) {
+                s.notice=save_bytes(safe_file_name(file.files[file.index].part.filename),file.data,"download.bin")
+            }
+        }
+        .FilePage(next) => {
+            if !(s.panel is .File(_)) {return}
+            let .File(file)=std.mem.replace(mut s.panel,.Mail) else {return}
+            if file.content is .Text(page) {
+                if next && (page+1)*SOURCE_PAGE<file.data.len() {file.content=.Text(page+1)}
+                if !next && page>0 {file.content=.Text(page-1)}
+            }
+            s.panel=.File(move file)
+        }
+        .Download(i,j) => {
+            let m=s.mail.items[i]
+            let file=m.files[j]
+            let data=download_attachment(mut s.server,m.id,file.attachmentId)
+            if s.server.error.is_empty() {
+                let name=safe_file_name(file.filename)
+                s.notice=save_bytes(name,data,"download.bin")
+            }
+        }
+        .RecoverUpload(retry) => {
+            if recover_upload(mut s,retry) {
+                if retry {s.draft.attachment_failed=false}
+                finish_file_edit(mut s,"Check the updated attachment list")
+            }
+        }
+        .RefreshFiles => {
+            if s.writing && refresh_files(mut s.server,mut s.draft) {finish_file_edit(mut s,"Attachments updated")}
+        }
+        .RemoveFile(id) => {
+            if s.writing && unlink_upload(mut s,id) && remove_file(mut s.server,mut s.draft,id) {finish_file_edit(mut s,"Attachment removed")}
+        }
+        .Attach(inline_image) => {
+            if inline_image && s.draft.body_cids.len()>=BODY_IMAGE_LIMIT {s.draft.attachment_failed=previous_failure;s.server.error="Remove an image before adding a fourth";return}
+            let path=std.sys.Env.var("BLOOD_MAIL_ATTACH") ?? ""
+            if path.is_empty() {
+                let selection=ui.desktop.open_files(ui.desktop.OpenFileOptions {}) ?? .None
+                let .Some(files)=selection else {s.draft.attachment_failed=previous_failure;return}
+                if files.is_empty() {s.draft.attachment_failed=previous_failure;return}
+                path=files[0].clone()
+            }
+            let parts=path.split("/")
+            let name=parts[parts.len()-1].clone()
+            let .Some(data)=read_attachment(path,inline_image) else {
+                s.server.error=if inline_image {INLINE_READ_ERROR}else{"Select a readable file up to 10 MiB"}
+                return
+            }
+            let bytes=std.bytes.Bytes.into_vec(move data)
+            let mime="application/octet-stream"
+            if inline_image {
+                mime=inline_mime(bytes) ?? {s.server.error="Choose a PNG or JPEG up to 1,048,576 pixels";return}
+            }
+            if attach_bytes(mut s,name,mime,move bytes,inline_image) {
+                s.draft.attachment_failed=false
+                finish_file_edit(mut s,"Attachment added")
+            }
+        }
+        .ApproveDelivery => {}
+        .DemoLater(_) => {}
+        .Schedule => update(mut s,.SendLater(s.now+3600000,.None))
+        .SendLater(at,reminder) => {
+            if !s.writing {return}
+            if !approved && review_delivery(mut s,.Later(at,reminder)) {return}
+            let date=std.time.format_rfc3339(std.time.Timestamp {ns:at.to_i64()*1000000})
+            if schedule_draft(mut s.server,mut s.draft,date,reminder) {
+                s.writing=false
+                s.notice="Scheduled for ${mail_date(s.zone,at,"%b %d  %H:%M")}"
+                s.panel=.Scheduled(scheduled_mail(mut s.server))
+            }
+        }
+        .Edit(id) => {
+            load_identity(mut s)
+            let .Some(i)=s.selected else {return}
+            let t=s.visible.threads[i]
+            for n in t.drafts {
+                if s.mail.items[n].id!=id || s.mail.items[n].removed {continue}
+                let thread=s.mail.items[n].thread.clone()
+                let saved=get_draft(mut s.server,id,s.mail.identity)
+                if !saved.id.is_empty() {resolve_draft(mut s,move saved,thread)}
+                return
+            }
+            s.notice="Draft unavailable"
+        }
+        .ParentChoice(n) => {
+            if s.panel is .Parents(p) {choose_parent(mut s,p.clone(),n)}
+        }
+        .ParentStep(forward) => {
+            if s.panel is .Parents(p) {
+                let next=p.clone()
+                if forward && next.cursor+1<next.rows.len() {next.cursor+=1}
+                if !forward && next.cursor>0 {next.cursor-=1}
+                s.panel=.Parents(move next)
+            }
+        }
+        .Identity(action) => identity_action(mut s,action)
+        .Forward => {
+            if loading_reader(s) || s.reader_load is .Failed {s.notice="Load the full message before forwarding";return}
+            let .Some(index)=focused_message_index(s) else {return}
+            let m=s.mail.items[index]
+            if !body_ready(m) {s.notice="Load the full message before forwarding";return}
+            if m.has_files && m.files.is_empty() {s.server.error="Refresh the original message to check its attachments";return}
+            let forwarded=forward_draft(m,s.server.account,s.zone)
+            if sample_active(s) && !copy_sample_forward(mut forwarded) {s.notice="Unable to copy sample attachments";return}
+            s.draft=move forwarded
+            begin_sender(mut s,[],false)
+            s.writing=true
+        }
+        .ToggleGroup(i) => toggle_group(mut s,i)
+        .TogglePreview => {
+            s.pane.expanded=!s.pane.expanded
+            s.layout=compute_rows(s.zone,s.mail,s.visible,s.pane.expanded,s.now)
+            if !store_pane(s.server,s.pane) {s.notice="Preview changed for this session only"}
+        }
+        .ToggleAlerts => {
+            s.pane.alerts=!s.pane.alerts
+            s.notice=if s.pane.alerts {"New mail notifications enabled"}else{"New mail notifications disabled"}
+            if !store_pane(s.server,s.pane) {s.notice="Notification setting changed for this session only"}
+        }
+        .ToggleTheme => {
+            s.pane.light=!s.pane.light
+            let _=store_pane(s.server,s.pane)
+        }
+        .ToggleRail => {
+            s.pane.collapsed=!s.pane.collapsed
+            s.layout.reveal=true
+            let _=store_pane(s.server,s.pane)
+        }
+        .SetPane(mode) => {
+            s.pane.mode=mode
+            s.layout.reveal=true
+            let _=store_pane(s.server,s.pane)
+            if s.pane.mode is .Reader && s.selected.is_none() && !s.writing { open_thread(mut s,s.cursor,true) }
+        }
+        .ResizePane(width,commit) => {
+            if width>=274.0 && width<=500.0 {
+                s.pane.width=width
+                if commit {let _=store_pane(s.server,s.pane)}
+            }
+        }
+        .PaneOpen(i) => {
+            if i>=s.visible.threads.len() || s.selected==.Some(i) {return}
+            let target=s.visible.threads[i].id.clone()
+            if s.selected.is_some() {dismiss_view(mut s)}
+            if i<s.visible.threads.len() && s.visible.threads[i].id==target { open_thread(mut s,i,true) }
+            else {
+                for n in 0..s.visible.threads.len() {
+                    if s.visible.threads[n].id==target {open_thread(mut s,n,true);break}
+                }
+            }
+        }
+        .Up => {
+            s.layout.reveal=true
+            if s.selected.is_some() { if s.focus>0 { s.focus-=1 } }
+            else if s.cursor>0 { s.cursor-=1 }
+        }
+        .Down => {
+            s.layout.reveal=true
+            if s.selected is .Some(i) { if s.focus+1<s.visible.threads[i].members.len() { s.focus+=1 } }
+            else if s.cursor+1<s.visible.threads.len() { s.cursor+=1 }
+        }
+        .Enter => {
+            if s.selected.is_some() {
+                let .Some(j)=focused_message_index(s) else {return}
+                if s.folded.contains(s.mail.items[j].id) {toggle_content(mut s,s.focus,false);return}
+                if loading_reader(s) || s.writing {return}
+                let passage=move s.passage
+                s.passage=.None
+                update(mut s,.Reply)
+                if s.writing {
+                    let line=0u64
+                    if passage is .Some(p) && p.owner==s.mail.owner && s.draft.replyId==.Some(p.message.clone()) && !p.text.trim().is_empty() {
+                        line=quote_passage(mut s.draft,p.text)
+                    }
+                    s.requested_focus=.Some(line)
+                }
+                return
+            }
+            let i=s.cursor
+            open_thread(mut s,i,true)
+            if s.selected.is_some() && i<s.visible.threads.len() && !s.offline {
+                let m=s.mail.items[s.visible.threads[i].members[0]]
+                if m.roles.contains("draft") {update(mut s,.Edit(m.id.clone()))}
+            }
+        }
+        .Back => {
+            if !cancel_combined_filters(mut s) {
+                if s.combined.pane.is_none() {s.combined=Combined {}}
+                dismiss_view(mut s)
+            }
+        }
+        .History(forward) => follow_history(mut s,forward)
+        .More => s.more=!s.more
+        .Tab(i) => change_split(mut s,i)
+        .Label(i) => { if i<s.labels.len() { s.panel=.Mail;s.label=.Some(i); s.search=""; filter_mail(mut s) } }
+        .BrowseFolder(id) => {
+            s.custom=move id
+            show_folder(mut s,CUSTOM_FOLDER)
+        }
+        .Folder(i) => show_folder(mut s,i)
+        .Toggle(i) => toggle_row(mut s,i)
+        .RangeClick(i) => click_range(mut s,i)
+        .Change(name) => {
+            let ids=target_ids(s)
+            if ids.is_empty() {return}
+            let action=if name=="toggle_star" {star_action(s)}else{name.clone()}
+            if acting_on_reader && (action=="star" || action=="unstar") {stay=.Some(destination(s))}
+            if acting_on_reader && action=="archive" && s.folder==0 && s.search.is_empty() && s.label.is_none() && s.custom.is_empty() && s.checked.is_empty() {
+                successor=archive_successor(s)
+            }
+            let reverse=inverse(action)
+            let changes=changed_messages(s.mail,ids,action)
+            if changes.is_empty() {s.notice="Already up to date";return}
+            if s.offline {queue_edit(mut s,changes,action);return}
+            if context is .QueueMetadata && offline_action(action) {queue_edit(mut s,changes,action,true);return}
+            if mutate_mail(mut s.server,changes,action) {
+                let a=list_anchor(s)
+                if action=="spam" || action=="not_spam" {
+                    if !readback_spam(mut s.server,mut s.mail,changes) {return}
+                }
+                refresh(mut s)
+                restore_anchor(mut s,a)
+                if !reverse.is_empty() {
+                    s.undo=.Some(Reversal {anchor:a.clone(),account:s.server.account.clone(),action:.Metadata(move changes,reverse.clone()),expires:s.now+15000})
+                    s.notice="Updated   ·   Z to undo"
+                }else{s.notice="Messages updated"}
+            }
+        }
+        .Save => { if s.offline { persist(mut s); if s.cached {s.notice="Saved locally"} else {s.server.error="Local save failed"};return }; if save_draft(mut s.server,mut s.draft) { s.writing=false;refresh(mut s);s.notice="Draft saved" } }
+        .Send | .SendDone => {
+            if !s.writing || (!approved && review_delivery(mut s,immediate)) {return}
+            if s.offline {s.server.error="Reconnect before sending";return}
+            if s.sending.status!="accepted" {
+                s.sending=prepare_send(mut s.server,mut s.draft,5000)
+                if s.sending.status!="prepared" {return}
+                s.sending.archive=move archive
+                // A restart cannot distinguish a crash before submission from a lost response.
+                s.sending.status="uncertain"
+                persist(mut s)
+                if !s.cached {
+                    s.sending=PendingSend {status:"failed"}
+                    s.server.error="Cannot protect the send record. Message was not submitted."
+                    return
+                }
+                s.sending.status="prepared"
+                dispatch_send(mut s.server,mut s.sending)
+                s.last_inspect=action_time()
+                if s.sending.status!="failed" && s.sending.status!="cancelled" { s.writing=false }
+                if s.sending.status=="confirmed" {finish_delivery(mut s)}
+            }
+        }
+        .Undo => {
+            if s.sending.status=="accepted" {
+                if undo_send(mut s.server,mut s.sending) { s.writing=true; s.notice="Send cancelled" }
+            } else if s.undo is .Some(reversal) {
+                let prior=reversal.clone()
+                s.undo=.None
+                if prior.account!=s.server.account || prior.expires<=s.now {s.notice="Undo expired";return}
+                match prior.action {
+                    .Filing(steps,_)=>undo_filing(mut s,steps,prior.anchor)
+                    .Metadata(ids,action)=>{
+                        if !mutate_mail(mut s.server,ids,action) {return}
+                        if action=="not_spam" && !readback_spam(mut s.server,mut s.mail,ids) {return}
+                        refresh(mut s)
+                        restore_anchor(mut s,prior.anchor)
+                        s.notice="Action undone"
+                    }
+                }
+            }
+        }
+        .ContactStep(forward) => {
+            if s.contacts is .Some(menu) {
+                let next=menu.clone()
+                let n=menu.rows.len()
+                next.cursor=(menu.cursor+if forward {1u64}else{n-1})%n
+                s.contacts=.Some(move next)
+            }
+        }
+        .ContactDismiss => {}
+        .ContactPick(i) => choose_contact(mut s,i)
+        .Cc(t) => {s.draft.cc=move t;suggest_contacts(mut s,.Cc)}
+        .Bcc(t) => {s.draft.bcc=move t;suggest_contacts(mut s,.Bcc)}
+        .Search(q) => { s.search=move q; filter_mail(mut s) }
+        .Open(i) => open_thread(mut s,i,true)
+        .Refresh => {
+            if s.combined.pane.is_some() && !combined_ready(s) {s.notice="Refresh unavailable in this view";return}
+            if !s.offline && s.mail.edits.is_empty() && (poll_list(s) || combined_ready(s)) && !s.server.account.is_empty() && s.server.account==s.mail.owner {
+                s.request_refresh=true
+                s.notice="Refreshing mail…"
+            } else { reconnect(mut s) }
+        }
+        .PopOut => {if s.writing && s.panel is .Mail {s.detached=!s.detached}}
+        .Close => minimize_editor(mut s)
+        .New => {s.writing=true;s.draft=Draft {};begin_sender(mut s,[],false)}
+        .Reply | .ReplyAll => {
+            let .Some(index)=focused_message_index(s) else {return}
+            let m=s.mail.items[index]
+            let (to,cc)=reply_as(m,s.accounts[0].email,all,s.mail.identity.addresses)
+            s.extra=all
+            s.draft = Draft {to:move to,cc:move cc,replyPreview:preview_text(m,88),replyId:.Some(m.id.clone()),threadId:.Some(m.thread.clone()) }
+            s.draft.subject = if m.subject.starts_with("Re:") { m.subject.clone() } else { "Re: ${m.subject}" }
+            s.draft.body=""
+            let candidates=m.to.clone()
+            for item in m.cc {candidates.push(item.clone())}
+            begin_sender(mut s,candidates,all)
+            s.writing=true
+        }
+        .To(t) => {s.draft.to=move t;suggest_contacts(mut s,.To)}
+        .Body(t) => s.draft.body=move t
+        .Subject(t) => s.draft.subject=move t
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // The read receipt can defer an archive past a subsequent navigation event.
+    if msg is .Change("archive") && s.selected.is_some() {
+        let id=archive_reader_id(s)
+        if can_archive_reader(s,s.mail.owner,id) {s.pending.push(.ReaderArchive(s.mail.owner.clone(),move id))}
+    } else {s.pending.push(move msg)}
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host, ui.desktop.Host.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {allow_http:true, allow_private_ips:true}), ui.WindowHost } {
+        if std.os.args().contains("--check-server") {
+            provide {http.ClientFetch(http.ClientFetchConfig {})} {
+                return diagnose_server(std.sys.Env.var("BLOOD_MAIL_URL") ?? "",std.sys.Env.var("BLOOD_MAIL_AUTH_PORT") ?? "",std.os.args())
+            }
+        }
+        let mode=std.sys.Env.var("BLOOD_MAIL_MODE") ?? ""
+        if !launch_allowed(mode,std.os.args(),std.sys.Env.var("BLOOD_MAIL_VISIBLE_BENCHMARK") ?? "") {
+            std.sys.Stdio.eprintln("Automated Blood Mail runs require an offscreen render target.")
+            return 7u8
+        }
+        let headless=std.os.args().contains("--headless-render")
+        if headless && std.os.args().contains("--setup") {
+            if !std.os.args().contains("--memory-credentials") || std.os.args().contains("--keychain") || std.sys.Env.var("BLOOD_MAIL_RUN").is_none() {return 7u8}
+            provide {http.Client.Stub(.empty()),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {return run_desktop(.Guided)}
+        }
+        if guided_launch(mode,std.os.args()) {
+            provide {http.ClientFetch(http.ClientFetchConfig {}),ui.desktop.KeychainSys,ui.desktop.CredentialHost.Live} {return run_desktop(.Guided)}
+        }
+        if std.os.args().contains("--https") {
+            let origin=std.sys.Env.var("BLOOD_MAIL_URL") ?? ""
+            let callback=std.sys.Env.var("BLOOD_MAIL_AUTH_PORT") ?? ""
+            if !https_origin(origin) || login_port(callback).is_none() || std.os.args().contains("--disposable") {
+                std.sys.Stdio.eprintln("Set a canonical HTTPS Inbox Zero origin and loopback desktop callback for a persistent profile.")
+                return 7u8
+            }
+            if std.os.args().contains("--headless-render") {
+                if !std.os.args().contains("--memory-credentials") || std.os.args().contains("--keychain") {return 7u8}
+                let stub=http.ClientStubConfig.empty()
+                if std.os.args().contains("--simulate-old-server") {
+                    stub=stub.with_default_reply(.Ok {status:404u16})
+                }else if std.os.args().contains("--simulate-disabled") || std.os.args().contains("--simulate-port-mismatch") {
+                    let headers=http.ClientHeaders.new()
+                    let value=if std.os.args().contains("--simulate-disabled") {"disabled"}else{"http://127.0.0.1:34211/auth-callback"}
+                    headers.append("X-Blood-Mail-Callback",value) ?? return 7u8
+                    stub=stub.with_default_reply(.Ok {status:204u16,headers:move headers})
+                }
+                provide {http.Client.Stub(move stub),ui.desktop.Host.Memory,ui.desktop.CredentialHost.Memory} {
+                    if std.os.args().contains("--simulate-locked") {ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))}
+                    return run_desktop()
+                }
+            }
+            if !std.os.args().contains("--keychain") || std.os.args().contains("--memory-credentials") {return 7u8}
+            provide {http.ClientFetch(http.ClientFetchConfig {}),ui.desktop.KeychainSys,ui.desktop.CredentialHost.Live} {return run_desktop()}
+        }
+        if std.os.args().contains("--keychain") {
+            if std.os.args().contains("--headless-render") {return 7u8}
+            provide {ui.desktop.KeychainSys,ui.desktop.CredentialHost.Live} {return run_desktop()}
+        }
+        provide {ui.desktop.CredentialHost.Memory} {
+            if std.os.args().contains("--simulate-locked") {ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))}
+            if std.os.args().contains("--headless-render") {
+                provide {ui.desktop.Host.Memory} {return run_desktop()}
+            }
+            run_desktop()
+        }
+    }
+}
+
+@derive(Copy)
+enum SessionStart { Offline, CachedFirst, Reconnect }
+
+fn load_session(move server:Server,start:SessionStart)->State needs {std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,http.Client} {
+    let s=State {zone:system_zone(),server:move server,now:action_time()}
+    if s.server.store is .Locked {
+        s.panel=.Locked
+        s.offline=true
+    } else if s.server.cookie.is_empty() && desktop_endpoint(s.server) {
+        if s.server.store is .Empty(_) || std.os.args().contains("--first-run") || !std.os.args().contains("--headless-render") {
+            s.panel=.Welcome
+            s.server.error=""
+            s.offline=true
+        } else {s=State {server:Server {},panel:.SignedOut,offline:true}}
+    } else {
+        restore_snapshot(mut s)
+        s.offline=start is .Offline
+    }
+    if s.offline && !(s.panel is .Locked) && !s.cached && !(s.panel is .Welcome) && !(s.panel is .SignedOut) { s.server.error="No saved mail on this Mac" }
+    if start is .CachedFirst && cached_start(s) {
+        s.request_refresh=true
+    }else if !s.offline && s.server.error.is_empty() {
+        if s.cached && inspection_due(s.sending,s.now,0) {
+            let status=inspect_send(mut s.server,mut s.sending)
+            s.last_inspect=s.now
+            if status=="failed" || status=="cancelled" {s.writing=true}
+        }
+        if s.sending.status=="confirmed" && s.sending.archive.is_some() {finish_delivery(mut s)}else{reconnect(mut s)}
+        if !s.server.error.is_empty() && s.cached { s.offline=true }
+        if s.server.error.is_empty() { persist(mut s) }
+    }
+    restore_pane(mut s)
+    if s.writing {load_editor(mut s)}
+    move s
+}
+
+@derive(Copy)
+enum DesktopLaunch { Configured, Guided, Sample }
+
+fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process,std.tasks.Tasks,ui.desktop.CredentialHost,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Net,ui.desktop.Host,http.Client,ui.WindowHost} {
+    let entered=std.perf.now_ns()
+    let offline=std.sys.Env.var("BLOOD_MAIL_OFFLINE") ?? ""
+    let proof = std.sys.Env.var("BLOOD_MAIL_SCENE") ?? ""
+    let launch:SessionStart=if offline=="1" {.Offline}else if proof.is_empty() || proof=="inbox" {.CachedFirst}else{.Reconnect}
+    let s=if launch_kind is .Guided {guided_start()}else{load_session(configure_desktop(),launch)}
+    if launch_kind is .Sample {s.sample=.Some(SampleMailbox {})}
+    let polling=if s.request_refresh {PollPhase.Cached}else{PollPhase.Idle}
+    s.request_refresh=false
+    if !proof.is_empty() {
+        if !s.server.error.is_empty() { std.sys.Stdio.eprintln(s.server.error); return 3u8 }
+        std.sys.Stdio.eprintln("Loaded ${s.mail.items.len()} messages in ${s.visible.threads.len()} conversations")
+        if proof=="keyboard" || proof=="enter" { update(mut s,.Down);update(mut s,.Down) }
+        if proof=="enter" { update(mut s,.Enter) }
+        if proof=="unread" { update(mut s,.Tab(1)) }
+        if proof=="composer" { update(mut s,.New) }
+        if proof=="thread" || proof=="reply" {
+        for i in 0..s.visible.threads.len() {
+            let m = s.mail.items[s.visible.threads[i].members[0]]
+            if m.subject.contains("Reader Navigation") {
+                if proof != "inbox" { update(mut s,.Open(i)) }
+                if proof == "reply" { update(mut s,.Reply) }
+                break
+            }
+        }
+        if s.selected.is_none() { return 4u8 }
+        }
+    }
+    if s.writing && !proof.is_empty() { load_editor(mut s) }
+    let initial_width=if std.os.args().contains("--compact-window") {960.0}else{1240.0}
+    let window = ui.Window.open(initial_width,780.0,"Blood Mail",if s.pane.light {.Light}else{.Dark},ui.SurfaceMode.Standard {})
+    if !window.is_open() { return 2u8 }
+    let scene = ui.Scene.new<Msg>(initial_width,780.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind:0u32, mods:0u32, a:0,b:0,t_ns:0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let replay = load_replay()
+    // The offscreen host exits after two frames unless it receives an event.
+    if !replay.events.is_empty() && !replay.live && (polling is .Cached || loading_reader(s)) {
+        if !window.post_event(ui.engine.EV_TICK,0u32,0,0) {return 5u8}
+    }
+    let timing=std.os.args().contains("--time-input") && std.os.args().contains("--headless-render") && !replay.events.is_empty()
+    let posted=0u64
+    let wheel_due=0u64
+    let frames = std.sys.Env.var("BLOOD_MAIL_FRAMES") ?? ""
+    let search_probe=if timing {std.sys.Env.var("BLOOD_MAIL_SEARCH_MARKER") ?? ""}else{""}
+    let body_probe=if timing {std.sys.Env.var("BLOOD_MAIL_BODY_MARKER") ?? ""}else{""}
+    if !body_probe.is_empty() {
+        // Force a cold reader even on backends that inline bodies in enumeration.
+        let found=for i in 0..s.visible.threads.len() {
+            if s.visible.threads[i].id!="thr_playwright_archive" {continue}
+            s.cursor=i
+            for j in s.visible.threads[i].members {
+                s.mail.items[j].text=""
+                s.mail.items[j].blocks=[]
+                s.mail.items[j].files=[]
+                s.mail.items[j].hydrated=false
+            }
+            break true
+        }else{false}
+        if !found {return 5u8}
+    }
+    let show_line:Option<u64>=.None
+    let body_drag=BodyDrag.Idle
+    let focus_field:Option<ui.Id>=.None
+    let captured=0u64
+    let probe=if timing {std.sys.Env.var("BLOOD_MAIL_POLL_MARKER") ?? ""}else{""}
+    let startup_probe=!probe.is_empty() && std.os.args().contains("--startup-probe")
+    let receipt_probe=if timing {std.sys.Env.var("BLOOD_MAIL_READ_MARKER") ?? ""}else{""}
+    let check_at=if probe.is_empty() || std.os.args().contains("--manual-refresh-probe") {action_time()+30000}else{0u64}
+    let body_jobs=std.sync.Channel.new<ReaderJob>(1)
+    let body_results=std.sync.Channel.new<ReaderJob>(1)
+    let fetching=false
+    let write_jobs=std.sync.Channel.new<WriteJob>(1)
+    let edit_results=std.sync.Channel.new<EditReply>(1)
+    let active_edit:Option<ActiveEdit> = .None
+    let receipt_results=std.sync.Channel.new<ReadReply>(1)
+    let receipt=ReceiptPhase.Idle
+    let queued_reads=std.VecDeque.new<ReadTarget>()
+    let polls=std.sync.Channel.new<PollJob>(1)
+    let replies=std.sync.Channel.new<PollResult>(1)
+    let directory_jobs=std.sync.Channel.new<LookupJob>(1)
+    let directory_results=std.sync.Channel.new<LookupResult>(1)
+    let requests=std.sync.Channel.new<SaveJob>(1)
+    let results=std.sync.Channel.new<SaveResult>(1)
+    let code=0u8
+    scope {
+        let loader:std.tasks.Task<(),std.tasks.NoError> = fork {reader_worker(body_jobs,body_results)}
+        let receipts:std.tasks.Task<(),std.tasks.NoError> = fork {write_worker(write_jobs,receipt_results,edit_results)}
+        let poller:std.tasks.Task<(),std.tasks.NoError> = fork {poll_worker(polls,replies)}
+        let directory:std.tasks.Task<(),std.tasks.NoError> = fork {directory_worker(directory_jobs,directory_results)}
+        let looking_up=false
+        let worker:std.tasks.Task<(),std.tasks.NoError> = fork {save_worker(requests,results)}
+        let open = true
+        let worker_closed=false
+        let signature_cache=SignatureCache {}
+        let body_cache=SignatureCache {body:true}
+        let reader_cache=Vec.new<ReaderTexture>()
+        let reader_dirty=true
+        let faces=false
+        let parked=Vec.new<MailWindow>()
+        let offscreen=std.os.args().contains("--headless-render")
+        let active_alert:Option<MailAlert> = .None
+        let alert_start=action_time()
+        let notified=Map.new<str,u64>()
+        let badge:Option<u64> = .None
+        while open {
+            if !s.writing {s.detached=false}
+            let has_child=!parked.is_empty()
+            if s.detached!=has_child {
+                let focused=scene.focused()
+                let had_field=scene.field_route(focused).is_some()
+                if s.detached {
+                    let child=ui.Window.open(780.0,700.0,"Blood Mail · Compose",if s.pane.light {.Light}else{.Dark},
+                        ui.SurfaceMode.Standard {min_w_pt:660.0,min_h_pt:520.0})
+                    if child.is_open() {
+                        parked.push(MailWindow {host:move child,scene:ui.Scene.new<Msg>(780.0,700.0)})
+                    }else {
+                        s.detached=false
+                        s.server.error="Could not open a compose window"
+                        scene.invalidate()
+                        continue
+                    }
+                }
+                release_signature(mut body_cache,mut window)
+                release_signature(mut signature_cache,mut window)
+                s.body_display=SignatureDisplay {}
+                s.signature_display=SignatureDisplay {}
+                exchange_window(mut window,mut scene,mut parked[0])
+                if s.detached && offscreen && !replay.events.is_empty() {
+                    // Disable the headless frame limit before the first asynchronous image or save.
+                    if !window.post_event(ui.engine.EV_TICK,0u32,0,0) {code=5u8;break}
+                }
+                if !s.detached {
+                    let child=parked.pop() ?? break
+                    child.host.close()
+                }
+                faces=false
+                if s.writing && !s.format_preview && s.panel is .Mail {
+                    focus_field=.Some(if !had_field {line_key(s.draft,s.active_line)}else{focused})
+                }
+            }
+            if fetching && body_results.try_recv() is .Ok(result) {
+                fetching=false
+                let applied=accept_reader(mut s,move result)
+                if !body_probe.is_empty() {
+                    std.sys.Stdio.eprintln("Reader applied=$applied")
+                    if applied && s.selected is .Some(i) {
+                        let item=s.mail.items[s.visible.threads[i].members[0]]
+                        std.sys.Stdio.eprintln("Loaded body=${std.enc.hex_32(std.crypto.sha256(item.text.trim()))}")
+                    }
+                }
+                if applied {
+                    if s.reader_load is .Idle {s.checkpoint=checkpoint_after(s.checkpoint,.Mailbox(action_time()+350))}
+                    reader_dirty=true
+                    scene.invalidate()
+                }else if s.reader_load is .Loading(_,_,_) {
+                    s.reader_load=transition_reader(s.reader_load,.Clear)
+                    scene.invalidate()
+                }
+            }
+            if !fetching && s.reader_load is .Queued(_) {fetching=dispatch_reader(mut s,body_jobs)}
+            if !faces && (s.writing || (reader_dirty && reader_italics(s))) {
+                let _=window.font(16u8,"/System/Library/Fonts/Supplemental/Arial Italic.ttf",0u8)
+                let _=window.font(17u8,"/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",0u8)
+                faces=true
+            }
+            if reader_dirty {
+                if parked.is_empty() {prepare_reader_images(mut s,mut reader_cache,mut window)}
+                else {prepare_reader_images(mut s,mut reader_cache,mut parked[0].host)}
+                if !parked.is_empty() {parked[0].scene.invalidate()}
+                reader_dirty=false
+            }
+            if prepare_signature(mut s,mut body_cache,mut window) {scene.invalidate()}
+            if prepare_signature(mut s,mut signature_cache,mut window) {scene.invalidate()}
+            if (s.panel is .SignedOut || s.panel is .Cleanup(_)) && !worker_closed {
+                directory_jobs.close()
+                requests.close()
+                worker_closed=true
+            }
+            let reference_presented=false
+            if !parked.is_empty() {
+                track_scroll(mut parked[0].scene,mut s)
+                reference_presented=render_reference(mut parked[0],s)
+                let scripted=offscreen && replay.next<replay.events.len() && replay.events[replay.next].a == -30
+                if scripted {
+                    let key=replay.events[replay.next].b
+                    if !parked[0].host.post_event(ui.engine.EV_KEY,0u32,key,0) {code=5u8;break}
+                    replay.next+=1
+                }
+                if offscreen && replay.next+1==replay.events.len() && replay.events[replay.next].kind==ui.engine.EV_QUIT &&
+                    (replay.before.is_empty() || replay.initial is .Some(count) && count!=pane_count(s)) {
+                    if std.sys.Env.var("BLOOD_MAIL_REFERENCE_PNG") is .Some(path) && !path.is_empty() && !parked[0].host.screenshot(path) {code=6u8;break}
+                }
+                if !offscreen || scripted {
+                    let other=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,32u64)
+                    if !poll_reference(mut parked[0],mut other,mut s) {break}
+                }
+            }else{track_scroll(mut scene,mut s)}
+            // Releasing search needs no new field geometry. Restore list shortcuts before drawing.
+            if focus_field is .Some(field) && field.is_none() {
+                scene.input_with(mut s,.Focus(field),draw,on)
+                focus_field=.None
+                scene.invalidate()
+            }
+            let kind=if show_line.is_some() {scene.step_host_with_deferred(s,mut window,draw)}
+                else {scene.step_host_with(s,mut window,draw)}
+            if show_line is .Some(i) && s.writing && !s.format_preview && i<s.lines.len() && reveal_line(mut scene,s.draft,i) {
+                scene.invalidate()
+                kind=scene.step_host_with(s,mut window,draw)
+            }else if show_line.is_some() && !(kind is ui.engine.FrameKind.Idle) {
+                window.encode(scene,kind)
+            }
+            show_line=.None
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = window.present(mut scene,kind,scene.wants_frame())
+                if timing && active_edit.is_some() {std.sys.Stdio.eprintln("Edit frame=${replay.next} at=${action_time()} cursor=${s.cursor}")}
+                sync_badge(mut badge,inbox_badge(s),offscreen)
+                if startup_probe && polling is .Cached && replay.next==0 {
+                    std.sys.Stdio.eprintln("Startup frame_ns=${std.perf.now_ns()-entered}")
+                    if !window.screenshot("$probe.png") {code=6u8;break}
+                    std.sys.Stdio.eprintln("Startup presented=${action_time()} rows=${s.visible.threads.len()}")
+                }
+                if posted>0 {
+                    let completed=std.perf.now_ns()
+                    let elapsed=completed-posted
+                    posted=0
+                    if !search_probe.is_empty() && looking_up && poll_marker(search_probe) {
+                        std.sys.Stdio.eprintln("Search frame=${replay.next} at=${action_time()} cursor=${s.cursor} query=${s.search.len()} writing=${s.writing}")
+                        if !window.screenshot("$search_probe.png") {code=6u8;break}
+                    }
+                    if !body_probe.is_empty() && fetching {
+                        std.sys.Stdio.eprintln("Body frame=${replay.next} at=${action_time()} reader=${s.selected.is_some()}")
+                        if replay.next==1 && !window.screenshot("$body_probe.png") {code=6u8;break}
+                    }
+                    if !receipt_probe.is_empty() && receipt is .Sending(_) {
+                        std.sys.Stdio.eprintln("Read frame=${replay.next} at=${action_time()} reader=${s.selected.is_some()}")
+                    }
+                    if !probe.is_empty() {std.sys.Stdio.eprintln("Poll frame=${replay.next} at=${action_time()} active=${!(polling is .Idle)}")}
+                    if replay.next>0 && replay.events[replay.next-1].kind==ui.engine.EV_SCROLL {
+                        let offset=scene.eph.scroll_at(list_scroll_key(),scene.now_ns).x
+                        std.sys.Stdio.eprintln("Wheel frame=${replay.next} offset=$offset due=$wheel_due completed=$completed")
+                        wheel_due+=16666667
+                    }
+                    std.sys.Stdio.eprintln("Input frame=${replay.next} cursor=${s.cursor} rows=${s.visible.threads.len()} body=${s.draft.body.len()} ns=$elapsed")
+                }
+            }
+            let mailbox_presented=if s.detached {reference_presented}else{!(kind is ui.engine.FrameKind.Idle)}
+            if mailbox_presented && s.read_after_frame.is_some() && shown_reader(mut s) is .Some(target) {
+                if !receipt_probe.is_empty() && !window.screenshot("$receipt_probe.png") {code=6u8;break}
+                let duplicate=false
+                if receipt is .Sending(active) && same_target(active,target) {duplicate=true}
+                for k in 0..queued_reads.len() {if queued_reads.get(k) is .Some(q) && same_target(q,target) {duplicate=true;break}}
+                if !duplicate {queued_reads.push_back(target.clone())}
+            }
+            if focus_field is .Some(field) {
+                scene.input_with(mut s,.Focus(field),draw,on)
+                if field==search_field() && scene.focused()==field && !s.search.is_empty() {
+                    scene.input_with(mut s,.Key {key:.Char(97),mods:ui.Mods {cmd:true}},draw,on)
+                }
+                scene.invalidate()
+                focus_field=.None
+            }
+            if s.requested_focus is .Some(i) {
+                scene.input_with(mut s,.Focus(line_key(s.draft,i)),draw,on)
+                s.requested_focus=.None
+                scene.invalidate()
+            }
+            if !frames.is_empty() && !replay.events.is_empty() {
+                if replay.live {
+                    let now=action_time()
+                    if now>=captured+70 {
+                        if !window.screenshot("$frames/$now.png") { code=6u8;break }
+                        captured=now
+                    }
+                } else if !window.screenshot("$frames/${replay.next}.png") { code=6u8;break }
+            }
+            let awaiting=if startup_probe {
+                (replay.next==0 && !poll_marker(probe)) || (replay.next+1==replay.events.len() && poll_active(polling))
+            }else if !probe.is_empty() {
+                (replay.next==1 && !poll_marker(probe)) || (replay.next+1==replay.events.len() && !(polling is .Idle))
+            }else{
+                replay.next==0 && (polling is .Cached || polling is .Connecting)
+            }
+            if active_edit is .Some(active) && edit_results.try_recv() is .Ok(reply) {
+                if finish_edit(mut s,active,reply,action_time()) {
+                    if timing {std.sys.Stdio.eprintln("Edit completed=${action_time()} confirmed=${!s.offline && s.mail.edits.is_empty()}")}
+                    active_edit=.None
+                    scene.invalidate()
+                    continue
+                }
+            }
+            if receipt is .Sending(_) && receipt_results.try_recv() is .Ok(reply) {
+                receipt=receipt_transition(receipt,.Done(reply.target.clone()))
+                if receipt is .Idle {
+                    if confirm_read(mut s,reply) {persist(mut s)}
+                    scene.invalidate()
+                    continue
+                }
+            }
+            if active_edit.is_none() && receipt is .Idle && queued_reads.pop_front() is .Some(target) {
+                if target.owner==s.server.account && target.owner==s.mail.owner {
+                    let job=WriteJob.Read(s.server.clone(),target.clone())
+                    if write_jobs.try_send(move job) is .Ok(_) {
+                        s.server.seq+=1
+                        receipt=receipt_transition(receipt,.Sent(target.clone()))
+                    }else{s.server.error="Unable to mark read";scene.invalidate()}
+                }
+            }
+            let waiting_read=receipt is .Sending(_) && (replay.next+1==replay.events.len() ||
+                (!receipt_probe.is_empty() && !poll_marker(receipt_probe)))
+            let waiting_body=if body_probe.is_empty() {loading_reader(s)}else{
+                fetching && ((replay.next==1 && !poll_marker(body_probe)) || replay.next+1==replay.events.len())
+            }
+            let wait_search=if search_probe.is_empty() {
+                searching(s.search_phase) && replay.next+1==replay.events.len()
+            }else{
+                (searching(s.search_phase) && !poll_marker(search_probe)) || ((looking_up || searching(s.search_phase)) && replay.next+1==replay.events.len())
+            }
+            let waiting_snippet=!(s.snippet_save is .Idle) && replay.next+1==replay.events.len()
+            if !(active_edit.is_some() && replay.next+1==replay.events.len()) && !waiting_snippet && !wait_search && !awaiting && !waiting_read && !waiting_body && s.pending.is_empty() {
+                if timing {
+                    if replay.next<replay.events.len() && replay.events[replay.next].kind==ui.engine.EV_SCROLL {
+                        // Keep scripted wheel events on a fixed 60 Hz clock so slow frames accumulate lateness.
+                        let now=std.perf.now_ns()
+                        if wheel_due==0 {wheel_due=now}
+                        if now<wheel_due {std.sys.Clock.sleep(std.time.nanos(wheel_due-now))}
+                    }else{wheel_due=0}
+                    posted=std.perf.now_ns()
+                }
+                if !drive_replay(mut replay, mut window, s,mut scene) { code=5u8;break }
+            }
+            let previous_focus=scene.focused()
+            // The toolkit click message omits modifiers. Route list input one
+            // event at a time so a later Shift release cannot change the click.
+            let editing_body=s.writing && s.panel is .Mail && !s.format_preview && s.draft.table.is_none()
+            if !editing_body {body_drag=.Idle}
+            let batch=if editing_body || (s.panel is .Mail && !s.writing && (s.selected.is_none() || !(s.pane.mode is .List))) {1u64}else{32u64}
+            let wait_ms=if kind is ui.engine.FrameKind.Idle && !scene.wants_frame() &&
+                polling is .Idle && active_edit.is_none() && receipt is .Idle && !looking_up && !fetching &&
+                active_alert.is_none() && s.checkpoint is .Idle && parked.is_empty() &&
+                (replay.events.is_empty() || replay.due>0) {
+                inbox_wait(s,action_time(),if s.offline && offline=="1" {0u64}else{check_at},replay.due)
+            }else{16u64}
+            for turn in 0..32u64 {
+                let input=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,batch)
+                input[0].kind=0u32
+                let first=s.pending.len()
+                open=window.poll_inputs_with(if turn==0 {wait_ms}else{0u64},mut input,mut scene,mut s,text,draw,on)
+                if !open || batch>1 || input[0].kind==0u32 {break}
+                if editing_body {
+                    if s.pending.is_empty() && (input[0].kind==ui.engine.EV_KEY || input[0].kind==ui.engine.EV_UP) {
+                        if link_caret(s,scene) is .Some(change) {s.pending.push(move change)}
+                    }
+                    if body_pointer(mut body_drag,s,scene,input[0],window.host_text()) is .Some(range) {
+                        s.pending.push(.BodyRange(range.anchor,range.caret))
+                        break
+                    }
+                }
+                if input[0].kind==ui.engine.EV_UP && ui.engine.mac_mods(input[0].mods).shift {
+                    for i in first..s.pending.len() {
+                        if range_click_target(s.pending[i]) is .Some(row) {s.pending[i]=.RangeClick(row)}
+                    }
+                }
+            }
+            if !open && !parked.is_empty() && (replay.events.is_empty() || replay.next<replay.events.len()) {
+                open=true
+                s.detached=false
+            }
+            if s.writing && previous_focus!=scene.focused() && scene.field_route(scene.focused()).is_some() && s.pending.is_empty() {
+                s.contacts=.None
+                clear_directory(mut s)
+                scene.invalidate()
+            }
+            let tick=action_time()
+            if expire_shared(mut s,tick) {scene.invalidate()}
+            if local_day(s.zone,tick)!=s.layout.today {
+                s.now=tick
+                s.layout=compute_rows(s.zone,s.mail,s.visible,s.pane.expanded,tick)
+                scene.invalidate()
+            }
+            if check_alert(mut active_alert,mut s,tick) {
+                reader_dirty=true
+                scene.invalidate()
+                continue
+            }
+            if s.undo is .Some(prior) && prior.expires<=tick {
+                s.undo=.None
+                scene.invalidate()
+            }
+            if sample_active(s) && sample_tick(mut s,tick) {scene.invalidate()}
+            if sample_active(s) && s.sending.status=="accepted" && tick>=s.sending.due {
+                if sample_finish(mut s,s.sending.id.clone(),tick,false) {scene.invalidate()}
+            }
+            if !s.offline && inspection_due(s.sending,tick,s.last_inspect) {
+                s.last_inspect=tick
+                let status=inspect_send(mut s.server,mut s.sending)
+                if status=="confirmed" {finish_delivery(mut s)}
+                if status=="failed" || status=="cancelled" { s.writing=true;load_editor(mut s) }
+                persist(mut s)
+                scene.invalidate()
+            }
+            if looking_up && ((!(s.combined.online is .Waiting(_,_)) && !(s.search_phase is .Waiting)) || s.pending.is_empty()) && directory_results.try_recv() is .Ok(reply) {
+                looking_up=false
+                match reply {
+                    .Logos(job)=>{
+                        let accepted=if job.body {accept_logos(mut s,mut body_cache,move job,mut window)}
+                            else {accept_logos(mut s,mut signature_cache,move job,mut window)}
+                        if accepted {
+                            scene.invalidate()
+                            if s.checkpoint is .Idle || s.checkpoint is .NewEditor(_) {
+                                s.checkpoint=checkpoint_after(s.checkpoint,.Mailbox(action_time()+350))
+                            }
+                        }
+                    }
+                    .Search(result)=>{
+                        let hydrated=if result.result is .Ready(data) {!data.pages.is_empty()}else{false}
+                        let applied=accept_search(mut s,result)
+                        if applied && hydrated && s.search_phase is .Complete {s.checkpoint=checkpoint_after(s.checkpoint,.Mailbox(action_time()+350))}
+                        if !search_probe.is_empty() {std.sys.Stdio.eprintln("Provider search accepted=$applied")}
+                        scene.invalidate()
+                    }
+                    .Bodies(result)=>{if accept_body_search(mut s,result) {scene.invalidate()}}
+                    .Translate(result)=>{if accept_translation(mut s,move result) {scene.invalidate()}}
+                    .Meeting(key,phase)=>{if accept_meeting(mut s,key,move phase) {scene.invalidate()}}
+                    .Opens(ticket,phase)=>{if accept_opens(mut s,ticket,phase) {scene.invalidate()}}
+                    .Access(receipt)=>{if accept_shared(mut s,move receipt,tick) {scene.invalidate()}}
+                    .Team(result)=>{if accept_team(mut s,move result,tick) {
+                        scene.invalidate()
+                        if s.panel is .Team(p) && p.phase is .Active(_) {
+                            focus_field=.Some(ui.key("window").child("app").child("options").child("comment"))
+                        }
+                    }}
+                    .Reasons(result)=>{if accept_reasons(mut s,move result) {scene.invalidate()}}
+                    .Filter(result)=>{if accept_filter(mut s,result) {scene.invalidate()}}
+                    .Directory(result)=>{if accept_directory(mut s,move result) {scene.invalidate()}}
+                    .Snippet(owner,result)=>{
+                        if finish_snippet(mut s,owner,move result) {persist(mut s);scene.invalidate()}
+                    }
+                    .Tracking(change,saved)=>{
+                        if finish_tracking(mut s,change,saved) {
+                            if s.panel is .Commands(_) {focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))}
+                            persist(mut s)
+                            scene.invalidate()
+                        }
+                    }
+                    .Identity(book)=>{if accept_identity(mut s,move book) {persist(mut s);scene.invalidate()}}
+                }
+            }
+            if !looking_up && !worker_closed && (s.pending.is_empty() || sender_pending(s)) {
+                looking_up=start_directory(mut s,tick,directory_jobs) || start_logos(s,mut body_cache,directory_jobs) || start_logos(s,mut signature_cache,directory_jobs)
+            }
+            // Handle edits and Escape from this frame before consuming the save receipt.
+            if (s.after_save.is_none() || s.pending.is_empty()) && collect_save(mut s,results,open) {scene.invalidate()}
+            if s.pending.is_empty() && start_save(mut s,tick,requests) {scene.invalidate()}
+            if checkpoint_due(s.checkpoint,tick) {persist(mut s)}
+            if poll_active(polling) && s.pending.is_empty() {
+                if replies.try_recv() is .Ok(reply) {
+                    let full=reply.settings.is_some()
+                    let since=notified.lookup(s.server.account) ?? alert_start
+                    let incoming=incoming_alert(s,polling,reply,since,tick)
+                    let accepted=apply_poll(mut s,polling,move reply,tick)
+                    if !accepted && polling is .Manual && s.combined.pane.is_some() {
+                        s.notice="Could not refresh all accounts"
+                        scene.invalidate()
+                    }
+                    polling=poll_transition(polling,.Finish)
+                    if accepted {
+                        if incoming is .Some(alert) {
+                            notified.insert(alert.owner.clone(),alert.time)
+                            if !post_alert(mut active_alert,alert.clone()) {s.notice="Could not deliver a notification. Check system permissions."}
+                        }
+                        if !s.offline && s.server.error.is_empty() {persist(mut s)}
+                        if !parked.is_empty() {parked[0].scene.invalidate()}
+                        scene.invalidate()
+                    }
+                    if !probe.is_empty() {std.sys.Stdio.eprintln("Poll accepted=$accepted full=$full")}
+                }
+            }
+            let resume_cached=polling is .Cached && s.label.is_none() && s.folder==0
+            let refresh_due=(resume_cached || polling is .Queued) && (if s.combined.pane.is_some() {combined_ready(s)}else{poll_list(s)})
+            let periodic_due=polling is .Idle && tick>=check_at && periodic_list(s)
+            if active_edit.is_none() && receipt is .Idle && (refresh_due || periodic_due) && s.pending.is_empty() && (!s.offline || offline!="1") {
+                check_at=tick+30000
+                if s.offline {
+                    s.server.error=""
+                    reconnect(mut s)
+                    if !s.offline {persist(mut s)}
+                    scene.invalidate()
+                } else if s.mail.edits.is_empty() {
+                    let scope:Option<PollScope>=if s.combined.pane.is_none() && (resume_cached || polling is .Queued) {.Some(PollScope {splits:s.splits.clone(),split:s.split})}else{.None}
+                    let combined:Option<CombinedScope>=if s.combined.pane is .Some(menu) {
+                        .Some(CombinedScope {sources:combined_sources(s),query:menu.query.clone()})
+                    }else{.None}
+                    let job=PollJob {combined:move combined,server:s.server.clone(),mail:s.mail.clone(),scope:move scope}
+                    if polls.try_send(move job) is .Ok(_) {polling=poll_transition(polling,.Start)}
+                }
+            }
+            if !s.pending.is_empty() {
+                if active_edit.is_some() && !edit_input(s.pending[0]) {continue}
+                if receipt is .Sending(_) && !receipt_input(s.pending[0]) {continue}
+                let pending = move s.pending
+                s.pending = []
+                for event in pending {
+                    if active_edit.is_some() && (!s.pending.is_empty() || !edit_input(event)) {
+                        s.pending.push(event.clone())
+                        continue
+                    }
+                    if receipt is .Sending(_) && (!s.pending.is_empty() || !receipt_input(event)) {
+                        s.pending.push(event.clone())
+                        continue
+                    }
+                    // The default Blood single-line paste removes paragraph boundaries.
+                    let msg=if event is .BodyClipboard(cut) {
+                        let .Some(range)=s.body_range else {continue}
+                        let value=s.draft.body[range.start()..range.end()].clone()
+                        let ok=write_clipboard(window,value)
+                        if !ok || !cut {continue}
+                        let i=s.active_line
+                        Msg.Line(i,ui.FieldChange {operation:.Cut,selection:s.lines[i].selection})
+                    } else if event is .PasteBody(_) || event is .PasteLink {
+                        let i=if event is .PasteBody(index) {index}else{s.active_line}
+                        if !s.writing || s.format_preview || !(s.panel is .Mail) || i>=s.lines.len() {continue}
+                        let clip=if std.os.args().contains("--headless-render") {
+                            std.sys.Env.var("BLOOD_MAIL_TEST_PASTE")
+                        } else {window.clipboard_read()}
+                        let text=clip ?? ""
+                        if event is .PasteLink {Msg.ApplyLink(text.clone())}else{
+                            if text.is_empty() {continue}
+                            Msg.Line(i,ui.FieldChange {operation:.Paste,selection:s.lines[i].selection,text:text.clone(),basis:.Some(s.lines[i].rev)})
+                        }
+                    }else{event.clone()}
+                    if s.panel is .Setup(_) || s.panel is .Locked || s.panel is .Welcome {
+                        if msg is .Setup(action) {
+                            edit_setup(mut s,action)
+                            scene.invalidate()
+                            if s.request_refresh {polling=.Cached;s.request_refresh=false}
+                            continue
+                        }
+                        if s.panel is .Locked && msg is .Refresh {
+                            s=load_session(reload_server(s.server),if offline=="1" {.Offline}else{.Reconnect})
+                        } else if s.panel is .Welcome && msg is .Login(provider) {
+                            // The sign-in loop owns input until it returns to the main replay driver.
+                            if offscreen && replay.next<replay.events.len() {
+                                let next=replay.events[replay.next]
+                                if next.kind==ui.engine.EV_KEY && next.a==ui.engine.HOST_KEY_ESCAPE {
+                                    if !drive_replay(mut replay,mut window,s,mut scene) {code=5u8;open=false;break}
+                                }
+                            }
+                            open=login(mut s,provider,mut window,mut scene)
+                            if !s.server.cookie.is_empty() || s.server.store is .Locked {
+                                s=load_session(s.server.clone(),if offline=="1" {.Offline}else{.Reconnect})
+                            }
+                        }
+                        if s.pane.light {let _=window.set_theme(.Light)}
+                        break
+                    }
+                    if msg is .Line(_,change) {
+                        if change.operation is .Undo && s.history.past.entries.len()==0 {continue}
+                        if change.operation is .Redo && s.history.future.entries.len()==0 {continue}
+                    }
+                    if msg is .RemoveLinks && selected_links(s).is_none() {continue}
+                    let fresh=msg is .New && s.cached && s.minimized.is_none() && !pending_delivery(s.sending)
+                    let discard=s.writing && discarding(s,msg)
+                    let was_writing=s.writing
+                    let owner=if polling is .Idle && !(msg is .PaneOpen(_)) {""}else{s.server.account.clone()}
+                    let appearance=s.pane.light
+                    let sequence=s.server.seq
+                    let editing_search=s.panel is .Advanced(_)
+                    let editing_tag=s.panel is .LabelForm(_)
+                    let texture=preview_texture(s.panel)
+                    let reviewing=s.panel is .SendReview(_)
+                    if msg is .SelectPassage(n,block,ev,lines) {
+                        mark_passage(mut s,n,block,ev,window.host_text(),lines)
+                    } else if msg is .Print(action) && s.panel is .Print(_) {
+                        print_action(mut s,action)
+                    } else if can_dispatch_edit(s,msg) {
+                        let entered=action_time()
+                        let anchor=list_anchor(s)
+                        update(mut s,msg.clone(),.QueueMetadata)
+                        if !s.mail.edits.is_empty() {
+                            if timing {std.sys.Stdio.eprintln("Edit input=$entered committed=${action_time()}")}
+                            active_edit=dispatch_edit(mut s,move anchor,write_jobs)
+                            s.checkpoint=.Idle
+                        }
+                    } else {update(mut s,msg.clone())}
+                    if s.clipboard_email is .Some(email) {
+                        let ok=write_clipboard(window,email)
+                        s.clipboard_email=.None
+                        s.notice=if ok {"Email copied"}else{"Could not copy email"}
+                    }
+                    if msg is .Line(_,_) && s.panel is .Commands(menu) && menu.kind is .Snippets {
+                        focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))
+                    }
+                    if msg is .Line(i,_) {show_line=.Some(s.requested_focus ?? i)}
+                    if msg is .BodyRange(_,_) || msg is .Break(_) || msg is .Join(_) || msg is .Focus(_) {show_line=s.requested_focus}
+                    // A click on a continuation row begins on its temporary field.
+                    // The active field follows the caret when the paragraph reflows.
+                    if msg is .Line(index,_) && s.writing && index<s.lines.len() && scene.focused()!=line_key(s.draft,index) && s.requested_focus.is_none() {
+                        s.requested_focus=.Some(index)
+                    }
+                    if scene.focused()==search_field() && (msg is .Back || (msg is .SearchNow && !(s.search_phase is .Invalid(_)) && !(s.search_phase is .Retry))) {
+                        focus_field=.Some(ui.Id.none())
+                    }
+                    if s.selected.is_none() {s.reader_load=transition_reader(s.reader_load,.Clear);s.read_after_frame=.None}
+                    if s.request_refresh {
+                        s.request_refresh=false
+                        polling=poll_transition(polling,.Request)
+                        scene.invalidate()
+                        continue
+                    }
+                    if !(polling is .Idle) {
+                        let event:PollEvent=if s.server.account!=owner || s.offline || s.panel is .SignedOut || s.panel is .Cleanup(_) {.Detach}
+                            else if msg is .Up || msg is .Down {.Navigate}else{.Invalidate}
+                        polling=poll_transition(polling,event)
+                    }
+                    reader_dirty=true
+                    if !reviewing && s.panel is .SendReview(_) {
+                        focus_field=.Some(ui.key("window").child("review").child("check").child("actions").child("back"))
+                    }
+                    if editing_search && s.panel is .Commands(menu) && menu.kind is .Combined {
+                        focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))
+                    }
+                    if !editing_search && s.panel is .Advanced(_) {
+                        focus_field=.Some(ui.key("window").child("app").child("options").child("terms-row").child("terms"))
+                    }
+                    if !editing_tag && s.panel is .LabelForm(editor) {
+                        if editor.original.is_none() || !outlook_labels(s) {
+                            focus_field=.Some(ui.key("window").child("app").child("options").child("tag-name"))
+                        }
+                    }
+                    if !texture.is_none() && preview_texture(s.panel).is_none() {window.release_image(texture)}
+                    prepare_preview(mut s.panel,mut window)
+                    if appearance!=s.pane.light {let _=window.set_theme(if s.pane.light {.Light}else{.Dark})}
+                    if !was_writing && s.writing { load_editor(mut s) }
+                    if was_writing && !s.writing {s.history=BodyHistory {};s.body_range=.None}
+                    if discard && !s.writing {
+                        s.checkpoint=checkpoint_after(s.checkpoint,.Discard)
+                        if checkpoint_due(s.checkpoint,tick) {persist(mut s)}
+                        continue
+                    }
+                    match msg {
+                        // Opening a blank editor need not encrypt the mailbox before its first frame.
+                        .New => {if !was_writing && s.writing {s.checkpoint=checkpoint_after(s.checkpoint,.Open(fresh,tick+350))}}
+                        .FocusSearch => focus_field=.Some(search_field())
+                        .ReviewEdits | .ThreadActions | .Identity(.Open) | .CombinedInbox | .ChooseAccount | .Commands | .Suggestions | .PickDelivery | .WakePicker | .MovePicker | .ViewOptions => focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))
+                        .Attach(_) => {if s.panel is .Commands(_) {focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))}}
+                        .CombinedLayout | .RunChoice(_) => {
+                            if s.panel is .Commands(_) {focus_field=.Some(ui.key("window").child("commands").child("menu").child("query"))}
+                            else if msg is .RunChoice(_) {persist(mut s)}
+                        }
+                        .Splits(.Save | .Senders | .Bundles | .Startup(_) | .Bundle(_) | .Visibility(_) | .Move(_,_) | .Delete | .Install(_)) => persist(mut s)
+                        .Tag(.Save) => persist(mut s)
+                        .Advanced(_) | .Tag(_) | .ToggleGroup(_) | .Splits(_) | .ResizePane(_,_) | .ToggleRail | .ToggleTheme | .TogglePreview => {}
+                        // Offline queue and undo already checkpoint before showing success,
+                        // and roll back the projection on a failed write.
+                        .Change(_) | .ReaderArchive(_,_) | .Undo => {
+                            if !s.offline && active_edit.is_none() {persist(mut s)}
+                        }
+                        // Opening a combined row can switch accounts without a network request.
+                        .Back | .Folder(_) | .BrowseFolder(_) | .Label(_) | .History(_) | .PaneOpen(_) | .SetPane(_) | .Open(_) | .Enter => {
+                            if sequence!=s.server.seq || was_writing || s.writing || (msg is .PaneOpen(_) && owner!=s.server.account) {
+                                persist(mut s)
+                            }
+                        }
+                        .CopyCode(code) => {
+                            let ok=write_clipboard(window,code)
+                            s.notice=if ok {"Code copied"}else{"Could not copy code"}
+                        }
+                        .ProviderKey | .OpenProvider | .CopyThread | .BodyRange(_,_) | .BodyClipboard(_) | .ToggleMessages | .ReaderFocus(_) | .SelectPassage(_,_,_,_) | .Print(_) | .Translate(_) | .Meeting(_) | .Opens(_) | .Team(_) | .Reason(_) | .PreviewFile(_,_) | .PreviewAt(_) | .SaveFile | .FilePage(_) | .Original(_,_) | .SaveOriginal | .SourcePage(_) | .Headers(_) | .Fold(_) | .Quote(_) | .ReviewLink(_) | .VisitLink | .CommandQuery(_) | .CommandStep(_) | .ReorderAccount(_) | .SelectAll | .Extend(_) | .Jump(_,_,_) | .Up | .Down | .Tab(_) | .Search(_) | .SearchNow | .RangeClick(_) | .Toggle(_) | .More => {}
+                        .RemoveLinks | .ApplyLink(_) | .Indent(_) | .CreateTable(_) | .AddTableRow | .ListStyle(_) | .Format(_) | .ContactPick(_) | .Line(_,_) | .Break(_) | .Join(_) | .To(_) | .Cc(_) | .Bcc(_) | .Subject(_) | .Body(_) => {
+                            if msg is .Line(_,c) && c.operation is .Select {continue}
+                            if msg is .ApplyLink(_) && !s.format_preview {continue}
+                            if msg is .Format(_) && s.body_range.is_none() && s.active_line<s.lines.len() && s.lines[s.active_line].selection.empty() {continue}
+                            if s.writing {
+                                s.draft.sync=transition_save(s.draft.sync,.Edit(tick))
+                                s.checkpoint=checkpoint_after(s.checkpoint,.Edit(tick+350))
+                            }
+                        }
+                        .ContactStep(_) | .ContactDismiss | .Focus(_) => {}
+                        _ => { persist(mut s) }
+                    }
+                }
+                scene.invalidate()
+            }
+        }
+        let _=clear_alert(mut active_alert)
+        if !parked.is_empty() {let parent=parked[0]
+            release_reader_images(mut reader_cache,mut parent.host)
+            parent.host.close()
+        }else{release_reader_images(mut reader_cache,mut window)}
+        release_signature(mut body_cache,mut window)
+        release_signature(mut signature_cache,mut window)
+        if !(s.checkpoint is .Idle) {persist(mut s)}
+        if !worker_closed {requests.close();directory_jobs.close()}
+        body_jobs.close()
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move loader)
+        write_jobs.close()
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move receipts)
+        polls.close()
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move poller)
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move directory)
+        let _=std.tasks.Task.join<(),std.tasks.NoError>(move worker)
+        let _=collect_save(mut s,results,false)
+    }
+    std.sync.Channel.release(move body_jobs)
+    std.sync.Channel.release(move body_results)
+    std.sync.Channel.release(move write_jobs)
+    std.sync.Channel.release(move edit_results)
+    std.sync.Channel.release(move receipt_results)
+    std.sync.Channel.release(move polls)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move directory_jobs)
+    std.sync.Channel.release(move directory_results)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    window.release_image(preview_texture(s.panel))
+    window.close()
+    if std.os.args().contains("--disposable") && s.server.store is .Protected(slot,_) {
+        if !erase_desktop_session(slot) {return 8u8}
+        if cache_context(s.server) is .Some(ctx) {
+            if !erase_session_files(ctx) {return 8u8}
+        }
+    }
+    code
+}
+
+@derive(std.Json)
+struct Label { color:Option<LabelColor> = .None, id: str, name: str, r#type: Option<str> }
+@derive(std.Json)
+struct LabelList { labels: Vec<Label> }
+
+fn has_label(t: Thread, items: Vec<Message>, id: str) -> bool {
+    for i in t.members { if items[i].labels.contains(id) || items[i].categories.contains(id) { return true } }
+    false
+}
+
+fn persist(mut s: State) needs {std.sys.Fs,std.sys.Env,std.sys.Random} {
+    if s.panel is .SignedOut || s.panel is .Cleanup(_) {return}
+    let drafts=Vec.new<Draft>()
+    if s.writing || s.sending.status=="accepted" || s.sending.status=="uncertain" { drafts.push(s.draft.clone()) }
+    if s.minimized is .Some(d) { drafts.push(d.clone()) }
+    for draft in mut drafts {prune_logos(mut draft,s.server.account)}
+    s.checkpoint=checkpoint_after(s.checkpoint,.Written)
+    s.cached=save_cache(s.server,s.accounts,s.mail,s.splits,s.labels,drafts,s.sending,s.minimized.is_some())
+}
+
+fn finish_file_edit(mut s:State,notice:str) needs {http.Client} {
+    s.notice=notice.clone()
+    if s.folder!=3 {return}
+    // A draft rewrite can replace the message ID and invalidate every reader download.
+    s.selected=.None
+    if sync_inbox(mut s.server,mut s.mail) {filter_mail(mut s)}
+}
+
+const INLINE_READ_ERROR:str="Choose an image up to 393,192 bytes or attach it with the paperclip"
+
+fn read_attachment(path:str,inline_image:bool) -> Option<std.bytes.Bytes> needs {std.sys.Fs} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,if inline_image {INLINE_LIMIT}else{FILE_MAX}) ?? return .None
+    .Some(move data)
+}
+
+fn minimize_editor(mut s:State) {
+    s.writing=false
+    let d=s.draft
+    if !d.id.is_empty() || saving(d.sync) || d.upload.is_some() || !d.to.is_empty() || !d.cc.is_empty() || !d.bcc.is_empty() || !d.subject.is_empty() || !d.body.is_empty() || !d.attachments.is_empty() {
+        s.minimized=.Some(d.clone())
+    }
+    s.draft=Draft {}
+}
+
+fn focused_message_index(s:State)->Option<u64> {
+    let .Some(i)=s.selected else {return .None}
+    if i>=s.visible.threads.len() {return .None}
+    let members=s.visible.threads[i].members
+    if s.focus>=members.len() {return .None}
+    .Some(reader_member(members,s.focus))
+}
+
+fn launch_allowed(mode:str,args:Vec<str>,visible:str)->bool {
+    if mode.is_empty() || mode=="open" || (mode=="compare" && visible=="1") {return true}
+    for i in 0..args.len() {
+        if args[i]=="--headless-render" {return i+1<args.len() && !args[i+1].is_empty()}
+    }
+    false
+}
+
+test "automation cannot open a window if the capture target is missing" {
+    assert !launch_allowed("verify",[],"1")
+    assert !launch_allowed("identity",["--headless-render"],"")
+    assert !launch_allowed("compare",[],"")
+    assert launch_allowed("compare",[],"1")
+    assert launch_allowed("verify",["--headless-render","test.png"],"")
+    assert launch_allowed("open",[],"")
+    assert launch_allowed("",[],"")
+}
+
+fn write_clipboard(window:ui.Window,value:str)->bool needs {std.sys.Env,std.sys.Stdio,ui.WindowHost} {
+    if !std.os.args().contains("--headless-render") {return window.clipboard_write(value)}
+    let expected=std.sys.Env.var("BLOOD_MAIL_TEST_CLIPBOARD") ?? ""
+    if expected.is_empty() || expected!=value {return false}
+    std.sys.Stdio.eprintln("Clipboard matched")
+    true
+}

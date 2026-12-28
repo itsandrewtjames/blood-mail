@@ -1,0 +1,320 @@
+namespace bloodmail
+
+enum SearchPhase { Local, Queued, Waiting, Complete, Retry, Invalid(str) }
+
+struct SearchTerm {
+    field: str, value: str, exclude: bool = false, phrase: bool = false, date_ms: u64 = 0
+}
+
+struct MailSearch {
+    terms: Vec<SearchTerm> = [], mailbox: str = "all", problem: str = ""
+}
+
+fn add_search_term(mut plan: MailSearch, token: str, labels: Vec<Label>, combined:bool) {
+    if token.is_empty() { return }
+    let negative = token.starts_with("-") && token.len() > 1
+    let raw = if negative { token[1..token.len()].clone() } else { token.clone() }
+    let colon = raw.find(":") ?? 0
+    let key = if colon > 0 && !raw.starts_with("\"") { raw[0..colon].clone() } else { "" }
+    let known = (combined && key=="account") || key=="body" || key=="filename" || key == "from" || key == "to" || key == "cc" || key == "subject" || key == "in" ||
+        key == "label" || key == "category" || key == "is" || key == "has" || key == "after" || key == "before"
+    let value = if known { raw[colon+1..raw.len()].clone() } else { raw.clone() }
+    let phrase = value.starts_with("\"")
+    if phrase && value.len() >= 2 && value.ends_with("\"") { value = value[1..value.len()-1].clone() }
+    if value.is_empty() { plan.problem="Add a search value"; return }
+    if key == "label" {
+        for label in labels {
+            if fold(label.name) == value || fold(label.id) == value { value = label.id.clone(); break }
+        }
+    }
+    if key == "in" {
+        if value == "draft" { value="drafts" }
+        if value == "junk" { value="spam" }
+        if value != "all" && value != "inbox" && value != "sent" && value != "archive" &&
+           value != "drafts" && value != "starred" && value != "spam" && value != "trash" && value != "anywhere" {
+            plan.problem="Unknown mailbox"; return
+        }
+        if !negative { plan.mailbox = value.clone() }
+    }
+    let stamp: u64 = 0
+    if key == "after" || key == "before" {
+        let day = std.time.parse_date(value.replace("/","-")) catch { std.Malformed { .. } => {
+            plan.problem="Use a YYYY-MM-DD date"; return
+        } }
+        let days = std.time.days_from_civil(day)
+        if days > 0 { stamp = days.to_u64()*86_400_000 }
+    }
+    if key == "is" && value != "read" && value != "unread" && value != "starred" && value != "unstarred" {
+        plan.problem="Use is:read, is:unread, is:starred or is:unstarred"; return
+    }
+    if key == "has" && value != "attachment" { plan.problem="Use has:attachment"; return }
+    plan.terms.push(SearchTerm { field: if known { key.clone() } else { "any" },
+        value: move value, exclude: negative, phrase, date_ms: stamp })
+}
+
+fn parse_search(query: str, labels: Vec<Label>) -> MailSearch {
+    parse_filters(query,labels,false)
+}
+
+fn parse_filters(query:str,labels:Vec<Label>,combined:bool)->MailSearch {
+    let plan = MailSearch {mailbox:if combined {"inbox"}else{"all"}}
+    let .Some(tokens)=search_tokens(fold(query)) else {plan.problem="Close the quoted search phrase";return move plan}
+    for token in tokens {add_search_term(mut plan,token,labels,combined)}
+    move plan
+}
+
+fn search_tokens(query:str)->Option<Vec<str>> {
+    let tokens=Vec.new<str>()
+    let quoted=false
+    let token=""
+    for ch in query.chars() {
+        if ch==34 {quoted=!quoted}
+        if !quoted && std.text.is_whitespace(ch) {
+            if !token.is_empty() {tokens.push(move token);token=""}
+        }else{token.push_char(ch)}
+    }
+    if quoted {return .None}
+    if !token.is_empty() {tokens.push(move token)}
+    .Some(move tokens)
+}
+
+fn matches_place(m: Message, place: str) -> bool {
+    if place == "anywhere" { return true }
+    if place == "spam" || place == "trash" { return m.roles.contains(place) }
+    if m.roles.contains("spam") || m.roles.contains("trash") { return false }
+    if place == "all" { return true }
+    if place == "archive" { return !m.roles.contains("inbox") }
+    if place == "starred" { return m.starred }
+    if place == "drafts" { return m.roles.contains("draft") }
+    m.roles.contains(place)
+}
+
+priv fn matches_status(q:str,read:bool,starred:bool)->bool {
+    (q == "read" && read) || (q == "unread" && !read) ||
+            (q == "starred" && starred) || (q == "unstarred" && !starred)
+}
+
+fn needs_content(term:SearchTerm)->bool {
+    term.field=="body" || term.field=="any" || term.field=="filename"
+}
+
+fn matches_filename(m:Message,q:str)->bool {
+    for file in m.files {if contains_folded(file.filename,q) {return true}}
+    false
+}
+
+fn matches_term(m: Message, term: SearchTerm) -> bool {
+    let q = term.value
+    match term.field {
+        "is" => matches_status(q,m.read,m.starred)
+        "has" => m.has_files
+        "filename" => matches_filename(m,q)
+        "body" => contains_folded(m.text,q)
+        "in" => matches_place(m,q)
+        "before" => m.time < term.date_ms
+        "after" => m.time >= term.date_ms
+        "from" => contains_folded(m.sender,q)
+        "to" => {
+            for addr in m.to { if contains_folded(addr,q) { return true } }
+            for addr in m.cc { if contains_folded(addr,q) { return true } }
+            false
+        }
+        "cc" => {
+            for addr in m.cc { if contains_folded(addr,q) { return true } }
+            false
+        }
+        "label" => m.labels.contains(q) || m.categories.contains(q)
+        "category" => {
+            if m.section == q { return true }
+            for cat in m.categories { if fold(cat) == q || fold(cat) == "category_$q" { return true } }
+            false
+        }
+        "subject" => contains_folded(m.subject,q)
+        _ => contains_folded(m.subject,q) || contains_folded(m.sender,q) || contains_folded(m.preview,q) || contains_folded(m.text,q)
+    }
+}
+
+fn matches_query(m: Message, plan: MailSearch) -> bool {
+    if m.removed || !matches_place(m,plan.mailbox) { return false }
+    for term in plan.terms { if matches_term(m,term) == term.exclude { return false } }
+    true
+}
+
+fn search_projection(mail: Mailbox, plan: MailSearch, remote: bool, hits: Set<str>) -> Projection {
+    let drafts=Vec.new<u64>()
+    // Matching a later message must not move its conversation down the list.
+    // Assign row numbers only when scanning the complete mailbox in display order.
+    let unassigned=mail.items.len()
+    let index=Map.new<str,u64>()
+    let unread = Set.new<str>()
+    for m in mail.items {
+        if m.removed { continue }
+        if !m.read && matches_place(m,"inbox") && !m.roles.contains("draft") { unread.insert(m.thread.clone()) }
+        if remote && !hits.contains(m.id) { continue }
+        if matches_query(m,plan) {
+            index.insert(if m.roles.contains("draft") { m.id.clone() } else { m.thread.clone() },unassigned)
+        }
+    }
+    let rows = Vec.with_capacity<Thread>(index.len())
+    for i in 0..mail.items.len() {
+        let m = mail.items[i]
+        if m.removed { continue }
+        if (m.roles.contains("spam") || m.roles.contains("trash")) && !matches_place(m,plan.mailbox) { continue }
+        if plan.mailbox == "trash" || plan.mailbox == "spam" {
+            if !m.roles.contains(plan.mailbox) { continue }
+        }
+        let draft=m.roles.contains("draft")
+        if draft && !m.roles.contains("trash") && !m.roles.contains("spam") {drafts.push(i)}
+        let position=if draft {index.lookup(m.id)}else{index.lookup(m.thread)}
+        let pos=position ?? continue
+        if pos==unassigned {
+            pos=rows.len()
+            let key=if draft {m.id.clone()}else{m.thread.clone()}
+            index.insert(key.clone(),pos)
+            rows.push(Thread {id:move key,members:Vec.with_capacity<u64>(2),unread:false,starred:false})
+        }
+        rows[pos].members.push(i)
+        if !m.read { rows[pos].unread = true }
+        if m.starred { rows[pos].starred = true }
+    }
+    link_drafts(mut rows,index,drafts,mail.items)
+    Projection { threads: move rows, unread: unread.len(), targets: [] }
+}
+
+fn search_local(mail: Mailbox, query: str, labels: Vec<Label>) -> Projection {
+    let plan = parse_search(query,labels)
+    search_projection(mail,plan,false,Set.new<str>())
+}
+
+// The Inbox Zero provider compiler accepts one text predicate and one mailbox per
+// request. Addresses, labels, dates, extra text and exclusions are resolved on candidates.
+fn search_predicate(plan: MailSearch, place: str) -> str {
+    let children = Vec.new<str>()
+    children.push("{\"kind\":\"mailbox\",\"mailbox\":${std.json.encode(place)}}")
+    let text = false
+    for term in plan.terms {
+        if !text && !term.exclude && (term.field == "subject" || term.field == "any") && term.value.len() <= 4096 {
+            // Provider subject filters can omit even single-word matches. Fetch candidates
+            // by the longest word and enforce the whole phrase on the subject locally.
+            let value = term.value.clone()
+            let mode = if term.phrase { "phrase" } else { "term" }
+            if term.field=="subject" {
+                mode="term"
+                value=""
+                for word in std.text.split_whitespace(term.value) {
+                    if word.len()>value.len() { value=word.clone() }
+                }
+                if value.is_empty() { continue }
+            }
+            children.push("{\"kind\":\"text\",\"field\":\"any\",\"value\":${std.json.encode(value)},\"match\":\"$mode\"}")
+            text = true
+        }
+        if term.field == "has" {
+            children.push("{\"kind\":\"has_attachment\",\"value\":${!term.exclude}}")
+        } else if term.field == "is" {
+            if term.value == "read" || term.value == "unread" {
+                let value = (term.value == "read") != term.exclude
+                children.push("{\"kind\":\"read\",\"value\":$value}")
+            } else {
+                let value = (term.value == "starred") != term.exclude
+                children.push("{\"kind\":\"starred\",\"value\":$value}")
+            }
+        }
+        if children.len() >= 32 { break }
+    }
+    "{\"kind\":\"all\",\"predicates\":[${std.text.join(children,",")}]}"
+}
+
+fn current_search_page(page:std.json.Cursor, server:Server) -> bool fails {std.json.Bad} {
+    page.u64_or("protocolVersion",0)?==1 && page.str_or("requestId","")?=="bm-${server.seq}"
+}
+
+fn check_search_batch(page:std.json.Cursor,server:Server,requested:[SyncKey]) -> bool fails {std.json.Bad} {
+    if !current_search_page(page,server)? {return false}
+    let unresolved=page.field("unresolved")?
+    if unresolved.next_elem()?.is_some() {return false}
+    for field in ["changes","bodies"] {
+        let entries=page.field(field)?
+        let seen=Set.new<str>()
+        loop {
+            let .Some(entry)=entries.next_elem()? else {break}
+            let key=entry.field("key")?.decode<SyncKey>()?
+            if key.accountId!=server.account {return false}
+            let expected=for k in requested {if key.messageId==k.messageId {break true}} else {false}
+            if !expected || !seen.insert(key.messageId.clone()) {return false}
+        }
+        if seen.len()!=requested.len {return false}
+    }
+    true
+}
+
+fn collect_candidates(mut server: Server, plan: MailSearch, place: str, mut hits: Set<str>) -> bool needs { http.Client } fails { std.json.Bad } {
+    let predicate = search_predicate(plan,place)
+    let token: Option<str> = .None
+    let seen = Set.new<str>()
+    loop {
+        let payload = post(mut server,"search","\"predicate\":$predicate,\"page\":${std.json.encode(token)},\"pageSize\":50")
+        let result = std.json.Cursor.new(payload)
+        if !current_search_page(result,server)? {return false}
+        let semantics = result.field("semantics")?.as_str()?
+        if semantics != "exact" && semantics != "candidates_require_local_filter" { return false }
+        let matches = result.field("matches")?.decode<Vec<SyncKey>>()?
+        for key in matches {
+            if key.accountId != server.account { return false }
+            hits.insert(key.messageId.clone())
+        }
+        token = result.field("nextPage")?.decode<Option<str>>()?
+        let .Some(next) = token else { break }
+        if next.is_empty() || next.len()>16384 || !seen.insert(next.clone()) { return false }
+    }
+    true
+}
+
+fn search_known(mail:Mailbox,plan:MailSearch)->Set<str> {
+    let need_body = for term in plan.terms { if needs_content(term) { break true } } else { false }
+    let known = Set.new<str>()
+    for m in mail.items {
+        if m.removed { continue }
+        if !need_body || !m.text.is_empty() { known.insert(m.id.clone()) }
+    }
+    move known
+}
+
+struct SearchPages {hits:Set<str> = Set.new<str>(), pages:Vec<str> = []}
+
+fn fetch_search(mut server:Server, known:Set<str>, plan:MailSearch, mut data:SearchPages)->bool needs {http.Client} fails {std.json.Bad} {
+    if plan.mailbox == "anywhere" {
+        for place in ["all","spam","trash"] {
+            if !collect_candidates(mut server,plan,place,mut data.hits)? { return false }
+        }
+    } else if !collect_candidates(mut server,plan,plan.mailbox,mut data.hits)? { return false }
+    let keys = Vec.new<SyncKey>()
+    for id in data.hits.items_view() {
+        if !known.contains(id) {
+            keys.push(SyncKey { accountId: server.account.clone(), messageId: id.clone() })
+        }
+    }
+    let start: u64 = 0
+    let bytes=0u64
+    while start < keys.len() {
+        let end = std.num.min(start+20,keys.len())
+        let ids = std.json.encode(keys.slice(start,end))
+        let detail = post(mut server,"hydration","\"keys\":$ids,\"purpose\":\"body\"")
+        let page=std.json.Cursor.new(detail)
+        if !check_search_batch(page,server,keys.slice(start,end))? {return false}
+        bytes+=detail.len()
+        if bytes>64*1024*1024 {return false}
+        data.pages.push(move detail)
+        start = end
+    }
+    true
+}
+
+fn apply_search(mut mail:Mailbox,plan:MailSearch,data:SearchPages)->Option<Projection> {
+    let delta=Delta {}
+    for raw in data.pages {
+        if !(stage_page(mut delta,mail,std.json.Cursor.new(raw),mail.owner) ?? false) {return .None}
+    }
+    commit_delta(mut mail,move delta)
+    .Some(search_projection(mail,plan,true,data.hits))
+}

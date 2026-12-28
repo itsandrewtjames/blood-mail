@@ -1,0 +1,94 @@
+namespace bloodmail
+
+test "discussion selects only one membership for the source account" {
+    let members=std.json.decode<TeamMemberships>(r#"{"memberships":[{"id":"first","emailAccount":{"id":"a"}},{"id":"second","emailAccount":{"id":"b"}}]}"#)?
+    assert team_member(members,"b")==.Some("second")
+    assert team_member(members,"other").is_none()
+    members.memberships.push(TeamMembership {id:"another",emailAccount:TeamAccount {id:"b"}})
+    assert team_member(members,"b").is_none()
+}
+
+test "discussion discards late results across reopening, account switch and disconnect" {
+    let s=State {server:Server {account:"a"},selected:.Some(0)}
+    s.mail=split_fixture()
+    s.mail.owner="a"
+    s.visible.threads=[Thread {members:[1,0],id:"thread1",unread:false,starred:false}]
+    let .Some(key)=reader_key(s,s.focus) else {assert false;return}
+    s.panel=.Team(TeamPanel {token:"current",key:.Source(key.clone()),phase:.Waiting})
+    assert !accept_team(mut s,TeamResult {key:.Source(key.clone()),token:"old",phase:.NoTeam})
+    s.server.account="b"
+    assert !accept_team(mut s,TeamResult {key:.Source(key.clone()),token:"current",phase:.NoTeam})
+    s.server.account="a"
+    s.offline=true
+    assert !accept_team(mut s,TeamResult {key:.Source(key.clone()),token:"current",phase:.NoTeam})
+    s.offline=false
+    assert accept_team(mut s,TeamResult {key:.Source(key.clone()),token:"current",phase:.NoTeam})
+    assert !accept_team(mut s,TeamResult {key:.Source(key.clone()),token:"current",phase:.Failed})
+}
+
+test "discussion accepts deleted comments and former members without exposing removed text" {
+    let page=std.json.decode<TeamHistory>(r#"{"comments":[{"body":null,"author":{"memberId":null,"name":"Former member"}}],"revision":4,"nextCursor":null}"#)?
+    assert page.comments[0].body.is_none()
+    assert page.comments[0].author.is_some()
+}
+
+test "shared inbox opens the selected conversation without a local message and rejects stale results" {
+    let s=State {server:Server {account:"recipient"}}
+    s.mail.owner="recipient"
+    let list=std.json.decode<SharedList>(r#"{"conversations":[{"id":"one","publisher":"First","commentCount":0,"unread":false,"muted":false,"updatedAt":"2026-01-02"},{"id":"two","publisher":"Second","commentCount":2,"unread":true,"muted":false,"updatedAt":"2026-01-01"}]}"#)?
+    s.panel=.Team(TeamPanel {key:.Inbox("recipient"),token:"session",phase:.List(move list.conversations,0)})
+    provide {std.sys.Random.Live} {
+        team_event(mut s,.Move(false))
+        team_event(mut s,.Move(true))
+        team_event(mut s,.Move(true))
+        let .Team(panel)=s.panel else {assert false;return}
+        let .List(_,i)=panel.phase else {assert false;return}
+        assert i==1
+        team_event(mut s,.Read(i))
+    }
+    let .Team(chosen)=s.panel else {assert false;return}
+    assert chosen.key==TeamTarget.Received("recipient","two")
+    assert chosen.phase is .Queued(.Load)
+    s.panel=.Team(TeamPanel {key:.Received("recipient","two"),token:"session",phase:.Waiting})
+    assert !accept_team(mut s,TeamResult {key:.Received("recipient","one"),token:"session",phase:.Failed})
+    s.server.account="publisher"
+    assert !accept_team(mut s,TeamResult {key:.Received("recipient","two"),token:"session",phase:.Failed})
+}
+
+test "a shared thread participant cannot revoke access through the publisher shortcut" {
+    let s=State {server:Server {account:"recipient"}}
+    s.mail.owner="recipient"
+    let info=TeamShare {id:"thread",publisherMemberId:"owner",revision:1,generation:1,capabilities:TeamRights {manage:false,comment:true},participants:[]}
+    let d=Discussion {member:"guest",share:move info,page:TeamHistory {comments:[],revision:1,nextCursor:.None}}
+    s.panel=.Team(TeamPanel {key:.Received("recipient","thread"),token:"session",phase:.Active(move d)})
+    provide {std.sys.Random.Live} {
+        team_event(mut s,.Stop)
+        team_event(mut s,.Confirm)
+    }
+    let .Team(panel)=s.panel else {assert false;return}
+    assert panel.phase is .Active(_)
+}
+
+test "late shared downloads cannot outlive their original session or sharing generation" {
+    let info=TeamShare {id:"thread",publisherMemberId:"owner",revision:5,generation:2,capabilities:TeamRights {manage:false,comment:true},participants:[]}
+    let d=Discussion {member:"guest",share:move info,page:TeamHistory {comments:[],revision:5,nextCursor:.None},text:"Unsent note"}
+    let panel=TeamPanel {key:.Received("recipient","thread"),token:"current",phase:.Active(move d),lease:.Checking(15000)}
+    let check=SharedCheck {key:panel.key.clone(),member:"guest",generation:2,token:"current",file:.Some(SharedFile {letter:0,index:0,name:"notes.txt",size:100})}
+    assert shared_matches(panel,check,14999)
+    assert !shared_matches(panel,check,15000)
+    check.generation=1
+    assert !shared_matches(panel,check,10000)
+    check.generation=2
+    check.token="old"
+    assert !shared_matches(panel,check,10000)
+    check.token="current"
+    check.key=.Received("other","thread")
+    assert !shared_matches(panel,check,10000)
+    let s=State {server:Server {account:"recipient"},panel:.Team(move panel)}
+    s.mail.owner="recipient"
+    assert !expire_shared(mut s,14999)
+    assert expire_shared(mut s,15000)
+    let .Team(cleared)=s.panel else {assert false;return}
+    assert cleared.phase is .Expired
+    assert !shared_matches(cleared,check,15001)
+}

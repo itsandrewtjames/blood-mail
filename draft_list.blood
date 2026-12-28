@@ -1,0 +1,240 @@
+namespace bloodmail
+
+const BULLETS:u64=1
+const NUMBERS:u64=2
+
+fn list_kind(d:Draft,i:u64)->u64 {
+    if i<d.lists.len() {d.lists[i]}else{0}
+}
+
+// Keep the encrypted draft's numeric line format. Only the first line carries an explicit start.
+const NUMBER_START:u64=3
+// Values 3 through 10002 encode explicit list starts 0 through 9999.
+const QUOTED_LINE:u64=10003
+
+fn numbered_start(kind:u64)->bool {kind>=NUMBER_START && kind<QUOTED_LINE}
+
+fn continuation(kind:u64)->u64 {
+    if numbered_start(base_kind(kind)) {list_depth(kind)*LIST_LEVEL+NUMBERS}else{kind}
+}
+
+fn marker_width(mark:str)->f32 {
+    std.num.max(35.0,mark.len().to_f32()*9.0+6.0)
+}
+
+fn list_mark(kind:u64,mut counter:u64)->str {
+    if numbered_start(kind) {counter=kind-NUMBER_START;return "$counter."}
+    if kind==NUMBERS {counter+=1;return "$counter."}
+    counter=0
+    if kind==QUOTED_LINE {return "❝"}
+    if kind==BULLETS {"•"}else{""}
+}
+
+fn toggle_list(mut s:State,kind:u64) {
+    let i=s.active_line
+    if !s.writing || i>=s.lines.len() || s.draft.table.is_some() || s.format_preview {return}
+    body_checkpoint(mut s)
+    while s.draft.lists.len()<s.lines.len() {s.draft.lists.push(0)}
+    let previous=s.draft.lists[i]
+    if base_kind(continuation(previous))==kind {unlist(mut s.draft,i)}
+    else if kind==QUOTED_LINE || base_kind(previous)==QUOTED_LINE {unlist(mut s.draft,i);s.draft.lists[i]=kind}
+    else {s.draft.lists[i]=list_depth(previous)*LIST_LEVEL+kind}
+    s.requested_focus=.Some(i)
+}
+
+fn append_draft_line(mut result:Draft,content:str,separator:bool)->bool {
+    let cell=Draft {}
+    if content.contains("<div") || content.contains("<p") || !import_styles(mut cell,content) {return false}
+    if cell.body.contains("\n") {return false}
+    append_formatted_text(mut result,cell,separator)
+}
+
+fn append_formatted_text(mut result:Draft,cell:Draft,separator:bool)->bool {
+    if cell.body.contains("\r") || result.links.len()+cell.links.len()>256 {return false}
+    if separator {result.body.push("\n")}
+    let offset=result.body.len()
+    for run in cell.formats {append_style(mut result.formats,offset+run.start,offset+run.end,run.style)}
+    for link in cell.links {result.links.push(DraftLink {start:offset+link.start,end:offset+link.end,url:link.url.clone()})}
+    result.body.push(cell.body)
+    true
+}
+
+// Stop at the next structural tag. Inline styles must balance within this segment.
+fn paragraph_end(part:str)->u64 {
+    let i=0u64
+    while i<part.len() {
+        if part.byte(i)==60 {
+            let rest=part[i..part.len()]
+            if rest.starts_with("<ul>") || rest.starts_with("<ol>") || rest.starts_with("<ol start=") ||
+                rest.starts_with("<blockquote>") || rest.starts_with("<div>") || rest.starts_with("<p>") {break}
+        }
+        i+=1
+    }
+    i
+}
+
+fn import_lists(mut d:Draft,markup:str)->bool {
+    if markup.len()>262144 {return false}
+    let result=Draft {}
+    let pos=0u64
+    let kind=0u64
+    let count=0u64
+    let parents=Vec.new<u64>()
+    let quotes=0u64
+    while pos<markup.len() {
+        while pos<markup.len() && markup.byte(pos)<=32 {pos+=1}
+        if pos==markup.len() {break}
+        let part=markup[pos..markup.len()]
+        if kind==0 && !parents.is_empty() && part.starts_with("</li>") {
+            kind=parents.pop() ?? return false
+            count=1
+            pos+=5
+            continue
+        }
+        if kind==0 && !parents.is_empty() && !part.starts_with("<ul>") && !part.starts_with("<ol>") && !part.starts_with("<ol start=") {return false}
+        if (kind==0 || kind==QUOTED_LINE) && part.starts_with("<blockquote>") {
+            // Each nested group needs a preceding paragraph to anchor its indentation.
+            if quotes>MAX_LEVEL || (quotes>0 && count==0) {return false}
+            let inner=part[12..part.len()]
+            if inner.starts_with("<div>") || inner.starts_with("<p>") {
+                quotes+=1
+                kind=QUOTED_LINE
+                count=0
+                pos+=12
+            }else{
+                let end=inner.find("</blockquote>") ?? return false
+                if end==0 || !append_draft_line(mut result,inner[0..end],!result.lists.is_empty()) {return false}
+                result.lists.push(QUOTED_LINE+quotes*LIST_LEVEL)
+                pos+=12+end+13
+            }
+            continue
+        }
+        if kind==QUOTED_LINE && part.starts_with("</blockquote>") {
+            if count==0 {return false}
+            quotes-=1
+            if quotes==0 {kind=0}
+            pos+=13
+            continue
+        }
+        if kind==0 && part.starts_with("<ol start=\"") {
+            let end=part.find("\">") ?? return false
+            if end<=11 || end>15 {return false}
+            let digits=part[11..end]
+            let number=std.num.parse_u64(digits) ?? return false
+            if "$number"!=digits {return false}
+            kind=NUMBER_START+number
+            count=0
+            pos+=end+2
+            continue
+        }
+        if kind==0 && (part.starts_with("<ol>") || part.starts_with("<ul>")) {
+            kind=if part.starts_with("<ol>") {NUMBERS}else{BULLETS}
+            if kind==NUMBERS && !result.lists.is_empty() && continuation(result.lists[result.lists.len()-1])==parents.len()*LIST_LEVEL+NUMBERS {kind=NUMBER_START+1}
+            count=0
+            pos+=4
+            continue
+        }
+        if (continuation(kind)==NUMBERS && part.starts_with("</ol>")) || (kind==BULLETS && part.starts_with("</ul>")) {
+            if count==0 {return false}
+            kind=0
+            pos+=5
+            continue
+        }
+        if kind==0 {
+            let end=paragraph_end(part)
+            if end>0 {
+                let content=Draft {}
+                if !import_styles(mut content,part[0..end]) || !append_formatted_text(mut result,content,!result.lists.is_empty()) {return false}
+                for _line in content.body.split("\n") {result.lists.push(0)}
+                pos+=end
+                continue
+            }
+        }
+        let tag=if kind!=0 && kind!=QUOTED_LINE {"li"}else if part.starts_with("<p>") {"p"}else{"div"}
+        if !part.starts_with("<$tag>") {return false}
+        let end=part.find("</$tag>") ?? return false
+        let nested=false
+        if tag=="li" {
+            for opening in ["<ul>","<ol>","<ol start="] {
+                let at=part[0..end].find(opening) ?? end
+                if at<end {end=at;nested=true}
+            }
+        }
+        let body=part[tag.len()+2..end]
+        if !append_block_line(mut result,body,tag=="li",!result.lists.is_empty()) {return false}
+        let depth=if quotes>0 {quotes-1}else{parents.len()}
+        result.lists.push(kind+depth*LIST_LEVEL)
+        if nested {
+            if parents.len()>=MAX_LEVEL {return false}
+            parents.push(continuation(kind))
+            kind=0
+            pos+=end
+            continue
+        }
+        kind=continuation(kind)
+        count+=1
+        pos+=end+tag.len()+3
+    }
+    if kind!=0 || !parents.is_empty() || result.lists.is_empty() {return false}
+    d.lists=move result.lists
+    d.formats=move result.formats
+    d.links=move result.links
+    d.body=move result.body
+    true
+}
+
+priv fn append_block_line(mut result:Draft,body:str,allow_wrapper:bool,separator:bool)->bool {
+    // Editors wrap list items and table cells in a paragraph. Leave any further
+    // blocks for the single-line importer to reject.
+    let wrapped=body.trim()
+    let content=if allow_wrapper && wrapped.starts_with("<p>") && wrapped.ends_with("</p>") {wrapped[3..wrapped.len()-4]}
+        else if allow_wrapper && wrapped.starts_with("<div>") && wrapped.ends_with("</div>") {wrapped[5..wrapped.len()-6]}
+        else {body}
+    append_draft_line(mut result,if content=="<br>" {""}else{content},separator)
+}
+
+fn list_html(d:Draft)->str {
+    let out=""
+    let cursor=SpanCursor {}
+    let start=0u64
+    let i=0u64
+    let groups=Vec.new<str>()
+    for line in d.body.split("\n") {
+        let item=list_kind(d,i)
+        let kind=base_kind(item)
+        let next=match continuation(kind) {
+            NUMBERS=>"ol"
+            BULLETS=>"ul"
+            QUOTED_LINE=>"blockquote"
+            _=>""
+        }
+        let depth=std.num.min(list_depth(item),groups.len())
+        while groups.len()>depth {
+            let group=groups.pop() ?? break
+            if group!="blockquote" {out.push("</li>")}
+            if groups.len()==depth && group==next && !numbered_start(kind) {
+                groups.push(move group)
+                break
+            }
+            out.push("</$group>")
+        }
+        if !next.is_empty() && groups.len()==depth {
+            if numbered_start(kind) {out.push("<ol start=\"${kind-NUMBER_START}\">")}
+            else {out.push("<$next>")}
+            groups.push(next.clone())
+        }
+        let tag=if list_item(kind) {"li"}else{"div"}
+        let end=start+line.len()
+        out.push("<$tag>")
+        if line.is_empty() {out.push("<br>")}else{out.push(styled_range(d,mut cursor,start,end))}
+        if tag=="div" {out.push("</div>")}
+        i+=1
+        start=end+1
+    }
+    while !groups.is_empty() {
+        let group=groups.pop() ?? break
+        if group!="blockquote" {out.push("</li>")}
+        out.push("</$group>")
+    }
+    out.clone()
+}

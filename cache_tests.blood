@@ -1,0 +1,251 @@
+namespace bloodmail
+
+fn cache_fixture() -> std.sys.EnvMap {
+    std.sys.EnvMap.from_in(.Exact, [
+        ("BLOOD_MAIL_RUN","/synthetic"),
+        ("BLOOD_MAIL_CACHE_KEY","123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+fn save_fixture(server: Server, body: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let message = Message { id: "m1", thread: "c1", sender: "dana@example.com", subject:"Plans", preview:"Hello",
+        roles:["inbox"],read:true,starred:false,time:100,text:body.clone() }
+    let mailbox = Mailbox { owner: server.account.clone(), items: [move message],
+        positions:[Position { streamId:"primary",generation:"desktop",checkpoint:.Some("next-token") }] }
+    save_cache(server,[Account { id:server.account.clone(),email:"account@example.com" }],mailbox,
+        [Split { id:"other",name:"Other" }],[Label { id:"blue",name:"Blue",r#type:.None }],
+        [Draft { subject:"offline",body:"Draft in progress" }],
+        PendingSend { id:"op",account:server.account.clone(),status:"accepted",operation:"pending contents" })
+}
+
+test "offline restart restores the entire account snapshot including the last sync checkpoint" {
+    provide { std.sys.Env.Fixed(cache_fixture()), std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server = Server { url:"http://localhost:3210", cookie:"session=a", account:"a" }
+        assert load_cache(server).is_none()
+        assert save_fixture(server,"Hello from the emulator")
+        server.account=""
+        let .Some(saved) = load_cache(server) else { assert false; return }
+        assert saved.mail.owner=="a"
+        assert saved.mail.items[0].text=="Hello from the emulator"
+        assert saved.mail.positions[0].checkpoint==.Some("next-token")
+        assert saved.splits[0].name=="Other"
+        assert saved.labels[0].id=="blue"
+        assert saved.drafts[0].body=="Draft in progress"
+        assert saved.sending.operation=="pending contents"
+    }
+}
+
+test "switching account keeps snapshots separate and does not follow a foreign session" {
+    provide { std.sys.Env.Fixed(cache_fixture()), std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server = Server { url:"http://localhost:3210",cookie:"session=a",account:"a" }
+        assert save_fixture(server,"Account A")
+        server.account="b"
+        assert load_cache(server).is_none()
+        assert save_fixture(server,"Account B")
+        server.account=""
+        let .Some(active) = load_cache(server) else { assert false; return }
+        assert active.mail.owner=="b"
+        server.account="a"
+        let .Some(original) = load_cache(server) else { assert false; return }
+        assert original.mail.items[0].text=="Account A"
+        assert !save_cache(server,active.accounts,active.mail,[],[],[],active.sending)
+        assert !save_cache(server,original.accounts,original.mail,[],[],[],active.sending)
+        server.cookie="session=other"
+        assert load_cache(server).is_none()
+        server.cookie="session=a"
+        server.url="http://localhost:3211"
+        assert load_cache(server).is_none()
+        server.url="https://example.com"
+        assert !save_fixture(server,"invalid")
+    }
+}
+
+test "damaged, truncated, or swapped mailbox files fail closed" {
+    provide { std.sys.Env.Fixed(cache_fixture()), std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server = Server { url:"http://localhost:3210",cookie:"session=a",account:"a" }
+        let .Some(ctx) = cache_context(server) else { assert false; return }
+        let path = cache_path(ctx,"mail/a")
+        assert save_fixture(server,"First body")
+        let first = std.sys.Fs.read(path)?
+        assert save_fixture(server,"First body")
+        let bytes = std.sys.Fs.read(path)?
+        assert first != bytes
+        assert !std.enc.hex_str(bytes).contains(std.enc.hex_str("First body"))
+        std.sys.Fs.write(path,bytes.slice(0,bytes.len()-1))?
+        assert load_cache(server).is_none()
+        std.sys.Fs.write(path,bytes.slice(0,8))?
+        assert load_cache(server).is_none()
+        bytes[20] = bytes[20] ^ 1
+        std.sys.Fs.write(path,bytes)?
+        assert load_cache(server).is_none()
+        std.sys.Fs.write(cache_path(ctx,"mail/b"),first)?
+        server.account="b"
+        assert load_cache(server).is_none()
+        server.account="a"
+        assert save_fixture(server,"Replacement")
+        assert load_cache(server).is_some()
+    }
+}
+
+test "missing or invalid cache credentials disable local persistence" {
+    let server = Server { url:"http://localhost:3210",cookie:"session=a",account:"a" }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.MemFs, std.sys.Random.Live } {
+        assert load_cache(server).is_none()
+        assert !save_fixture(server,"No key")
+    }
+    let bad = std.sys.EnvMap.from([("BLOOD_MAIL_RUN","/synthetic"),("BLOOD_MAIL_CACHE_KEY","no")])?
+    provide { std.sys.Env.Fixed(move bad), std.sys.MemFs, std.sys.Random.Live } {
+        assert load_cache(server).is_none()
+        assert !save_fixture(server,"Bad key")
+    }
+}
+
+test "rotating the ephemeral key hides and rejects an old record even after a file copy" {
+    let server = Server { url:"http://localhost:3210",cookie:"session=a",account:"a" }
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let old = provide { std.sys.Env.Fixed(cache_fixture()) } {
+            assert save_fixture(server,"Private content")
+            let .Some(ctx) = cache_context(server) else { assert false; return }
+            std.sys.Fs.read(cache_path(ctx,"mail/a"))?
+        }
+        let changed = std.sys.EnvMap.from([
+            ("BLOOD_MAIL_RUN","/synthetic"),
+            ("BLOOD_MAIL_CACHE_KEY","23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01")
+        ])?
+        provide { std.sys.Env.Fixed(move changed) } {
+            assert load_cache(server).is_none()
+            let .Some(ctx) = cache_context(server) else { assert false; return }
+            std.sys.Fs.write(cache_path(ctx,"mail/a"),old)?
+            assert load_cache(server).is_none()
+        }
+    }
+}
+
+test "a restart at either side of submission cannot reissue the saved send" {
+    provide { std.sys.Env.Fixed(cache_fixture()), std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=action_server()
+        let accounts:Vec<Account>=[Account {id:"a",email:"alex@example.com"}]
+        let mail=Mailbox {owner:"a"}
+        let pending=PendingSend {account:"a", id:"stable-id", operation:"{}", status:"uncertain",due:5000}
+        http.ClientStubCtrl.on(.Post,.Prefix("/api/mail/v1/accounts/a/operations/stable-id"),200,r#"{"status":"confirmed"}"#)
+        for phase in ["uncertain","accepted"] {
+            pending.status=phase.clone()
+            assert save_cache(server,accounts,mail,[],[],[Draft {body:"Do not duplicate"}],pending)
+            let .Some(saved)=load_cache(server) else {assert false;return}
+            let restored=saved.sending.clone()
+            let before=http.ClientStubCtrl.request_count()
+            dispatch_send(mut server,mut restored)
+            assert http.ClientStubCtrl.request_count()==before
+            assert inspection_due(restored,5000,0)
+            assert inspect_send(mut server,mut restored)=="confirmed"
+            dispatch_send(mut server,mut restored)
+            assert inspect_send(mut server,mut restored)=="confirmed"
+            assert http.ClientStubCtrl.request_count()==before+1
+        }
+    }
+}
+
+test "restarting after an autosave was dispatched preserves the newest text and fences a repeated create" {
+    provide { std.sys.Env.Fixed(cache_fixture()), std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let draft=Draft {session:"attempt",body:"Typed after dispatch",sync:.Changed(110,1710)}
+        assert save_cache(server,[Account {id:"a",email:"a@example.com"}],Mailbox {owner:"a"},[],[],[draft.clone()],PendingSend {})
+        let .Some(cache)=load_cache(server) else {assert false;return}
+        let d=cache.drafts[0]
+        assert d.body==draft.body && d.session==draft.session
+        assert transition_save(d.sync,.Restart(4000)) is .Review
+    }
+}
+
+test "cached launch paints from a validated snapshot with no HTTP and never skips recovery" {
+    provide { std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live,std.sys.Clock.Fixed,http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let mail=split_fixture()
+        mail.owner="a"
+        let accounts:Vec<Account>=[Account {id:"a",email:"alex@example.com"}]
+        assert save_cache(server,accounts,mail,[],[],[],PendingSend {})
+        let s=load_session(server.clone(),.CachedFirst)
+        assert s.cached && !s.offline && s.request_refresh && !s.visible.threads.is_empty()
+        let local=load_session(server.clone(),.Offline)
+        assert local.cached && local.offline && !local.request_refresh
+        assert http.ClientStubCtrl.request_count()==0
+        s.writing=true
+        assert !cached_start(s)
+        s.writing=false
+        for status in ["accepted","uncertain"] {
+            s.sending.status=status.clone()
+            assert !cached_start(s)
+        }
+        s.sending=PendingSend {}
+        s.server.account="b"
+        assert !cached_start(s)
+    }
+}
+
+test "startup completion keeps newer edits and detaches on account switch" {
+    let s=State {server:delta_server(),mail:delta_fixture(),cached:true}
+    let phase=poll_transition(.Cached,.Start)
+    assert phase is .Connecting && poll_active(phase)
+    let reply=poll_fixture(s)
+    s.draft.body="Typing"
+    s.writing=true
+    phase=poll_transition(phase,.Invalidate)
+    assert phase is .Restart
+    assert !apply_poll(mut s,phase,reply.clone(),20)
+    assert s.draft.body=="Typing" && s.mail.positions[0].checkpoint==.Some("c1")
+    phase=poll_transition(phase,.Finish)
+    assert phase is .Cached && !poll_active(phase)
+    s.writing=false
+    phase=poll_transition(phase,.Start)
+    phase=poll_transition(phase,.Detach)
+    s.server.account="b"
+    s.mail.owner="b"
+    assert !apply_poll(mut s,phase,reply.clone(),30)
+    s.server.account="a"
+    s.mail.owner="a"
+    assert !apply_poll(mut s,phase,move reply,31)
+    assert poll_transition(phase,.Finish) is .Idle
+}
+
+test "single-buffer checkpoint matches derived JSON for Unicode text and escaped draft data" {
+    let data=CachedMailbox {accounts:[Account {id:"a",email:"user@example.org"}],mail:split_fixture(),
+        splits:[Split {id:"work",name:"Café"}],labels:[],drafts:[Draft {body:"line\n二 \"test\""}],sending:PendingSend {}}
+    data.mail.items[0].text="Bücher\n📬"
+    let .Some(encoded)=encode_mailbox(data.accounts,data.mail,data.splits,data.labels,data.drafts,data.sending) else {assert false;return}
+    assert (encoded.to_str() ?? "")==std.json.encode(data)
+}
+
+test "a minimized reply stays minimized across restarts unless a pending save requires review" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let s=State {server:server.clone(),mail:Mailbox {owner:"a"},accounts:[Account {id:"a",email:"a@example.com"}],
+            writing:true,draft:Draft {subject:"Review",body:"My edits",replyId:.Some("parent"),threadId:.Some("conversation"),sync:.Edited(9)}}
+        minimize_editor(mut s)
+        persist(mut s)
+        assert s.cached
+        let restored=State {server:server.clone(),now:4000}
+        restore_snapshot(mut restored)
+        assert restored.cached && !restored.writing && restored.draft.body.is_empty()
+        let .Some(reply)=restored.minimized else {assert false;return}
+        assert reply.body=="My edits" && reply.subject=="Review" && reply.sync is .Edited(5500)
+        assert reply.replyId==.Some("parent") && reply.threadId==.Some("conversation")
+        persist(mut restored)
+        let second=State {server:server.clone(),now:7000}
+        restore_snapshot(mut second)
+        assert second.minimized.is_some() && !second.writing
+        second.minimized=.Some(Draft {sync:.Saving(11),body:"Unconfirmed"})
+        persist(mut second)
+        let review=State {server:server.clone(),now:8100}
+        restore_snapshot(mut review)
+        assert review.writing && review.minimized.is_none() && review.draft.sync is .Review
+        assert review.draft.body=="Unconfirmed"
+    }
+}

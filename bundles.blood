@@ -1,0 +1,183 @@
+namespace bloodmail
+
+@derive(Copy,std.Json)
+struct Grouping { bundleInbox:bool=false, groupBySender:bool=false }
+
+@derive(std.Json)
+struct BundleRow {key:str, title:str, newest:u64, first:bool=true, size:u64, folded:bool}
+
+struct BundleBin {key:str,title:str,rows:Vec<u64> = []}
+
+fn content_kind(kind:str)->bool {
+    kind=="FROM" || kind=="TO" || kind=="LABEL" || kind=="CATEGORY"
+}
+
+fn bundle_filter(tab:Split,protect:bool)->bool {
+    let content=false
+    for f in tab.filters {
+        if f.kind=="CATEGORY" && (f.value==.Some("focused") || f.value==.Some("other")) {return false}
+        if content_kind(f.kind) {content=true}
+        else if !tab.matchAll && !protect {return false}
+    }
+    content
+}
+
+fn login_mail(m:Message,labels:Vec<Label>)->bool {
+    let subject=fold(m.subject)
+    for id in m.labels {if fold(id)=="otp" {return true}}
+    for category in m.categories {if fold(category)=="otp" {return true}}
+    for l in labels {if m.labels.contains(l.id) && fold(l.name)=="otp" {return true}}
+    if subject.contains("otp") {return true}
+    if !subject.contains("code") && !subject.contains("password") && !subject.contains("pin") {return false}
+    for phrase in ["one-time","one time","verification code","security code","login code","sign-in code","sign in code","signin code","authentication code","confirmation code","access code","temporary code","2fa code","two-factor code","two factor code","code for sign in","code to sign in","code for log in","code to log in","pin to sign in","pin for sign in","pin to log in","pin for log in"] {
+        if subject.contains(phrase) {return true}
+    }
+    false
+}
+
+fn bundle_target(s:State,t:Thread,me:str,eligible:Vec<u64>,protected:Vec<u64>)->Option<(str,str)> {
+    if t.starred {return .None}
+    for n in t.members {if login_mail(s.mail.items[n],s.labels) {return .None}}
+    for i in protected {if matches_split(t,s.mail,s.splits[i],s.now) {return .None}}
+    for i in eligible {
+        let tab=s.splits[i]
+        if matches_split(t,s.mail,tab,s.now) {return .Some(("split:${tab.id}",tab.name.clone()))}
+    }
+    if !s.mail.grouping.groupBySender || !t.drafts.is_empty() {return .None}
+    for i in t.members {
+        let m=s.mail.items[i]
+        if m.roles.contains("sent") || fold(address(m.sender).trim())==me {return .None}
+    }
+    let latest=s.mail.items[t.members[0]]
+    let sender=fold(address(latest.sender).trim())
+    if !sender.contains("@") {return .None}
+    .Some(("sender:$sender",name_of(latest)))
+}
+
+fn bundle_inbox(mut s:State) {
+    let settings=s.mail.grouping
+    if !settings.bundleInbox && !settings.groupBySender {return}
+    let eligible=Vec.new<u64>()
+    let protected=Vec.new<u64>()
+    for i in 0..s.splits.len() {
+        if s.split==i {continue}
+        let tab=s.splits[i]
+        if !tab.bundleInInbox && bundle_filter(tab,true) {protected.push(i)}
+        if settings.bundleInbox && tab.bundleInInbox && bundle_filter(tab,false) {eligible.push(i)}
+    }
+    if eligible.is_empty() && !settings.groupBySender {return}
+    let me=if s.accounts.is_empty() {""}else{fold(s.accounts[0].email)}
+    let lookup=Map.new<str,u64>()
+    let bins=Vec.new<BundleBin>()
+    let map=Vec.new<Option<u64>>()
+    let threads=s.visible.threads
+    for i in 0..threads.len() {
+        let .Some((key,title))=bundle_target(s,threads[i],me,eligible,protected) else {map.push(.None);continue}
+        let j=lookup.lookup(key) ?? bins.len()
+        if j==bins.len() {
+            lookup.insert(key.clone(),j)
+            bins.push(BundleBin {key:key.clone(),title:title.clone()})
+        }
+        bins[j].rows.push(i)
+        map.push(.Some(j))
+    }
+    let rows=Vec.new<Thread>()
+    for i in 0..threads.len() {
+        let .Some(j)=map[i] else {rows.push(threads[i].clone());continue}
+        let bin=bins[j]
+        if bin.rows.len()<2 {rows.push(threads[i].clone());continue}
+        if bin.rows[0]!=i {continue}
+        let folded=!s.expanded_groups.contains(bin.key)
+        let info=BundleRow {newest:s.mail.items[threads[i].members[0]].time,key:bin.key.clone(),title:bin.title.clone(),size:bin.rows.len(),folded}
+        if folded {
+            let row=Thread {id:"bundle:${bin.key}",members:[],unread:false,starred:false,bundle:.Some(info.clone())}
+            for n in bin.rows {
+                for k in threads[n].members {row.members.push(k)}
+                if threads[n].unread {row.unread=true}
+            }
+            rows.push(move row)
+        } else {
+            for n in bin.rows {
+                let member=threads[n].clone()
+                info.first=n==i
+                member.bundle=.Some(info.clone())
+                rows.push(move member)
+            }
+        }
+    }
+    s.visible.threads=move rows
+}
+
+fn folded_bundle(t:Thread)->bool {
+    if t.bundle is .Some(b) {return b.folded}
+    false
+}
+
+fn toggle_group(mut s:State,i:u64) {
+    if i>=s.visible.threads.len() {return}
+    let .Some(info)=s.visible.threads[i].bundle else {return}
+    let key=info.key.clone()
+    let expanded=info.folded
+    if !expanded && !s.checked.is_empty() {
+        let total=0u64
+        for row in s.visible.threads {
+            if row.bundle is .Some(b) && b.key==key && s.checked.contains(row.id) {total+=1}
+        }
+        if total>0 && total<info.size {s.notice="Clear the partial selection before collapsing this group";return}
+    }
+    if expanded {s.expanded_groups.push(key.clone())}
+    else {s.expanded_groups.retain {item=>item!=key}}
+    let checked=id_set(s.checked)
+    let selected=Set.new<str>()
+    for row in s.visible.threads {
+        if checked.contains(row.id) {
+            for n in row.members {selected.insert(s.mail.items[n].thread.clone())}
+        }
+    }
+    filter_mail(mut s)
+    let found=false
+    for n in 0..s.visible.threads.len() {
+        let row=s.visible.threads[n]
+        if !found && row.bundle is .Some(b) && b.key==key {s.cursor=n;found=true}
+        if !checked.is_empty() {
+            let all=for m in row.members {if !selected.contains(s.mail.items[m].thread) {break false}} else {true}
+            if all {s.checked.push(row.id.clone())}
+        }
+    }
+    s.layout.reveal=true
+}
+
+fn targets_bundle(s:State)->bool {
+    if s.checked.is_empty() {return s.cursor<s.visible.threads.len() && folded_bundle(s.visible.threads[s.cursor])}
+    for t in s.visible.threads {if folded_bundle(t) && s.checked.contains(t.id) {return true}}
+    false
+}
+
+fn reveal_group(mut s:State,id:str) {
+    for i in 0..s.visible.threads.len() {
+        let t=s.visible.threads[i]
+        if !folded_bundle(t) {continue}
+        for n in t.members {
+            if s.mail.items[n].thread==id {toggle_group(mut s,i);return}
+        }
+    }
+}
+
+fn row_time(t:Thread,mail:Mailbox)->u64 {
+    if t.wake!=0 {return t.wake}
+    if t.bundle is .Some(b) {return b.newest}
+    mail.items[t.members[0]].time
+}
+
+fn bundle_summary(t:Thread,mail:Mailbox)->str {
+    let subjects=Vec.new<str>()
+    let thread=""
+    for i in t.members {
+        let m=mail.items[i]
+        if thread==m.thread {continue}
+        thread=m.thread.clone()
+        subjects.push(if m.subject.is_empty() {"(No subject)"}else{m.subject.clone()})
+        if subjects.len()==3 {break}
+    }
+    std.text.join(subjects,"  ·  ")
+}

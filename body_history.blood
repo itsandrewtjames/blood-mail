@@ -1,0 +1,89 @@
+namespace bloodmail
+
+// The server can acknowledge an autosave between an edit and its undo.
+// Keep snapshots independent of the draft ID, revision and attachments.
+struct BodySnapshot {
+    body:str, table:Option<DraftTable>, line:u64, formats:Vec<FormatRun>, links:Vec<DraftLink>, lists:Vec<u64>,
+    selection:ui.FieldSelection, typing:Option<u64>, bytes:u64
+}
+
+struct BodyStack {entries:std.VecDeque<BodySnapshot> = std.VecDeque.new<BodySnapshot>(), bytes:u64=0}
+@derive(Copy)
+struct BodyGroup {action:ui.FieldOperation, line:u64, caret:u64, at:u64}
+struct BodyHistory {past:BodyStack=BodyStack {}, future:BodyStack=BodyStack {}, group:Option<BodyGroup> = .None}
+
+fn body_snapshot(s:State)->BodySnapshot {
+    let i=s.active_line
+    let pos=line_start(s.lines,i)
+    let sel=s.lines[i].selection
+    let selection=s.body_range ?? ui.FieldSelection {anchor:pos+sel.anchor,caret:pos+sel.caret}
+    let bytes=s.draft.body.len()+s.draft.formats.len()*24+s.draft.lists.len()*8
+    for link in s.draft.links {bytes+=48+link.url.len()}
+    if s.draft.table is .Some(layout) {bytes+=64+layout.headers.len()}
+    BodySnapshot {table:s.draft.table.clone(),line:i,body:s.draft.body.clone(),formats:s.draft.formats.clone(),links:s.draft.links.clone(),
+        lists:s.draft.lists.clone(),selection,typing:s.typing_style,bytes}
+}
+
+fn remember_body(mut stack:BodyStack,move snapshot:BodySnapshot) {
+    if snapshot.bytes>ui.FIELD_HISTORY_BYTES {stack=BodyStack {};return}
+    while stack.entries.len()>=64 || stack.bytes+snapshot.bytes>ui.FIELD_HISTORY_BYTES {
+        let .Some(old)=stack.entries.pop_front() else {return}
+        stack.bytes-=old.bytes
+    }
+    stack.bytes+=snapshot.bytes
+    stack.entries.push_back(move snapshot)
+}
+
+fn pop_body(mut stack:BodyStack)->Option<BodySnapshot> {
+    let .Some(old)=stack.entries.pop_back() else {return .None}
+    stack.bytes-=old.bytes
+    .Some(move old)
+}
+
+fn restore_body(mut s:State,redo:bool) {
+    s.history.group=.None
+    let item=if redo {pop_body(mut s.history.future)}else{pop_body(mut s.history.past)}
+    let .Some(old)=move item else {return}
+    let now=body_snapshot(s)
+    if redo {remember_body(mut s.history.past,move now)}
+    else {remember_body(mut s.history.future,move now)}
+    s.draft.table=move old.table
+    s.draft.body=move old.body
+    s.draft.formats=move old.formats
+    s.draft.links=move old.links
+    s.draft.lists=move old.lists
+    rebuild_lines(mut s)
+    if s.draft.table.is_some() {
+        let pos=line_start(s.lines,old.line)
+        s.active_line=old.line
+        s.lines[old.line].select(old.selection.anchor-pos,old.selection.caret-pos)
+        s.requested_focus=.Some(old.line)
+    } else {select_body(mut s,old.selection.anchor,old.selection.caret)}
+    s.typing_style=old.typing
+}
+
+fn body_checkpoint(mut s:State) {
+    s.history.group=.None
+    if !s.writing || s.active_line>=s.lines.len() {return}
+    let old=body_snapshot(s)
+    remember_body(mut s.history.past,move old)
+    s.history.future=BodyStack {}
+}
+
+fn track_body_change(mut s:State,i:u64,c:ui.FieldChange) {
+    if c.operation is .Type || c.operation is .Backspace || c.operation is .ForwardDelete {
+        if s.history.group is .Some(group) && same_edit(group.action,c.operation) && group.line==i &&
+            c.selection.empty() && c.selection.caret==group.caret && c.time_ns>=group.at &&
+            c.time_ns-group.at<=750000000 && s.body_range.is_none() {return}
+    }
+    body_checkpoint(mut s)
+}
+
+priv fn same_edit(a:ui.FieldOperation,b:ui.FieldOperation)->bool {
+    match a {
+        .Type=>b is .Type
+        .Backspace=>b is .Backspace
+        .ForwardDelete=>b is .ForwardDelete
+        _=>false
+    }
+}

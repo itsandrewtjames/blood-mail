@@ -1,0 +1,73 @@
+namespace bloodmail
+
+test "the open reader takes precedence over a checked thread without discarding the selection" {
+    let s=State {server:Server {},mail:split_fixture()}
+    filter_mail(mut s)
+    assert s.visible.threads.len()==2
+    s.checked=[s.visible.threads[0].id.clone()]
+    s.cursor=1
+    let first=target_ids(s)
+    assert !first.is_empty()
+    s.selected=.Some(1)
+    let reader=target_ids(s)
+    assert !reader.is_empty() && !reader.contains(first[0])
+    for i in s.visible.threads[1].members {assert reader.contains(s.mail.items[i].id)}
+    s.selected=.None
+    assert target_ids(s)==first
+}
+
+test "star action follows the checked threads in list mode and the open thread in the reader" {
+    let s=State {server:Server {},mail:split_fixture()}
+    filter_mail(mut s)
+    s.visible.threads[0].starred=true
+    s.visible.threads[1].starred=false
+    s.cursor=1
+    s.checked=[s.visible.threads[0].id.clone()]
+    assert star_action(s)=="unstar"
+    s.selected=.Some(1)
+    assert star_action(s)=="star"
+    s.selected=.None
+    let prior=s.checked.clone()
+    filter_mail(mut s)
+    restore_checks(mut s,prior)
+    assert s.checked==prior
+    s.visible.threads.clear()
+    restore_checks(mut s,prior)
+    assert s.checked.is_empty()
+}
+
+test "archive and restore leave the sent reply in Sent Items" {
+    let mail=split_fixture()
+    let ids:Vec<str>=["m3","m4"]
+    let archive=changed_messages(mail,ids,"archive")
+    assert archive.len()==1 && archive[0]=="m3"
+    project_edit(mut mail,archive,"archive")
+    assert changed_messages(mail,ids,"archive").is_empty()
+    let restore=changed_messages(mail,ids,"unarchive")
+    assert restore==archive
+    project_edit(mut mail,restore,"unarchive")
+    assert mail.items[2].roles.contains("inbox")
+    assert mail.items[3].roles.contains("sent") && !mail.items[3].roles.contains("inbox")
+}
+
+test "delayed archive cannot follow focus to the next conversation or another account" {
+    let s=State {server:Server {account:"alpha"},mail:split_fixture()}
+    s.mail.owner="alpha"
+    filter_mail(mut s)
+    open_thread(mut s,0)
+    s.reader_load=.Idle
+    let first=archive_reader_id(s)
+    let next=archive_successor(s)
+    assert !next.is_empty() && next!=first
+    assert can_archive_reader(s,"alpha",first)
+    assert !can_archive_reader(s,"other",first)
+    s.reader_load=.Queued(true)
+    assert !can_archive_reader(s,"alpha",first)
+    open_thread(mut s,1)
+    s.reader_load=.Idle
+    assert !can_archive_reader(s,"alpha",first)
+    assert can_archive_reader(s,"alpha",next)
+    assert archive_successor(s).is_empty()
+    s.selected=.None
+    assert !can_archive_reader(s,"alpha",next)
+}

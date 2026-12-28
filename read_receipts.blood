@@ -1,0 +1,97 @@
+namespace bloodmail
+
+struct ReadTarget {owner:str,thread:str,ids:Vec<str>}
+enum WriteJob { Read(Server,ReadTarget), Edit(Server,str,str) }
+struct EditReply {owner:str,id:str,data:str}
+struct ActiveEdit {owner:str,id:str,anchor:ListAnchor}
+struct ReadReply {target:ReadTarget,error:str}
+
+enum ReceiptPhase {Idle,Sending(ReadTarget)}
+enum ReceiptEvent {Sent(ReadTarget),Done(ReadTarget)}
+
+fn same_target(a:ReadTarget,b:ReadTarget)->bool {
+    a.owner==b.owner && a.thread==b.thread && a.ids==b.ids
+}
+
+fn receipt_transition(phase:ReceiptPhase,event:ReceiptEvent)->ReceiptPhase {
+    match event {
+        .Sent(target)=>if phase is .Idle {.Sending(target.clone())}else{phase.clone()}
+        .Done(target)=>if phase is .Sending(active) && same_target(active,target) {.Idle}else{phase.clone()}
+    }
+}
+
+fn reader_target(s:State,i:u64)->Option<ReadTarget> {
+    if s.folder==3 || s.offline || s.server.account.is_empty() || s.server.account!=s.mail.owner || i>=s.visible.threads.len() {return .None}
+    let thread=s.visible.threads[i]
+    if !thread.unread {return .None}
+    let ids=Vec.new<str>()
+    for j in thread.members {
+        let m=s.mail.items[j]
+        if !m.read && body_ready(m) {ids.push(m.id.clone())}
+    }
+    if ids.is_empty() {return .None}
+    .Some(ReadTarget {owner:s.server.account.clone(),thread:thread.id.clone(),ids:move ids})
+}
+
+fn shown_reader(mut s:State)->Option<ReadTarget> {
+    let target=move s.read_after_frame
+    s.read_after_frame=.None
+    let .Some(expected)=target else {return .None}
+    let .Some(i)=s.selected else {return .None}
+    if (s.writing && !s.detached) || !(s.panel is .Mail) {return .None}
+    let .Some(actual)=reader_target(s,i) else {return .None}
+    if !same_target(expected,actual) {return .None}
+    .Some(actual.clone())
+}
+
+fn write_worker(jobs:std.sync.Channel<WriteJob>,results:std.sync.Channel<ReadReply>,edits:std.sync.Channel<EditReply>) needs {http.Client,std.sys.Random} {
+    loop {
+        let job=jobs.recv() ?? return
+        match move job {
+            .Read(server,target)=>{
+                let ok=mutate_mail(mut server,target.ids,"read")
+                let error=if ok {""}else if server.error.is_empty() {"Unable to mark read"}else{server.error.clone()}
+                if !(results.try_send(ReadReply {target:move target,error:move error}) is .Ok(_)) {return}
+            }
+            .Edit(server,id,op)=>{
+                let data=submit(mut server,id,op)
+                if !(edits.try_send(EditReply {owner:server.account.clone(),id:move id,data:move data}) is .Ok(_)) {return}
+            }
+        }
+    }
+}
+
+fn receipt_input(msg:Msg)->bool {
+    match msg {
+        .Commands | .CommandQuery(_) | .CommandStep(_) | .ChooseAccount |
+        .Up | .Down | .Back | .Open(_) | .PaneOpen(_) | .Enter | .Fold(_) | .Quote(_) | .Headers(_) |
+        .New | .Reply | .ReplyAll | .Forward | .Line(_,_) | .Body(_) | .To(_) | .Cc(_) | .Bcc(_) |
+        .Subject(_) | .Focus(_) | .Join(_) | .Break(_) | .PasteBody(_) | .ContactStep(_) | .ContactDismiss |
+        .CopyCode(_) | .ResizePane(_,_) | .ToggleTheme | .ToggleRail | .TogglePreview=>true
+        _=>false
+    }
+}
+
+fn confirm_read(mut s:State,reply:ReadReply)->bool {
+    let target=reply.target
+    if target.owner!=s.server.account || target.owner!=s.mail.owner {return false}
+    if !reply.error.is_empty() {s.server.error=reply.error.clone();return false}
+    project_edit(mut s.mail,target.ids,"read")
+    refresh_combined_read(mut s.combined,s.mail,target)
+    if s.selected.is_none() && s.folder==0 && s.search.is_empty() && s.label.is_none() && s.checked.is_empty() {
+        let anchor=list_anchor(s)
+        filter_mail(mut s)
+        restore_anchor(mut s,anchor)
+        return true
+    }
+    for i in 0..s.visible.threads.len() {
+        if s.visible.threads[i].id!=target.thread {continue}
+        let unread=for j in s.visible.threads[i].members {if !s.mail.items[j].read {break true}}else{false}
+        s.visible.threads[i].unread=unread
+    }
+    let inbox=select_threads(s.mail.items,"inbox","",[])
+    s.visible.unread=inbox.unread
+    s.counts.clear()
+    for j in 0..s.splits.len() {s.counts.push(split_count(inbox,s.mail,s.splits,j,s.now))}
+    true
+}

@@ -1,0 +1,115 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct UploadRecord {
+    inline_image:bool=false,id:str, owner:str, draft:str, name:str, mime:str, size:u64, digest:str, prior:Vec<DraftFile>
+}
+
+fn upload_slot(record:UploadRecord) -> str {
+    "file/${record.owner}/${record.draft}/${record.id}"
+}
+
+// Deleting the retry copy is the commit barrier. A crash after this point
+// may have left a complete file at the provider, so never replay the write.
+fn retire_upload(server:Server,slot:str) -> bool needs {std.sys.Env,std.sys.Fs} {
+    if slot.is_empty() {return true}
+    let .Some(ctx)=cache_context(server) else {return false}
+    defer std.mem.volatile_zero(mut ctx.key)
+    std.sys.Fs.remove(cache_path(ctx,slot)) catch {std.sys.IoError {..}=>{return false}}
+    true
+}
+
+fn attach_bytes(mut s:State,name:str,mime:str,move data:Vec<u8>,inline_image:bool=false) -> bool needs {http.Client,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    s.server.error=""
+    if !s.writing || s.draft.upload.is_some() || s.draft.files_unconfirmed {return action_failed(mut s.server,"Check pending attachments first")}
+    if name.is_empty() || data.len()>FILE_MAX {return action_failed(mut s.server,"Choose a named file up to 10 MiB")}
+    let limit=file_limit(s.draft.attachments,data.len())
+    if !limit.is_empty() {return action_failed(mut s.server,limit)}
+    let id=action_id()
+    if id.is_empty() {return action_failed(mut s.server,"Could not create attachment identifier")}
+    let protected=!(std.sys.Env.var("BLOOD_MAIL_CACHE_KEY") ?? "").is_empty()
+    if protected {
+        if s.draft.session.is_empty() {s.draft.session=action_id()}
+        if s.draft.session.is_empty() {return action_failed(mut s.server,"Cannot protect draft session")}
+        persist(mut s)
+        if !s.cached {return action_failed(mut s.server,"Cannot save a recovery copy")}
+    }
+    if !save_draft(mut s.server,mut s.draft) {return false}
+    let slot=""
+    if protected {
+        let record=UploadRecord {inline_image,id:id.clone(),owner:s.server.account.clone(),draft:s.draft.id.clone(),name:name.clone(),mime:mime.clone(),size:data.len(),prior:s.draft.attachments.clone(),digest:std.enc.hex_32(std.crypto.sha256(data))}
+        slot=upload_slot(record)
+        let .Some(ctx)=cache_context(s.server) else {return action_failed(mut s.server,"Missing recovery key")}
+        defer std.mem.volatile_zero(mut ctx.key)
+        if !cache_put(ctx,slot,data) {return action_failed(mut s.server,"Cannot protect attachment")}
+        s.draft.upload=.Some(move record)
+        persist(mut s)
+        if !s.cached {
+            let _=retire_upload(s.server,slot)
+            s.draft.upload=.None
+            return action_failed(mut s.server,"Cannot save upload checkpoint")
+        }
+    }
+    if !transfer_file(mut s.server,mut s.draft,id,name,mime,move data,slot,inline_image) {return false}
+    s.draft.upload=.None
+    if inline_image {return link_upload(mut s,id)}
+    true
+}
+
+fn recover_upload(mut s:State,retry:bool) -> bool needs {std.sys.Env,std.sys.Fs,http.Client,std.sys.Random} {
+    let .Some(record)=s.draft.upload.clone() else {return false}
+    if !s.writing || s.offline || record.owner!=s.server.account || record.draft!=s.draft.id {
+        return action_failed(mut s.server,"Reconnect the original draft account")
+    }
+    let slot=upload_slot(record)
+    let fresh=Draft {id:record.draft.clone()}
+    if !refresh_files(mut s.server,mut fresh) {return false}
+    let .Some(ctx)=cache_context(s.server) else {return action_failed(mut s.server,"Missing recovery key")}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let copy=cache_get(ctx,slot)
+    if retry && copy is .Some(bytes) {
+        if !same_files(record.prior,fresh.attachments) {return action_failed(mut s.server,"Draft files changed. Review the server copy.")}
+        if bytes.len()>FILE_MAX || std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=record.digest {return action_failed(mut s.server,"Recovery file changed")}
+        if !transfer_file(mut s.server,mut s.draft,record.id,record.name,record.mime,bytes.view_of().to_vec(),slot,record.inline_image) {return false}
+    } else {
+        if retry && !confirmed_file(mut s.server,record,fresh) {
+            return action_failed(mut s.server,"Upload unconfirmed. Check again or use the server files.")
+        }
+        if copy.is_some() && !retire_upload(s.server,slot) {return action_failed(mut s.server,"Cannot clear recovery copy")}
+        s.draft.messageId=move fresh.messageId
+        s.draft.attachments=move fresh.attachments
+        s.draft.files_unconfirmed=false
+    }
+    s.draft.upload=.None
+    if retry && record.inline_image {return link_upload(mut s,record.id)}
+    true
+}
+
+fn same_files(before:Vec<DraftFile>,after:Vec<DraftFile>) -> bool {
+    if before.len()!=after.len() {return false}
+    for f in before {
+        let match_found=for item in after {
+            if item.id==f.id && item.filename==f.filename && item.size==f.size {break true}
+        } else {false}
+        if !match_found {return false}
+    }
+    true
+}
+
+fn confirmed_file(mut server:Server,record:UploadRecord,fresh:Draft) -> bool needs {http.Client} {
+    let files=fresh.attachments
+    if files.len()!=record.prior.len()+1 {return false}
+    let previous=Vec.new<DraftFile>()
+    let provider_id=""
+    for file in files {
+        let old=for item in record.prior {if item.id==file.id {break true}} else {false}
+        if old {previous.push(file.clone())}
+        else {
+            if file.filename!=record.name || file.size!=record.size {return false}
+            provider_id=file.providerAttachmentId ?? return false
+        }
+    }
+    if !same_files(record.prior,previous) {return false}
+    let bytes=download_attachment(mut server,fresh.messageId,provider_id)
+    server.error.is_empty() && bytes.len()==record.size && std.enc.hex_32(std.crypto.sha256(bytes))==record.digest
+}

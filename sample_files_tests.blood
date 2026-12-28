@@ -1,0 +1,85 @@
+namespace bloodmail
+
+test "sample file bytes survive draft recovery and immediate and scheduled delivery" {
+    provide {http.Client.Stub(.empty())} {
+        for later in [true,false] {
+            let s=sample_state()
+            sample_attach(mut s,0)
+            sample_attach(mut s,0)
+            assert s.draft.attachments.len()==1
+            assert sample_save(mut s,"draft",100)
+            assert sample_open(mut s,"draft") && s.draft.attachments.len()==1
+            sample_attach(mut s,1)
+            assert s.draft.attachments.len()==2
+            if later {
+                assert sample_schedule(mut s,"job",101,200,.None)
+                assert sample_tick(mut s,200)
+            } else {
+                assert sample_send(mut s,"job",101)
+                assert sample_finish(mut s,"job",5101,false)
+            }
+            assert s.mail.items.len()==1 && s.mail.items[0].files.len()==2
+            let part=s.mail.items[0].files[0].clone()
+            preview_file(mut s,[PreviewFile {message:"job",part:part.clone()}],0)
+            let .File(file)=s.panel else {assert false;return}
+            assert file.data.len()==part.size && file.content is .Table(_,_,false)
+            assert std.text.from_utf8_lossy(file.data)==sample_files()[0].body
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "sample forwards copy files without exposing blind recipients and reject incomplete copies" {
+    let s=sample_state()
+    sample_attach(mut s,0)
+    sample_attach(mut s,1)
+    s.draft.bcc="private@example.com"
+    assert sample_send(mut s,"sent",100)
+    assert sample_finish(mut s,"sent",5100,false)
+    let m=s.mail.items[0].clone()
+    let d=forward_draft(m,"sample",time.TimeZone.utc())
+    assert copy_sample_forward(mut d) && d.forward.is_none()
+    assert d.attachments.len()==2 && d.bcc.is_empty() && !d.body.contains("private@example.com")
+    assert sample_bytes(sample_parts(d)[1])==sample_bytes(m.files[1])
+    m.files[1].size+=1
+    let broken=forward_draft(m,"sample",time.TimeZone.utc())
+    assert !copy_sample_forward(mut broken) && broken.attachments.is_empty()
+}
+
+test "sample images keep the selected order through save removal and delivery without network access" {
+    provide {http.Client.Stub(.empty())} {
+        let s=sample_state()
+        sample_insert_image(mut s,2)
+        sample_insert_image(mut s,0)
+        sample_insert_image(mut s,2)
+        assert s.draft.body_cids.len()==2 && s.draft.attachments.len()==2
+        let parts=sample_parts(s.draft)
+        let first=sample_bytes(parts[0])
+        let second=sample_bytes(parts[1])
+        assert first!=second && inline_mime(first)==.Some("image/png") && inline_mime(second)==.Some("image/png")
+        assert sample_save(mut s,"draft",100)
+        assert sample_open(mut s,"draft")
+        assert s.draft.body_cids[0]==(parts[0].contentId ?? "")
+        sample_remove_file(mut s,parts[0].attachmentId)
+        assert s.draft.body_cids.len()==1 && s.draft.body_cids[0]==(parts[1].contentId ?? "")
+        assert sample_send(mut s,"job",101)
+        assert sample_finish(mut s,"job",5101,false)
+        let m=s.mail.items[0]
+        assert m.files.len()==1 && sample_bytes(m.files[0])==second
+        let count=0u64
+        for block in m.blocks {
+            if block.picture is .Some(pic) {
+                assert pic.src=="data:image/png;base64,${std.enc.base64_str(second,.Standard)}"
+                count+=1
+            }
+        }
+        assert count==1 && http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "sample picture actions cannot modify a connected mailbox" {
+    let s=sample_state()
+    s.sample=.None
+    sample_insert_image(mut s,0)
+    assert s.draft.attachments.is_empty() && s.draft.body_cids.is_empty()
+}

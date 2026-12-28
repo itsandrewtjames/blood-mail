@@ -1,0 +1,64 @@
+namespace bloodmail
+
+fn test_lookup()->Lookup {Lookup {account:"a",field:.To,query:"ali"}}
+
+fn directory_state()->State {
+    let s=saved_state()
+    s.offline=false
+    s.writing=true
+    s.draft=Draft {to:"ali",cc:"taken@example.com"}
+    s.directory=.Loading(test_lookup())
+    move s
+}
+
+test "directory contact suggestions preserve cursor, skip duplicates, identities and header injection" {
+    let s=directory_state()
+    let rows=Vec.new<Contact>()
+    let seen=Set.new<str>()
+    add_contact(mut rows,mut seen,"Alice <alice@example.com>")
+    add_contact(mut rows,mut seen,"Alina <alina@example.com>")
+    s.contacts=.Some(ContactMenu {field:.To,prefix:"",rows:move rows,cursor:1})
+    let page=std.json.decode<DirectoryPage>(r#"{"contacts":[{"emailAddress":"ALICE@example.com"},{"emailAddress":"a@example.com"},{"emailAddress":"taken@example.com"},{"emailAddress":"a@example.com\r\nBcc: x@example.com"},{"emailAddress":"spoof@example.com","name":"<fake@example.com>"},{"emailAddress":"alicia@example.com","name":"Alicia"}],"reconnectRequired":false}"#)?
+    assert accept_directory(mut s,DirectoryResult {lookup:test_lookup(),reply:.Results(move page)})
+    let .Some(menu)=s.contacts else {assert false;return}
+    assert menu.provider && menu.cursor==1 && menu.rows.len()==3
+    assert menu.rows[2].name=="Alicia"
+    choose_contact(mut s,2)
+    assert s.draft.to=="alicia@example.com" && s.draft.cc=="taken@example.com"
+}
+
+test "delayed directory replies cannot replace another field, account or dismissed menu" {
+    let s=directory_state()
+    let result=DirectoryResult {lookup:test_lookup(),reply:.Results(DirectoryPage {contacts:[],reconnectRequired:true})}
+    s.draft.bcc="ali"
+    suggest_contacts(mut s,.Bcc)
+    assert !accept_directory(mut s,result.clone())
+    assert s.directory is .Waiting(_,_) && s.contacts.is_none()
+    clear_directory(mut s)
+    assert !accept_directory(mut s,result.clone())
+    s.directory=.Loading(test_lookup())
+    s.server.account="other"
+    assert !accept_directory(mut s,result.clone())
+    assert s.directory is .Idle
+    s.server.account="a"
+    s.directory=.Loading(test_lookup())
+    s.writing=false
+    assert !accept_directory(mut s,move result)
+}
+
+test "reconnect latches only for the current account and offline typing schedules no network work" {
+    let s=directory_state()
+    assert accept_directory(mut s,DirectoryResult {lookup:test_lookup(),reply:.Results(DirectoryPage {contacts:[],reconnectRequired:true})})
+    suggest_contacts(mut s,.To)
+    assert s.directory is .Reconnect("a")
+    s.server.account="b"
+    s.mail.owner="b"
+    s.offline=true
+    suggest_contacts(mut s,.To)
+    assert s.directory is .Idle
+    s.offline=false
+    s.draft.to="alice@example.com, Maria"
+    suggest_contacts(mut s,.To)
+    let .Waiting(q,due)=s.directory else {assert false;return}
+    assert q.query=="maria" && due==s.now+150
+}

@@ -1,0 +1,65 @@
+namespace bloodmail
+
+test "provider acceptance followed by a lost reply never uploads the file again" {
+    provide {http.Client.Stub(.empty()),std.sys.MemFs,std.sys.Env.Fixed(cache_fixture()),std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        s.offline=false
+        s.writing=true
+        s.draft=Draft {to:"dana@example.com",body:"Before the crash"}
+        http.ClientStubCtrl.on_post("/api/user/drafts",200,r#"{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draftId":"d1","messageId":"old"}"#)
+        http.ClientStubCtrl.on_post("/api/user/drafts/d1/attachments",502,"")
+        assert !attach_bytes(mut s,"notes","text/plain",std.bytes.of_str("body"))
+        let .Some(saved)=load_cache(s.server) else {assert false;return}
+        s.draft=saved.drafts[0].clone()
+        assert s.draft.upload.is_some() && s.draft.body=="Before the crash"
+        assert !save_draft(mut s.server,mut s.draft)
+        http.ClientStubCtrl.on_get("/api/user/drafts/d1/attachments",200,r#"{"messageId":"new","attachments":[{"id":"remote","filename":"notes","size":4,"providerAttachmentId":"ref"}]}"#)
+        assert http.ClientStubCtrl.requests().len()==2
+        let .Some(r)=s.draft.upload.clone() else {assert false;return}
+        assert r.name=="notes" && r.draft=="d1" && r.size==4 && r.owner=="a"
+        let .Some(ctx)=cache_context(s.server) else {assert false;return}
+        assert cache_get(ctx,upload_slot(r)).is_none()
+        http.ClientStubCtrl.on_get("/api/mail/v1/accounts/a/attachment-content",200,"body")
+        assert recover_upload(mut s,true)
+        assert s.draft.upload.is_none() && s.draft.messageId=="new"
+        assert s.draft.attachments.len()==1 && s.draft.body=="Before the crash"
+        assert http.ClientStubCtrl.requests().len()==4
+    }
+}
+
+test "a competing edit and account switch both block retry without losing the checkpoint" {
+    provide {http.Client.Stub(.empty()),std.sys.MemFs,std.sys.Env.Fixed(cache_fixture()),std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=saved_state()
+        s.writing=true
+        s.offline=false
+        let record=UploadRecord {id:"u",draft:"d",owner:"a",mime:"text/plain",name:"notes",size:4,digest:std.enc.hex_32(std.crypto.sha256("body")),prior:[]}
+        let .Some(ctx)=cache_context(s.server) else {assert false;return}
+        let slot=upload_slot(record)
+        assert cache_put(ctx,slot,"body")
+        s.draft=Draft {id:"d",body:"Keep this",upload:.Some(move record)}
+        s.server.account="b"
+        assert !recover_upload(mut s,true)
+        assert http.ClientStubCtrl.requests().is_empty()
+        s.server.account="a"
+        http.ClientStubCtrl.on_get("/api/user/drafts/d/attachments",200,r#"{"messageId":"new","attachments":[{"id":"other","filename":"different","size":4}]}"#)
+        assert !recover_upload(mut s,true)
+        assert s.draft.upload.is_some() && cache_get(ctx,slot).is_some()
+        assert recover_upload(mut s,false)
+        assert s.draft.body=="Keep this" && s.draft.attachments[0].id=="other"
+        assert cache_get(ctx,slot).is_none() && s.draft.upload.is_none()
+        assert http.ClientStubCtrl.requests().len()==2
+    }
+}
+
+test "same name and length cannot substitute for the attempted file" {
+    provide {http.Client.Stub(.empty())} {
+        let server=action_server()
+        let record=UploadRecord {id:"u",draft:"draft",owner:"a",mime:"text/plain",name:"notes",size:4,digest:std.enc.hex_32(std.crypto.sha256("body")),prior:[]}
+        let fresh=Draft {id:"draft",messageId:"message",attachments:[DraftFile {id:"other",filename:"notes",size:4,providerAttachmentId:.Some("part")}]}
+        http.ClientStubCtrl.on_get("/api/mail/v1/accounts/a/attachment-content",200,"oops")
+        assert !confirmed_file(mut server,record,fresh)
+        assert http.ClientStubCtrl.requests().len()==1
+    }
+}

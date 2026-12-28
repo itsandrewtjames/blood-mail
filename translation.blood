@@ -1,0 +1,174 @@
+namespace bloodmail
+
+@derive(Eq)
+struct TranslationInput {key:ReaderKey,ids:Vec<str>,texts:Vec<str>,language:u64,all:bool}
+enum TranslationPhase { Review, Queued, Waiting, Failed, Ready(Vec<str>,bool) }
+struct TranslationPanel {input:TranslationInput,phase:TranslationPhase}
+@derive(Copy)
+enum TranslateAction { Open(u64), Language(u64), Scope, Confirm, Toggle }
+struct TranslationResult {input:TranslationInput,translations:Option<Vec<str>>}
+
+struct TranslationLanguage {name:str,code:str}
+fn translation_languages()->Vec<TranslationLanguage> {
+    [
+        TranslationLanguage {name:"English",code:"en"},TranslationLanguage {name:"Spanish",code:"es"},TranslationLanguage {name:"French",code:"fr"},
+        TranslationLanguage {name:"German",code:"de"},TranslationLanguage {name:"Italian",code:"it"},TranslationLanguage {name:"Portuguese",code:"pt"},
+        TranslationLanguage {name:"Hebrew",code:"he"},TranslationLanguage {name:"Japanese",code:"ja"},TranslationLanguage {name:"Chinese",code:"zh"}
+    ]
+}
+
+fn translation_text(m:Message)->str {
+    if m.blocks.is_empty() {return m.text.trim()}
+    let parts=Vec.new<str>()
+    for block in m.blocks {
+        if !block.quoted && block.picture.is_none() && !block.text.trim().is_empty() {parts.push(block.text.trim())}
+    }
+    std.text.join(parts,"\n")
+}
+
+fn translation_input(s:State,n:u64,language:u64,all:bool)->Option<TranslationInput> {
+    let key=reader_key(s,n) ?? return .None
+    let i=s.selected ?? return .None
+    let members=s.visible.threads[i].members
+    if language>=translation_languages().len() || (all && members.len()>19) {return .None}
+    let subject=s.mail.items[reader_member(members,if all {0}else{n})].subject
+    if subject.len()>30000 {return .None}
+    let texts:Vec<str>=[subject.clone()]
+    let ids=Vec.new<str>()
+    for pos in 0..members.len() {
+        if !all && pos!=n {continue}
+        let m=s.mail.items[reader_member(members,pos)]
+        if m.removed || m.thread!=key.thread || m.roles.contains("draft") {return .None}
+        let text=translation_text(m)
+        if text.is_empty() || text.len()>30000 {return .None}
+        ids.push(m.id.clone())
+        texts.push(move text)
+    }
+    .Some(TranslationInput {key:move key,ids:move ids,texts:move texts,language,all})
+}
+
+fn translation_current(s:State,input:TranslationInput)->bool {
+    let .Some(current)=translation_input(s,s.focus,input.language,input.all) else {return false}
+    current==input
+}
+
+fn translate_action(mut s:State,action:TranslateAction) {
+    if action is .Open(n) {
+        if s.offline {s.notice="Reconnect to translate";return}
+        let .Some(input)=translation_input(s,n,0,false) else {s.notice="Translation needs a loaded, non-draft message up to 30 KB";return}
+        s.focus=n
+        s.panel=.Translation(TranslationPanel {input:move input,phase:.Review})
+        return
+    }
+    let .Translation(p)=s.panel else {return}
+    if !translation_current(s,p.input) {s.panel=.Mail;s.notice="Message changed. Review it again.";return}
+    if action is .Toggle {
+        if p.phase is .Ready(texts,original) {
+            s.panel=.Translation(TranslationPanel {input:p.input.clone(),phase:.Ready(texts.clone(),!original)})
+        }
+        return
+    }
+    if !(p.phase is .Review || p.phase is .Failed) {return}
+    let input=p.input.clone()
+    if action is .Confirm {
+        if s.offline {s.notice="Reconnect to translate";return}
+        s.panel=.Translation(TranslationPanel {input:move input,phase:.Queued})
+        return
+    }
+    if action is .Language(language) {
+        if language>=translation_languages().len() {return}
+        input.language=language
+    }
+    if action is .Scope {
+        let .Some(next)=translation_input(s,s.focus,input.language,!input.all) else {
+            s.notice="Choose one message. A thread needs up to 19 loaded messages without drafts.";return
+        }
+        input=move next
+    }
+    s.panel=.Translation(TranslationPanel {input:move input,phase:.Review})
+}
+
+fn start_translation(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Translation(p)=s.panel else {return false}
+    if !(p.phase is .Queued) || s.offline || !translation_current(s,p.input) {return false}
+    if requests.try_send(.Translate(s.server.clone(),p.input.clone())) is .Ok(_) {
+        s.panel=.Translation(TranslationPanel {input:p.input.clone(),phase:.Waiting})
+        return true
+    }
+    false
+}
+
+fn fetch_translation(mut server:Server,input:TranslationInput)->Option<Vec<str>> needs {http.Client} {
+    let languages=translation_languages()
+    if input.key.owner!=server.account || input.language>=languages.len() {return .None}
+    server.error=""
+    let body="{\"texts\":${std.json.encode(input.texts)},\"targetLanguage\":\"${languages[input.language].code}\"}"
+    let raw=request(mut server,"/api/ai/translate","POST",body)
+    let parts=std.json.Cursor.new(raw).field("translations") ?? return .None
+    let texts=parts.decode<Vec<str>>() ?? return .None
+    if texts.len()!=input.texts.len() {return .None}
+    for i in 0..texts.len() {
+        if !input.texts[i].trim().is_empty() && texts[i].trim().is_empty() {return .None}
+    }
+    .Some(move texts)
+}
+
+fn accept_translation(mut s:State,move result:TranslationResult)->bool {
+    let .Translation(p)=s.panel else {return false}
+    if !(p.phase is .Waiting) || p.input!=result.input || s.offline || !translation_current(s,result.input) {return false}
+    let phase=if result.translations is .Some(texts) {TranslationPhase.Ready(texts.clone(),false)}else{TranslationPhase.Failed}
+    s.panel=.Translation(TranslationPanel {input:move result.input,phase:move phase})
+    true
+}
+
+fn draw_translation(s:State,p:TranslationPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let normal=font(mut v,colors.text,15.0,false)
+    let muted=font(mut v,colors.secondary,14.0,false)
+    let title=font(mut v,colors.text,22.0,true)
+    let accent=font(mut v,colors.accent,14.0,true)
+    if !translation_current(s,p.input) {v.text("changed","This message changed. Reopen translation.",muted);return}
+    let languages=translation_languages()
+    let target=languages[p.input.language].name
+    if p.phase is .Ready(texts,original) {
+        let .Some(i)=s.selected else {return}
+        let members=s.visible.threads[i].members
+        v.row("bar",ui.Box {gap:12.0,align:.Center}) {mut v =>
+            v.text("mode",if original {"Original text"}else{"Translated to $target"},accent)
+            chip(mut v,colors,"switch",if original {"Show translation   T"}else{"Show original   T"},.Translate(.Toggle))
+        }
+        v.text_box("subject",if original {p.input.texts[0]}else{texts[0]},.Fill,.Hug,title)
+        for j in 0..p.input.ids.len() {
+            let pos=if p.input.all {j}else{s.focus}
+            let item=s.mail.items[reader_member(members,pos)]
+            let sender=if !s.accounts.is_empty() && address(item.sender)==s.accounts[0].email {"Me"}else{name_of(item)}
+            v.text_box("from$j","${sender}   ·   ${mail_date(s.zone,item.time,"%b %d, %Y  %H:%M")}",.Fill,.Hug,muted)
+            v.text_box("text$j",if original {p.input.texts[j+1]}else{texts[j+1]},.Fill,.Hug,normal)
+        }
+        return
+    }
+    v.text("title","Translate to $target",title)
+    v.text_box("subject",p.input.texts[0],.Fill,.Hug,normal)
+    if p.phase is .Waiting || p.phase is .Queued {v.text("progress","Translating…",accent);return}
+    if p.phase is .Failed {v.text_box("error","Translation failed. Check your connection and Inbox Zero AI access, then try again.",.Fill,.Hug,accent)}
+    for row in 0..3 {
+        v.row("row$row",ui.Box {gap:9.0}) {mut v =>
+            for col in 0..3 {
+                let i=row*3+col
+                let selected=i==p.input.language
+                let style=v.style(ui.Style {bg:.Some(color(if selected {colors.hover}else{colors.card})),hover_bg:.Some(color(colors.hover)),color:.Some(color(if selected {colors.accent}else{colors.text})),radius:7.0,pad:ui.Insets.xy(10.0,6.0),font:ui.Font.sized(13.0,0u8)})
+                v.button_box("lang$i","${i+1}   ${languages[i].name}",.Fixed(112.0),.Fixed(32.0),style,.Translate(.Language(i)))
+            }
+        }
+    }
+    chip(mut v,colors,"scope",if p.input.all {"Entire thread · ${p.input.ids.len()} messages   Tab"}else{"Focused message   Tab"},.Translate(.Scope))
+    if s.selected is .Some(selected) {
+        let members=s.visible.threads[selected].members
+        let first=s.mail.items[reader_member(members,if p.input.all {0}else{s.focus})]
+        v.text_box("preview","${name_of(first)}   ·   ${short(p.input.texts[1],140)}",.Fill,.Hug,normal)
+    }
+    v.text_box("privacy","Inbox Zero will send the subject and selected message text to your configured AI provider. Attachments and detected quoted history are excluded.",.Fill,.Hug,muted)
+    v.row("actions",ui.Box {gap:10.0}) {mut v =>
+        chip(mut v,colors,"cancel","Cancel   Esc",.Back)
+        chip(mut v,colors,"confirm",if p.phase is .Failed {"Try again   ⌘ ↵"}else{"Translate   ⌘ ↵"},.Translate(.Confirm))
+    }
+}

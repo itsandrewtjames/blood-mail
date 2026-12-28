@@ -1,0 +1,22 @@
+namespace bloodmail
+
+test "copy a complete thread oldest first without drafts, Bcc or tracking pixels" {
+    let s=State {server:Server {},selected:.Some(0)}
+    s.mail=split_fixture()
+    s.visible.threads=[Thread {members:[2,1,0],id:"thread1",unread:false,starred:false}]
+    s.mail.items[2].roles=["draft"]
+    s.mail.items[0].time=0
+    s.mail.items[0].bcc=["private@example.org"]
+    s.mail.items[0].files=[FilePart {filename:"a.pdf",attachmentId:"private"}]
+    load_content(mut s.mail.items[0],"","<a href=\"https://example.org/pay\">Pay</a><img src=\"https://example.org/track\"><blockquote>Earlier</blockquote>")
+    assert copy_conversation(s).is_none()
+    s.mail.items[1].time=0
+    s.mail.items[1].text="Thanks"
+    s.mail.items[1].cc=[]
+    assert copy_conversation(s)==.Some("Subject: Invoice\n\n---\n\nFrom: Dana <dana@example.com>\nCc: Anna <anna@example.org>\nAttachments: a.pdf\n\nPay [https://example.org/pay]\nEarlier\n\n---\n\nFrom: Alex <alex@other.org>\n\nThanks")
+    load_content(mut s.mail.items[1],"",r#"<p>See <a href="https://example.org/path">the map</a> or <a href="https://example.org/">https://example.org/</a>.</p>"#)
+    let copied=copy_conversation(s) ?? ""
+    assert copied.ends_with("See the map [https://example.org/path] or https://example.org/.")
+    s.mail.items[1].thread="another"
+    assert copy_conversation(s).is_none()
+}

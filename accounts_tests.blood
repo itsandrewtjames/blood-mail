@@ -1,0 +1,118 @@
+namespace bloodmail
+
+test "account search filters case insensitively and routes by stable identity" {
+    let s=State {server:Server {account:"a"},accounts:[
+        Account {id:"a",email:"me@example.org"},
+        Account {id:"b",email:"Studio@example.org"}
+    ]}
+    assert account_menu(s,"").choices[0].hint=="Current"
+    assert account_menu(s,"missing").choices.is_empty()
+    let matches=account_menu(s," STUDio ")
+    assert matches.choices.len()==1
+    let .Account(id)=matches.choices[0].action else {assert false;return}
+    assert id=="b"
+}
+
+test "offline switch isolates mail, restores local work and clears the previous navigation stack" {
+    provide { http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"b"}
+        let roster:Vec<Account> = [Account {id:"a",email:"me@example.org"},Account {id:"b",email:"studio@example.org"}]
+        let second=split_fixture()
+        second.owner="b"
+        second.items[0].subject="Private to B"
+        assert !save_cache(server,roster,second,[],[],[],PendingSend {})
+        assert save_cache(server,[roster[1].clone()],second,[],[],[Draft {subject:"Work in B"}],PendingSend {})
+        assert store_pane(server,ReadingPane {light:true})
+        server.account="a"
+        let s=State {server:move server,offline:true,accounts:roster.clone(),mail:Mailbox {owner:"a"},search:"something"}
+        persist(mut s)
+        push_page(mut s.navigation.past,destination(s))
+        switch_account(mut s,"b")
+        assert s.server.account=="b" && s.accounts[0].id=="b" && s.accounts[1].id=="a"
+        assert ordered_account_ids(s)==["a","b"]
+        assert s.writing && s.draft.subject=="Work in B" && s.pane.light
+        assert s.navigation.past.is_empty() && s.search.is_empty()
+        assert s.mail.items[0].subject=="Private to B"
+        persist(mut s)
+        let restart=State {server:Server {url:"http://localhost:3210",cookie:"session=a"}}
+        restore_snapshot(mut restart)
+        assert ordered_account_ids(restart)==["a","b"]
+        assert restart.server.account=="b" && restart.draft.subject=="Work in B"
+        let a=restart.server.clone()
+        a.account="a"
+        let .Some(before)=load_cache(a) else {assert false;return}
+        assert before.drafts.is_empty() && before.mail.items.is_empty()
+    }
+}
+
+test "offline switch refuses unavailable or unknown destinations and preserves pending sends" {
+    provide { http.Client.Stub(.empty()),std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=State {server:Server {url:"http://localhost:3210",cookie:"session=a",account:"a"},
+            offline:true,accounts:[Account {id:"a",email:"me@example.org"},Account {id:"b",email:"studio@example.org"}],mail:Mailbox {owner:"a"}}
+        switch_account(mut s,"b")
+        assert s.server.account=="a" && !s.notice.is_empty()
+        let other=s.server.clone()
+        other.account="c"
+        assert save_fixture(other,"unlinked")
+        switch_account(mut s,"c")
+        assert s.server.account=="a"
+        other.account="b"
+        assert save_fixture(other,"linked")
+        s.sending.status="uncertain"
+        switch_account(mut s,"b")
+        assert s.server.account=="a" && s.sending.status=="uncertain"
+    }
+}
+
+test "moving accounts preserves sender, focused identity and order across sessions in the same cache" {
+    provide { std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let s=State {server:server.clone(),accounts:[Account {id:"a",email:"Alpha"},Account {id:"b",email:"Beta"}]}
+        s.panel=.Commands(account_menu(s,""))
+        reorder_account(mut s,false)
+        assert s.account_order.is_empty()
+        reorder_account(mut s,true)
+        let .Commands(menu)=s.panel else {assert false;return}
+        assert menu.index==1 && menu.choices[1].hint=="Current"
+        assert s.accounts[0].id=="a" && s.server.account=="a"
+        reorder_account(mut s,true)
+        assert s.account_order[0]=="b"
+        let restart=State {server:server.clone(),accounts:s.accounts.clone()}
+        restore_snapshot(mut restart)
+        assert account_menu(restart,"").choices[0].title=="Beta"
+        restart.panel=.Commands(account_menu(restart,"a"))
+        reorder_account(mut restart,true)
+        assert restart.account_order[0]=="b"
+        restart.panel=.Commands(account_menu(restart,""))
+        reorder_account(mut restart,true)
+        assert restart.account_order[0]=="a"
+        server.cookie="session=other"
+        let other=State {server:move server}
+        restore_snapshot(mut other)
+        assert other.account_order.is_empty()
+    }
+}
+
+test "removed or repeated IDs cannot create a selectable account and newly connected accounts appear" {
+    let s=State {server:Server {account:"new"},accounts:[Account {id:"new",email:"New"},Account {id:"b",email:"Beta"}],
+        account_order:["gone","b","b"]}
+    let choices=account_menu(s,"").choices
+    assert choices.len()==2 && choices[0].title=="Beta" && choices[1].title=="New"
+}
+
+test "offline launch opens the account default split from the encrypted cache" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let s=State {server:Server {url:"http://localhost:3210",cookie:"session=a",account:"a"},offline:true}
+        let mail=split_fixture()
+        mail.owner="a"
+        let tabs:Vec<Split> = [Split {id:"all",name:"All"},Split {id:"unread",name:"Unread",preferred:true,filters:[SplitFilter {kind:"UNREAD"}]}]
+        assert save_cache(s.server,[Account {id:"a",email:"me@example.org"}],mail,tabs,[],[],PendingSend {})
+        restore_snapshot(mut s)
+        assert s.cached && s.split==1
+        assert s.visible.threads.len()==s.counts[1] && s.counts[1]<s.counts[0]
+    }
+}

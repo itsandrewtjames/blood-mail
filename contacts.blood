@@ -1,0 +1,135 @@
+namespace bloodmail
+
+@derive(Copy,Eq)
+enum RecipientField { To, Cc, Bcc }
+
+struct Contact {name:str, email:str, search:str}
+struct ContactMenu {provider:bool=false,field:RecipientField, prefix:str, rows:Vec<Contact>, cursor:u64=0}
+struct ContactBook {owner:str, entries:Vec<Contact>}
+
+fn add_contact(mut list:Vec<Contact>,mut seen:Set<str>,header:str) {
+    if header.is_empty() || header.len()>512 || seen.contains(header) {return}
+    if header.contains("\n") || header.contains("\r") {return}
+    let email=address(header).trim().clone()
+    if !safe_sender(email) {return}
+    let key=fold(email)
+    if header!=key {seen.insert(header.clone())}
+    if seen.contains(key) {return}
+    seen.insert(key.clone())
+    let end=header.find("<") ?? 0
+    let name=header[0..end].trim().replace("\"","")
+    list.push(Contact {name:name.clone(),email:email.clone(),search:"$key ${fold(name)}"})
+}
+
+fn contact_book(mail:Mailbox,accounts:Vec<Account>)->ContactBook {
+    let seen=Set.new<str>()
+    for account in accounts {seen.insert(fold(account.email))}
+    let entries=Vec.new<Contact>()
+    for m in mail.items {
+        if m.removed || m.roles.contains("draft") || !matches_place(m,"all") {continue}
+        add_contact(mut entries,mut seen,m.sender)
+        if m.roles.contains("sent") {
+            for email in m.to {add_contact(mut entries,mut seen,email)}
+            for email in m.cc {add_contact(mut entries,mut seen,email)}
+        }
+    }
+    ContactBook {owner:mail.owner.clone(),entries:move entries}
+}
+
+fn recipient_value(d:Draft,field:RecipientField)->str {
+    match field {.To=>d.to.clone(),.Cc=>d.cc.clone(),.Bcc=>d.bcc.clone()}
+}
+
+fn fragment_start(value:str)->u64 {
+    if (try std.text.rfind(value,",")) is .Ok(pos) {pos+1}else{0u64}
+}
+
+fn recipient_prefix(value:str)->str {
+    let start=fragment_start(value)
+    if start==0 {""}else{"${value[0..start]} "}
+}
+
+fn contact_menu(book:ContactBook,d:Draft,field:RecipientField)->Option<ContactMenu> {
+    let value=recipient_value(d,field)
+    let start=fragment_start(value)
+    let needle=fold(value[start..value.len()].trim())
+    if needle.is_empty() || needle.len()>200 {return .None}
+    let excluded=Set.new<str>()
+    for text in [d.to.clone(),d.cc.clone(),d.bcc.clone()] {
+        for token in recipients(text) {excluded.insert(fold(address(token)))}
+    }
+    let part=" $needle"
+    let rows=Vec.new<Contact>()
+    for prefix in [true,false] {
+        for item in book.entries {
+            if !item.search.contains(needle) {continue}
+            if (item.search.starts_with(needle) || item.search.contains(part))!=prefix {continue}
+            if excluded.contains(fold(item.email)) {continue}
+            rows.push(item.clone())
+            if rows.len()==6 {break}
+        }
+        if rows.len()==6 {break}
+    }
+    if rows.is_empty() {return .None}
+    .Some(ContactMenu {field,prefix:recipient_prefix(value),rows:move rows})
+}
+
+fn suggest_contacts(mut s:State,field:RecipientField) {
+    s.contacts=.None
+    if !s.writing || s.server.account.is_empty() || s.mail.owner!=s.server.account {return}
+    schedule_lookup(mut s,field)
+    if s.book is .Some(book) && book.owner!=s.server.account {s.book=.None}
+    if s.book.is_none() {s.book=.Some(contact_book(s.mail,s.accounts))}
+    if s.book is .Some(book) {s.contacts=contact_menu(book,s.draft,field)}
+}
+
+fn choose_contact(mut s:State,i:u64) {
+    let .Some(menu)=s.contacts else {return}
+    if !s.writing || i>=menu.rows.len() {return}
+    let value="${menu.prefix}${menu.rows[i].email}"
+    match menu.field {
+        .To => s.draft.to=value.clone()
+        .Cc => s.draft.cc=value.clone()
+        .Bcc => s.draft.bcc=value.clone()
+    }
+    s.contacts=.None
+}
+
+fn contact_keys(s:State,mut v:ui.View<Msg>,field:RecipientField) {
+    if s.contacts is .Some(menu) && menu.field==field {
+        v.on_key(.Up,ui.Mods {},.ContactStep(false))
+        v.on_key(.Down,ui.Mods {},.ContactStep(true))
+        v.on_key(.Enter,ui.Mods {},.ContactPick(menu.cursor))
+        v.on_key(.Tab,ui.Mods {},.ContactPick(menu.cursor))
+        v.on_key(.Escape,ui.Mods {},.ContactDismiss)
+    }
+    compose_keys(mut v)
+}
+
+fn contact_list(menu:ContactMenu,colors:Palette,mut v:ui.View<Msg>,w:f32) {
+    let shell=v.style(ui.Style {bg:.Some(color(colors.card)),border:.Some(color(colors.composeBorder)),border_w:1.0,radius:10.0,clip_children:true})
+    let active=surface(mut v,colors.hover,7.0)
+    let row=v.style(ui.Style {hover_bg:.Some(color(colors.hover)),radius:7.0})
+    let normal=font(mut v,colors.text,14.0,true)
+    let muted=font(mut v,colors.secondary,13.0,false)
+    let top=match menu.field {.To=>94.0,.Cc=>135.0,.Bcc=>176.0}
+    v.row("contacts",ui.Box {w:.Fill,h:.Fill,justify:.End,pad:ui.Insets {right:33.0,top}}) {mut v =>
+        v.col("list",ui.Box {style:shell,w:.Fixed(w-66.0),h:.Hug,pad:ui.Insets.all(6.0)}) {mut v =>
+            for i in 0..menu.rows.len() {
+                let contact=menu.rows[i]
+                v.row("contact$i",ui.Box {h:.Fixed(40.0),gap:10.0,align:.Center,pad:ui.Insets.xy(12.0,0.0),style:if i==menu.cursor {active}else{row}}) {mut v =>
+                    v.on_click(.ContactPick(i))
+                    symbol(mut v,"person","person.crop.circle",colors.accent)
+                    if !contact.name.is_empty() {v.text("name",short(contact.name,25),normal)}
+                    v.text_box("address",contact.email,.Fill,.Fixed(18.0),muted)
+                    if i==menu.cursor {v.text("select","↵",normal)}
+                }
+            }
+            v.row("footer",ui.Box {h:.Fixed(28.0),align:.Center,pad:ui.Insets.xy(12.0,0.0)}) {mut v =>
+                v.text("label",if menu.provider {"Mail and contacts"}else{"From this mailbox"},muted)
+                v.space()
+                v.text("keys","↑ ↓   Select      ↵   Add      Esc   Close",muted)
+            }
+        }
+    }
+}

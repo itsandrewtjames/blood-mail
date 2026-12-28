@@ -1,0 +1,248 @@
+namespace bloodmail
+
+@derive(Copy,std.Json)
+enum DraftSync { Idle, Edited(u64), Saving(u64), Changed(u64,u64), Saved, Review, Conflict, Unsupported, Local }
+
+@derive(Copy)
+enum DraftEvent { Edit(u64), Start(u64), Complete(u64,bool), Restart(u64), CheckpointFailed }
+
+fn transition_save(phase:DraftSync,event:DraftEvent)->DraftSync {
+    if phase is .Unsupported {return .Unsupported}
+    match event {
+        .Edit(now) => match phase {
+            .Saving(token) | .Changed(token,_) => .Changed(token,now+1500)
+            .Conflict => .Conflict
+            .Review => .Review
+            _ => .Edited(now+1500)
+        }
+        .Start(token) => if phase is .Edited(_) { .Saving(token) } else { phase }
+        .Complete(token,ok) => match phase {
+            .Saving(active) => if token!=active { phase } else if ok {.Saved} else {.Review}
+            .Changed(active,due) => if token!=active { phase } else if ok {.Edited(due)} else {.Review}
+            _ => phase
+        }
+        .Restart(now) => match phase {
+            .Edited(_) => .Edited(now+1500)
+            .Saving(_) | .Changed(_,_) => .Review
+            _ => phase
+        }
+        .CheckpointFailed => .Local
+    }
+}
+
+fn saving(phase:DraftSync)->bool {
+    match phase {
+        .Saving(_) | .Changed(_,_) => true
+        _ => false
+    }
+}
+
+test "an old autosave acknowledgement cannot settle subsequent edits" {
+    let pending=transition_save(.Edited(101),.Start(7))
+    let newer=transition_save(pending,.Edit(200))
+    assert saving(newer)
+    let next=transition_save(newer,.Complete(7,true))
+    assert next is .Edited(1700)
+    let live=transition_save(next,.Start(8))
+    assert transition_save(live,.Complete(7,true)) is .Saving(8)
+    assert transition_save(live,.Complete(8,true)) is .Saved
+}
+
+test "interrupted and rejected draft writes require review before another automatic save" {
+    let pending=transition_save(.Saving(9),.Edit(200))
+    for event in [DraftEvent.Restart(400),DraftEvent.Complete(9,false)] {
+        let review=transition_save(pending,event)
+        assert review is .Review
+        assert transition_save(review,.Edit(500)) is .Review
+    }
+    assert transition_save(.Edited(500),.Restart(1000)) is .Edited(2500)
+}
+
+struct SaveJob { server:Server, draft:Draft, token:u64 }
+struct SaveResult { copied:Option<Vec<DraftFile>> = .None,verify_files:bool=false,account:str, session:str, token:u64, ok:bool, revision:str="", conflict:bool=false, id:str, message:str }
+
+fn save_worker(requests:std.sync.Channel<SaveJob>,results:std.sync.Channel<SaveResult>) needs {http.Client,std.sys.Random} {
+    loop {
+        let job=requests.recv() ?? return
+        let refresh=refresh_after_save(job.draft)
+        let ok=save_draft(mut job.server,mut job.draft)
+        let reply=SaveResult {account:job.server.account.clone(),session:job.draft.session.clone(),
+            token:job.token,ok,revision:job.draft.revision.clone(),conflict:job.draft.sync is .Conflict,id:job.draft.id.clone(),message:job.draft.messageId.clone()}
+        if refresh {
+            if ok {reply.copied=.Some(move job.draft.attachments)}
+            else {reply.verify_files=job.draft.files_unconfirmed}
+        }
+        let _=results.try_send(move reply)
+    }
+}
+
+fn accept_save(mut draft:Draft,account:str,result:SaveResult)->bool {
+    if result.account!=account || result.session!=draft.session || draft.session.is_empty() {return false}
+    let next=transition_save(draft.sync,.Complete(result.token,result.ok))
+    if !saving(draft.sync) || saving(next) {return false}
+    if result.ok || result.verify_files {
+        if result.copied is .Some(files) {
+            draft.attachments=files.clone()
+            draft.forward=.None
+        }
+        if result.verify_files {draft.files_unconfirmed=true}
+        draft.revision=result.revision.clone()
+        draft.id=result.id.clone()
+        draft.messageId=result.message.clone()
+    }
+    draft.sync=if result.conflict {.Conflict}else{move next}
+    true
+}
+
+// Never checkpoint a request to send after a save. A relaunch must not dispatch it.
+struct SendAfterSave {owner:str,session:str,token:u64,fingerprint:str,delivery:Delivery}
+
+fn wait_to_send(owner:str,d:Draft,delivery:Delivery)->Option<SendAfterSave> {
+    if owner.is_empty() || d.session.is_empty() {return .None}
+    let token=match d.sync {
+        .Saving(t) | .Changed(t,_)=>t
+        _=>return .None
+    }
+    .Some(SendAfterSave {owner:owner.clone(),session:d.session.clone(),token,delivery,
+        fingerprint:std.enc.hex_32(std.crypto.sha256(std.json.encode(d)))})
+}
+
+fn finish_editor_save(mut s:State,result:SaveResult,open:bool)->bool {
+    let submit=if s.after_save is .Some(intent) {
+        open && s.writing && !s.offline && s.panel is .Mail && s.mail.owner==intent.owner &&
+        result.ok && !result.conflict && result.account==intent.owner && result.session==intent.session &&
+        result.token==intent.token && intent.fingerprint==std.enc.hex_32(std.crypto.sha256(std.json.encode(s.draft)))
+    }else{false}
+    if !accept_save(mut s.draft,s.server.account,result) {return false}
+    if s.after_save is .Some(intent) {
+        let delivery=intent.delivery
+        s.after_save=.None
+        if submit {s.pending.push(delivery_message(delivery))}
+        else {s.notice="Message not sent. Check your draft."}
+    }
+    true
+}
+
+fn collect_save(mut s:State,results:std.sync.Channel<SaveResult>,open:bool)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Ok(result)=results.try_recv() else {return false}
+    if s.writing {
+        if !finish_editor_save(mut s,result,open) {return false}
+    } else if s.minimized is .Some(d) {
+        let draft=d.clone()
+        if !accept_save(mut draft,s.server.account,result) {return false}
+        s.minimized=.Some(move draft)
+    } else {return false}
+    persist(mut s)
+    true
+}
+
+fn draft_due(d:Draft,now:u64)->bool {
+    if d.sender_request.is_some() {return false}
+    let .Edited(due)=d.sync else {return false}
+    if now<due || d.files_unconfirmed || d.upload.is_some() {return false}
+    !d.id.is_empty() || !d.to.is_empty() || !d.cc.is_empty() || !d.bcc.is_empty() || !d.subject.is_empty() || !d.body.is_empty()
+}
+
+fn store_editor(mut s:State,move d:Draft) {
+    if s.writing {s.draft=move d} else {s.minimized=.Some(move d)}
+}
+
+fn start_save(mut s:State,now:u64,requests:std.sync.Channel<SaveJob>)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if s.panel is .SendReview(_) || s.offline || s.server.account!=s.mail.owner || s.sending.status=="accepted" || s.sending.status=="uncertain" {return false}
+    let d=if s.writing {
+        if !draft_due(s.draft,now) {return false}
+        s.draft.clone()
+    } else {
+        let .Some(mini)=s.minimized else {return false}
+        if !draft_due(mini,now) {return false}
+        mini.clone()
+    }
+    if d.session.is_empty() {d.session=action_id()}
+    d.sync=transition_save(d.sync,.Start(now))
+    store_editor(mut s,d.clone())
+    // A crash after dispatch must restore the same compose session in review.
+    persist(mut s)
+    if s.cached && !d.session.is_empty() {
+        if requests.try_send(SaveJob {server:s.server.clone(),draft:d.clone(),token:now}) is .Ok(_) {return true}
+    }
+    d.sync=transition_save(d.sync,.CheckpointFailed)
+    store_editor(mut s,move d)
+    true
+}
+
+test "only a paused edit with confirmed files can autosave" {
+    let d=Draft {body:"message",sync:.Edited(1800)}
+    assert !draft_due(d,1799) && draft_due(d,1800)
+    assert !draft_due(Draft {sync:.Edited(1)},2000)
+    assert !draft_due(Draft {files_unconfirmed:true,..d.clone()},2000)
+    assert !draft_due(Draft {sync:.Review,..d.clone()},2000)
+    assert draft_due(Draft {id:"existing",sync:.Edited(1)},2000)
+}
+
+fn save_label(d:Draft,offline:bool)->str {
+    match d.sync {
+        .Idle => ""
+        .Saved => "Saved to Drafts"
+        .Saving(_) | .Changed(_,_) => "Saving…"
+        .Conflict => "Draft changed elsewhere"
+        .Unsupported => "Simplified formatting"
+        .Review => "Check Drafts before retrying"
+        .Edited(_) => if offline {"Offline"}else{"Unsaved changes"}
+        .Local => "Save failed"
+    }
+}
+
+test "autosave merges the provider identity without overwriting edits or accepting foreign completions" {
+    let d=Draft {session:"s",body:"Latest",sync:.Changed(12,2300)}
+    let result=SaveResult {account:"a",session:"s",token:12,ok:true,id:"draft",message:"message"}
+    assert !accept_save(mut d,"b",result)
+    assert !accept_save(mut d,"a",SaveResult {session:"s2",..result.clone()})
+    assert !accept_save(mut d,"a",SaveResult {token:11,..result.clone()})
+    assert d.id.is_empty() && saving(d.sync)
+    assert accept_save(mut d,"a",result)
+    assert d.id=="draft" && d.messageId=="message"
+    assert d.body=="Latest" && d.sync is .Edited(2300)
+    assert !accept_save(mut d,"a",result)
+}
+
+test "send waits for its own account session and save then resumes once" {
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},writing:true,
+        draft:Draft {session:"s",sync:.Changed(17,500),body:"Newest text"}}
+    s.after_save=wait_to_send("a",s.draft,.Now)
+    let receipt=SaveResult {account:"a",session:"s",token:17,ok:true,id:"id",message:"m"}
+    assert !finish_editor_save(mut s,SaveResult {token:16,..receipt.clone()},true)
+    assert !finish_editor_save(mut s,SaveResult {account:"b",..receipt.clone()},true)
+    assert !finish_editor_save(mut s,SaveResult {session:"old",..receipt.clone()},true)
+    assert s.pending.is_empty() && s.after_save.is_some()
+    assert finish_editor_save(mut s,receipt,true)
+    assert !finish_editor_save(mut s,receipt,true)
+    assert s.pending.len()==1 && s.pending[0] is .Send && s.after_save.is_none()
+    assert s.draft.id=="id" && s.draft.body=="Newest text"
+}
+
+test "a failed or conflicting save, changed text, cancelled send or closed app cannot dispatch" {
+    for case_id in 0..6 {
+        let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},writing:true,
+            draft:Draft {session:"s",sync:.Saving(4),body:"Original"}}
+        s.after_save=wait_to_send("a",s.draft,.Now)
+        if case_id==2 {s.draft.body="Correction"}
+        if case_id==3 {s.after_save=.None}
+        if case_id==4 {s.offline=true}
+        let result=SaveResult {account:"a",session:"s",token:4,ok:case_id!=0,conflict:case_id==1,id:"id",message:"m"}
+        assert finish_editor_save(mut s,result,case_id!=5)
+        assert s.pending.is_empty() && s.after_save.is_none() && s.writing
+    }
+}
+
+test "a scheduled send preserves the original time and reminder across a save" {
+    let s=State {server:Server {account:"a"},mail:Mailbox {owner:"a"},writing:true,
+        draft:Draft {session:"s",sync:.Saving(17)}}
+    s.after_save=wait_to_send("a",s.draft,.Later(71000,.Some(91000)))
+    let receipt=SaveResult {account:"a",session:"s",token:17,ok:true,id:"id",message:"m"}
+    assert finish_editor_save(mut s,receipt,true)
+    assert !finish_editor_save(mut s,receipt,true)
+    assert s.pending.len()==1
+    if s.pending[0] is .SendLater(at,reminder) {
+        assert at==71000 && (reminder ?? 0)==91000
+    }else{assert false}
+}

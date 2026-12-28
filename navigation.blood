@@ -1,0 +1,275 @@
+namespace bloodmail
+
+@derive(Copy)
+enum ListViewport { Live(f32), Restore(f32) }
+
+struct RowLayout {
+    viewport:ListViewport=.Live(0.0)
+    pane_viewport:Option<ListViewport>=.None
+    today:i64=0
+    offsets: Vec<u64> = []
+    total: u64 = 0
+    height:f32=0.0
+    scroll: f32 = 0.0
+    reveal: bool = true
+    field_focused:bool=false
+}
+
+fn row_height(expanded:bool)->u64 {
+    if expanded {64u64}else{40u64}
+}
+
+fn compute_rows(zone:time.TimeZone,mail: Mailbox, visible: Projection, expanded:bool, now:u64) -> RowLayout {
+    let stride=row_height(expanded)+1
+    let today=local_day(zone,now)
+    let result=RowLayout {today,offsets:Vec.with_capacity<u64>(visible.threads.len())}
+    let day=DateGroup.Today
+    for t in visible.threads {
+        let next=date_group(today,local_day(zone,row_time(t,mail)))
+        result.offsets.push(result.total)
+        if result.total==0 || next!=day { result.total+=42 }
+        day=next
+        result.total+=stride
+    }
+    move result
+}
+
+fn first_visible(rows: RowLayout, y:f32) -> u64 {
+    let low=0u64
+    let high=rows.offsets.len()
+    while low<high {
+        let mid=low+(high-low)/2
+        if rows.offsets[mid].to_f32()<=y {low=mid+1} else {high=mid}
+    }
+    if low==0 {0u64}else{low-1}
+}
+
+// Keep enough rows on both sides for scrolling between list rebuilds.
+const LIST_BUFFER:f32=82.0
+
+@derive(Copy)
+struct ListRange { first:u64, end:u64 }
+
+fn list_range(rows:RowLayout,height:f32)->ListRange {
+    ListRange {
+        first:first_visible(rows,rows.scroll-LIST_BUFFER)
+        end:std.num.min(rows.offsets.len(),first_visible(rows,rows.scroll+height+LIST_BUFFER)+1)
+    }
+}
+
+test "list covers fractional scroll in both directions across date headers" {
+    let rows=RowLayout {offsets:[0,83,124,165,248,289,330,371,454,495,536,577,618],total:659}
+    for anchor in [0.0f32,83.0,247.75,354.0,494.0] {
+        rows.scroll=anchor
+        let span=list_range(rows,165.0)
+        for delta in [0.25f32-LIST_BUFFER,0.0,LIST_BUFFER-0.25] {
+            let top=std.num.max(0.0,std.num.min(494.0,anchor+delta))
+            assert rows.offsets[span.first].to_f32()<=top
+            assert span.end==rows.offsets.len() || rows.offsets[span.end].to_f32()>=top+165.0
+        }
+    }
+    assert list_range(RowLayout {},400.0).end==0
+}
+
+fn keep_visible(rows: RowLayout, cursor:u64, view:f32, current:f32) -> f32 {
+    if cursor>=rows.offsets.len() {return 0.0}
+    let top=rows.offsets[cursor].to_f32()
+    let bottom=if cursor+1==rows.offsets.len() {rows.total.to_f32()}else{rows.offsets[cursor+1].to_f32()}
+    if top<current {return top}
+    if bottom>current+view {return std.num.max(0.0,bottom-view)}
+    current
+}
+
+@derive(Copy)
+enum ListJump { First, Last, PageUp, PageDown }
+
+fn list_height(window:f32)->f32 {
+    std.num.max(48.0,window-93.0)
+}
+
+fn jump_target(rows:RowLayout,cursor:u64,kind:ListJump,height:f32)->u64 {
+    if cursor>=rows.offsets.len() {return 0}
+    let last=rows.offsets.len()-1
+    let top=rows.offsets[cursor].to_f32()
+    match kind {
+        .First => 0
+        .Last => last
+        .PageDown => std.num.min(last,std.num.max(cursor+1,first_visible(rows,top+height)))
+        .PageUp => {
+            if cursor==0 || top<=height {return 0}
+            let i=first_visible(rows,top-height)
+            if rows.offsets[i].to_f32()<top-height {std.num.min(cursor-1,i+1)}else{i}
+        }
+    }
+}
+
+test "page navigation follows actual row offsets including date headers" {
+    let rows=RowLayout {offsets:[0,83,124,165,248,289],total:330}
+    assert jump_target(rows,0,.PageDown,125.0)==2
+    assert jump_target(rows,2,.PageDown,125.0)==4
+    assert jump_target(rows,4,.PageUp,125.0)==2
+    assert jump_target(rows,2,.PageUp,125.0)==0
+    assert jump_target(rows,0,.PageDown,48.0)==1
+    assert jump_target(rows,1,.PageUp,48.0)==0
+    assert jump_target(rows,5,.PageDown,125.0)==5
+    assert jump_target(RowLayout {},0,.Last,125.0)==0
+}
+
+fn list_scroll_key()->ui.Id {
+    ui.key("window").child("app").child("main").child("list")
+}
+
+fn track_scroll(mut scene:ui.Scene<Msg>,mut s:State) {
+    // Resize events update the live viewport before the next view draft is built.
+    if s.writing && !s.detached {return}
+    let field=scene.field_route(scene.focused()).is_some()
+    if field!=s.layout.field_focused {
+        s.layout.field_focused=field
+        scene.invalidate()
+    }
+    if s.panel is .Mail && (split_reader(s,scene.slab.v.vw) || (s.combined.pane.is_some() && s.selected.is_none())) {track_pane(mut scene,mut s);return}
+    if s.selected.is_some() {return}
+    let id=list_scroll_key()
+    let scroll=scene.eph.scroll_at(id,scene.now_ns).x
+    let offset=scroll
+    if s.layout.reveal || s.layout.height!=scene.slab.v.vh || s.layout.viewport is .Restore(_) {
+        s.layout.height=scene.slab.v.vh
+        let height=list_height(scene.slab.v.vh)
+        let start=if s.layout.viewport is .Restore(y) {y}else{scroll}
+        let target=std.num.clamp(keep_visible(s.layout,s.cursor,height,start),0.0,std.num.max(0.0,s.layout.total.to_f32()-height))
+        if target!=scroll {
+            let _=scene.eph.scroll_by(id,target-scroll,std.num.max(0.0,s.layout.total.to_f32()-height),scene.now_ns)
+            offset=target
+            scene.invalidate()
+        }
+        s.layout.reveal=false
+    }
+    s.layout.viewport=.Live(offset)
+    if (offset-s.layout.scroll).abs()>=LIST_BUFFER {
+        s.layout.scroll=offset
+        scene.invalidate()
+    }
+}
+
+test "keyboard movement reveals a focused row and handles empty lists" {
+    let rows=RowLayout {offsets:[0,83,124,165,206],total:247}
+    assert first_visible(rows,91.0)==1
+    assert keep_visible(rows,4,100.0,0.0)==147.0
+    assert keep_visible(rows,1,100.0,147.0)==83.0
+    assert keep_visible(RowLayout {},0,100.0,0.0)==0.0
+}
+
+// A mailbox can receive new conversations while an action is in flight.
+// Keep the original identity for undo and prefer the next surviving row on removal.
+struct ListAnchor { current:str="", next:str="", previous:str="", index:u64=0 }
+
+fn list_anchor(s:State) -> ListAnchor {
+    let rows=s.visible.threads
+    if s.cursor>=rows.len() { return ListAnchor {} }
+    let checked=id_set(s.checked)
+    let a=ListAnchor {current:rows[s.cursor].id.clone(),index:s.cursor}
+    for i in s.cursor+1..rows.len() {
+        if !checked.contains(rows[i].id) {a.next=rows[i].id.clone();break}
+    }
+    let i=s.cursor
+    while i>0 {
+        i-=1
+        if !checked.contains(rows[i].id) {a.previous=rows[i].id.clone();break}
+    }
+    move a
+}
+
+fn restore_anchor(mut s:State,a:ListAnchor) {
+    s.layout.reveal=true
+    let rows=s.visible.threads
+    if rows.is_empty() {s.cursor=0;return}
+    for id in [a.current.clone(),a.next.clone(),a.previous.clone()] {
+        if id.is_empty() {continue}
+        for i in 0..rows.len() {
+            if rows[i].id==id {s.cursor=i;return}
+        }
+    }
+    s.cursor=std.num.min(a.index,rows.len()-1)
+}
+
+test "focus follows IDs across insertion, batch removal, undo and empty mail" {
+    let s=State {server:Server {}}
+    let rows=Vec.new<Thread>()
+    for id in ["new","a","b","c","d"] {rows.push(Thread {id:id.clone(),members:[],unread:false,starred:false})}
+    s.visible.threads=rows.clone()
+    s.visible.threads.retain {t=>t.id!="new"}
+    s.cursor=1
+    s.checked=["b","c"]
+    let a=list_anchor(s)
+    s.visible.threads=rows.clone()
+    restore_anchor(mut s,a)
+    assert s.cursor==2
+    s.visible.threads.retain {t=>t.id!="b" && t.id!="c"}
+    restore_anchor(mut s,a)
+    assert s.visible.threads[s.cursor].id=="d"
+    s.visible.threads=rows.clone()
+    restore_anchor(mut s,a)
+    assert s.visible.threads[s.cursor].id=="b"
+    s.visible.threads.clear()
+    restore_anchor(mut s,a)
+    assert s.cursor==0
+}
+
+fn cycle_splits(s:State)->bool {
+    s.splits.len()>1 && s.split<s.splits.len() && s.folder==0 && s.label.is_none() &&
+        s.checked.is_empty() && s.search.is_empty() && !s.layout.field_focused &&
+        !s.writing && s.selected.is_none() && s.panel is .Mail
+}
+
+test "Tab belongs to visible split tabs only while navigating the inbox list" {
+    let s=State {server:Server {},mail:Mailbox {},splits:[Split {id:"all",name:"All"}]}
+    assert !cycle_splits(s)
+    s.splits.push(Split {id:"a",name:"Studio"})
+    assert cycle_splits(s)
+    s.layout.field_focused=true
+    assert !cycle_splits(s)
+    s.layout.field_focused=false
+    s.search="atlas"
+    assert !cycle_splits(s)
+    s.search=""
+    s.checked.push("thread")
+    assert !cycle_splits(s)
+    s.checked.clear()
+    s.writing=true
+    assert !cycle_splits(s)
+    s.writing=false
+    s.folder=3
+    assert !cycle_splits(s)
+    s.folder=0
+    s.label=.Some(0)
+    assert !cycle_splits(s)
+    s.label=.None
+    s.selected=.Some(0)
+    assert !cycle_splits(s)
+}
+
+fn search_field()->ui.Id {
+    ui.key("window").child("app").child("main").child("top").child("search")
+}
+
+fn archive_reader_id(s:State)->str {
+    let .Some(i)=s.selected else {return ""}
+    if i>=s.visible.threads.len() {return ""}
+    s.visible.threads[i].id.clone()
+}
+
+fn archive_successor(s:State)->str {
+    let .Some(i)=s.selected else {return ""}
+    if i+1>=s.visible.threads.len() {return ""}
+    let next=s.visible.threads[i+1]
+    if folded_bundle(next) {return ""}
+    for j in next.members {
+        if s.mail.items[j].roles.contains("draft") {return ""}
+    }
+    next.id.clone()
+}
+
+fn can_archive_reader(s:State,owner:str,id:str)->bool {
+    !owner.is_empty() && s.server.account==owner && s.mail.owner==owner && !id.is_empty() &&
+    s.reader_load is .Idle && archive_reader_id(s)==id
+}

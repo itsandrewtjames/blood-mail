@@ -1,0 +1,75 @@
+namespace bloodmail
+
+const PRINT_NAMES:[str;3]=["Harbor dusk.png","Alpine morning.png","Desert moon.png"]
+
+fn sample_image_menu(s:State,q:str)->Menu {
+    let choices=Vec.new<Choice>()
+    for i in 0..PRINT_NAMES.len() {
+        let name=PRINT_NAMES[i]
+        let attached=for f in s.draft.attachments {if f.id==name {break true}}else{false}
+        if attached {continue}
+        choices.push(Choice {title:name.clone(),hint:"320 × 180",action:.SampleImage(i)})
+    }
+    filtered_menu(.SampleImages,q,move choices)
+}
+
+fn sample_insert_image(mut s:State,index:u64) {
+    if !sample_active(s) || !s.writing || index>=PRINT_NAMES.len() || s.draft.body_cids.len()>=BODY_IMAGE_LIMIT {return}
+    let name=PRINT_NAMES[index]
+    for file in s.draft.attachments {if file.id==name {return}}
+    let data=sample_print(index)
+    if data.is_empty() {s.server.error="Could not create the sample image";return}
+    let cid="print-$index@bloodmail.local"
+    s.draft.attachments.push(DraftFile {id:name.clone(),filename:name.clone(),providerAttachmentId:.Some(name.clone()),
+        contentId:.Some(cid.clone()),disposition:"inline",mimeType:"image/png",size:data.len()})
+    s.draft.body_cids.push(move cid)
+    s.draft.attachment_failed=false
+}
+
+fn sample_remove_file(mut s:State,id:str) {
+    if !sample_active(s) || !s.writing {return}
+    for file in s.draft.attachments {
+        if file.id==id && file.contentId is .Some(cid) {s.draft.body_cids.retain {key=>key!=cid}}
+    }
+    s.draft.attachments.retain {f=>f.id!=id}
+}
+
+fn sample_image_source(id:str,size:u64)->Option<str> {
+    let data=sample_bytes(FilePart {attachmentId:id.clone(),filename:id.clone(),mimeType:"image/png",size})
+    if data.is_empty() {return .None}
+    .Some("data:image/png;base64,${std.enc.base64_str(data,.Standard)}")
+}
+
+// Generate the sample print locally so the offline picker never needs disk or network access.
+fn sample_print(index:u64)->Vec<u8> {
+    let colors=match index {
+        0=>[0xffb185u32,0xfff3b0,0xd36659,0x804468,0x392f59,0x221e41]
+        1=>[0x8ad4e8u32,0xfffbe6,0x559bb7,0x307494,0x154865,0x092e49]
+        _=>[0x39305eu32,0xffe3a2,0xd48060,0xb14952,0x702f51,0x351f41]
+    }
+    let pixels=Vec.with_capacity_u8(320*180*4)
+    for row in 0..180u64 {
+        let y=row.to_i64()
+        for col in 0..320u64 {
+            let x=col.to_i64()
+            let dx=x-(214-66*index.to_i64())
+            let dy=y-58
+            let layer=if dx*dx+dy*dy<1156 {1u64}else{0u64}
+            for j in 0..3u64 {
+                let distance=(x+75*j.to_i64()+index.to_i64()*53)%208-104
+                let height=if index==1 {if distance<0 {-distance}else{distance}}else{distance*distance/108}
+                if y>=58+26*j.to_i64()+height*2/3 {layer=j+2}
+            }
+            if index==0 && y>=118 {
+                layer=if y%7<2 && dx*dx<(184-y)*15 {1}else{3}
+            }
+            if y>164-(x-150)*(x-150)/500 {layer=5}
+            let rgb=colors[layer]
+            pixels.push((rgb>>16).to_u8())
+            pixels.push(((rgb>>8) & 255).to_u8())
+            pixels.push((rgb & 255).to_u8())
+            pixels.push(255)
+        }
+    }
+    image.png_encode(image.Image {w:320,h:180,pixels}) ?? []
+}

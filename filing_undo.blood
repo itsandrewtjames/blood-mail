@@ -1,0 +1,109 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct FilingTarget {key:SyncKey,outcome:str}
+
+@derive(std.Json)
+struct FilingReceipt {status:str,targets:Vec<FilingTarget>}
+
+struct RestoreStep {ids:Vec<str>, change:str}
+struct FilingResult {steps:Vec<RestoreStep> = [], incomplete:bool=false}
+
+// A count cannot identify which messages to restore after a partial write.
+fn confirmed_ids(data:str,account:str,ids:Vec<str>)->Vec<str> {
+    let receipt=std.json.decode<FilingReceipt>(data) ?? return []
+    if receipt.status!="confirmed" || receipt.targets.len()!=ids.len() {return []}
+    let expected=id_set(ids)
+    let seen=Set.new<str>()
+    let applied=Vec.new<str>()
+    for t in receipt.targets {
+        let id=t.key.messageId
+        if t.key.accountId!=account || !expected.contains(id) || seen.contains(id) {return []}
+        seen.insert(id.clone())
+        if t.outcome=="applied" {applied.push(id.clone())}
+    }
+    move applied
+}
+
+fn file_step(mut server:Server,ids:Vec<str>,change:str)->Vec<str> needs {http.Client,std.sys.Random} {
+    if ids.is_empty() {return []}
+    let response=send_change(mut server,ids,change)
+    confirmed_ids(response,server.account,ids)
+}
+
+fn folder_steps(mail:Mailbox,applied:Vec<str>)->Vec<RestoreStep> {
+    let steps=Vec.new<RestoreStep>()
+    let targets=id_set(applied)
+    let lookup=Map.new<str,u64>()
+    for m in mail.items {
+        if !targets.contains(m.id) {continue}
+        let index=lookup.lookup(m.scope) ?? steps.len()
+        if index==steps.len() {
+            lookup.insert(m.scope.clone(),index)
+            steps.push(RestoreStep {ids:[],change:folder_change(m.scope)})
+        }
+        steps[index].ids.push(m.id.clone())
+    }
+    move steps
+}
+
+fn file_messages(mut server:Server,mail:Mailbox,ids:Vec<str>,id:str,outlook:bool)->FilingResult needs {http.Client,std.sys.Random} {
+    let targets=id_set(ids)
+    let missing=Vec.new<str>()
+    let inbox=Vec.new<str>()
+    for m in mail.items {
+        if !targets.contains(m.id) {continue}
+        if outlook {
+            if m.scope.is_empty() {server.error="Refresh to check the original folder";return FilingResult {incomplete:true}}
+            if m.scope!=id {missing.push(m.id.clone())}
+        } else {
+            if !m.labels.contains(id) {missing.push(m.id.clone())}
+            if m.roles.contains("inbox") {inbox.push(m.id.clone())}
+        }
+    }
+    if outlook {
+        let moved=file_step(mut server,missing,folder_change(id))
+        return FilingResult {steps:folder_steps(mail,moved),incomplete:moved.len()!=missing.len()}
+    }
+    let added=file_step(mut server,missing,membership_change("label",id,true))
+    let needed=id_set(missing)
+    let confirmed=id_set(added)
+    inbox.retain {key=> !needed.contains(key) || confirmed.contains(key)}
+    let archived=file_step(mut server,inbox,metadata_change("archive"))
+    let result=FilingResult {incomplete:added.len()!=missing.len() || archived.len()!=inbox.len()}
+    if !archived.is_empty() {result.steps.push(RestoreStep {ids:move archived,change:metadata_change("unarchive")})}
+    if !added.is_empty() {result.steps.push(RestoreStep {ids:move added,change:membership_change("label",id,false)})}
+    move result
+}
+
+fn file_into(mut s:State,id:str) needs {http.Client,std.sys.Random,std.sys.Clock} {
+    let ids=filing_ids(s.mail,target_ids(s))
+    if ids.is_empty() || id.is_empty() {s.notice="Choose a received message and destination";return}
+    s.undo=.None
+    let anchor=list_anchor(s)
+    let outlook=outlook_labels(s)
+    let result=file_messages(mut s.server,s.mail,ids,id,outlook)
+    if result.steps.is_empty() {
+        if result.incomplete && s.server.error.is_empty() {s.server.error="Move unconfirmed. Refresh to check."}
+        else if !result.incomplete {s.notice="Already there"}
+        return
+    }
+    s.panel=.Mail
+    refresh(mut s)
+    restore_anchor(mut s,anchor)
+    s.undo=.Some(Reversal {account:s.server.account.clone(),anchor:move anchor,expires:action_time()+15000,action:.Filing(move result.steps,result.incomplete)})
+}
+
+fn undo_filing(mut s:State,steps:Vec<RestoreStep>,anchor:ListAnchor) needs {http.Client,std.sys.Random} {
+    let complete=for step in steps {
+        let restored=file_step(mut s.server,step.ids,step.change)
+        if restored.len()!=step.ids.len() {
+            // Keep the destination label until the inbox restoration is confirmed.
+            break false
+        }
+    } else {true}
+    refresh(mut s)
+    restore_anchor(mut s,anchor)
+    if complete {s.notice="Move undone"}
+    else {s.server.error="Undo incomplete. Check the destination."}
+}

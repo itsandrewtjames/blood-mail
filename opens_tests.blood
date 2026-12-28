@@ -1,0 +1,39 @@
+namespace bloodmail
+
+test "sent activity distinguishes missing tracking, unopened mail and repeated opens" {
+    let key=ReaderKey {owner:"a",message:"m",thread:"t"}
+    let .Untracked=decode_opens(r#"{"opens":{"other":{}}}"#,key)? else {assert false;return}
+    let .Unopened=decode_opens(r#"{"opens":{"m":{"messageId":"m","threadId":"t","openCount":0,"firstOpenedAt":null,"lastOpenedAt":null}}}"#,key)? else {assert false;return}
+    let .Opened(count,first,last)=decode_opens(r#"{"opens":{"m":{"messageId":"m","threadId":"t","openCount":2,"firstOpenedAt":"2026-01-01T01:01:00.000Z","lastOpenedAt":"2026-01-01T02:01:00.000Z"}}}"#,key)? else {assert false;return}
+    assert count==2 && last-first==3600000
+}
+
+test "sent activity rejects the wrong conversation, missing timestamps and reversed time" {
+    let key=ReaderKey {owner:"a",message:"m",thread:"t"}
+    for data in [
+        r#"{"opens":{"m":{"messageId":"m","threadId":"b","openCount":0,"firstOpenedAt":null,"lastOpenedAt":null}}}"#,
+        r#"{"opens":{"m":{"messageId":"other","threadId":"t","openCount":0,"firstOpenedAt":null,"lastOpenedAt":null}}}"#,
+        r#"{"opens":{"m":{"messageId":"m","threadId":"t","openCount":3,"firstOpenedAt":null,"lastOpenedAt":null}}}"#,
+        r#"{"opens":{"m":{"messageId":"m","threadId":"t","openCount":2,"firstOpenedAt":"2026-01-01T02:01:00Z","lastOpenedAt":"2026-01-01T01:01:00Z"}}}"#
+    ] {assert decode_opens(data,key)? is .Failed}
+}
+
+test "reopening activity ignores the original lookup even for the same sent message" {
+    let s=State {server:Server {account:"a"},selected:.Some(0)}
+    s.mail=split_fixture()
+    s.mail.owner="a"
+    s.visible.threads=[Thread {members:[1,0],id:"thread1",unread:false,starred:false}]
+    assert open_key(s,0).is_none()
+    s.mail.items[1].roles=["sent"]
+    show_opens(mut s,1)
+    let .Opens(p)=s.panel.clone() else {assert false;return}
+    show_opens(mut s,1)
+    let .Opens(q)=s.panel.clone() else {assert false;return}
+    s.panel=.Opens(OpenPanel {ticket:q.ticket.clone(),phase:.Waiting})
+    assert !accept_opens(mut s,p.ticket,.Unopened)
+    s.server.account="b"
+    assert !accept_opens(mut s,q.ticket,.Unopened)
+    s.server.account="a"
+    assert accept_opens(mut s,q.ticket,.Unopened)
+    assert !accept_opens(mut s,q.ticket,.Untracked)
+}

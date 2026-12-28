@@ -1,0 +1,159 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct LabelColor { backgroundColor:Option<str> = .None }
+
+struct LabelEditor { original:Option<Label>, name:str, swatch:Option<u64> = .None }
+
+enum TagAction { New, Edit(u64), Name(str), Color(u64), Save, Select(u64) }
+
+const GOOGLE_COLORS:[str;8]=["#e66550","#ffbc6b","#fcda83","#44b984","#68dfa9","#6d9eeb","#b694e8","#f7a7c0"]
+const GRAPH_COLORS:[str;8]=["#E74C3C","#E67E22","#F1C40F","#2ECC71","#1ABC9C","#3498DB","#9B59B6","#E84393"]
+
+fn outlook_labels(s:State)->bool {
+    !s.accounts.is_empty() && s.accounts[0].account.provider=="microsoft"
+}
+
+fn label_rgb(hex:str,fallback:u32)->u32 {
+    if hex.len()!=7 || !hex.starts_with("#") {return fallback}
+    let rgb=0u32
+    for i in 1..7 {
+        let b=hex.byte(i)
+        let value=if b>=48 && b<=57 {b-48}else if b>=65 && b<=70 {b-55}else if b>=97 && b<=102 {b-87}else{return fallback}
+        rgb=rgb*16+value.to_u32()
+    }
+    rgb
+}
+
+fn tag_color(item:Label,fallback:u32)->u32 {
+    let .Some(c)=item.color else {return fallback}
+    label_rgb(c.backgroundColor ?? "",fallback)
+}
+
+fn label_input(move text:str)->Msg {.Tag(.Name(move text))}
+
+fn read_labels(mut server:Server)->Option<Vec<Label>> needs {http.Client} {
+    let raw=request(mut server,"/api/labels","GET","")
+    let result=std.json.decode<LabelList>(raw) ?? return .None
+    result.labels.retain {l=> fold(l.r#type ?? "")!="system"}
+    .Some(move result.labels)
+}
+
+fn tag_action(mut s:State,move action:TagAction) needs {http.Client} {
+    if s.offline && !sample_active(s) {s.notice="Reconnect to change labels";return}
+    match move action {
+        .Select(index) => {if index<s.labels.len() {s.panel=.Labels(index)}}
+        .New => s.panel=.LabelForm(LabelEditor {original:.None,name:""})
+        .Edit(index) => {
+            if index>=s.labels.len() {return}
+            let l=s.labels[index]
+            s.panel=.LabelForm(LabelEditor {original:.Some(l.clone()),name:l.name.clone()})
+        }
+        .Name(name) => {
+            let .LabelForm(editor)=s.panel else {return}
+            let draft=editor.clone()
+            draft.name=move name
+            s.panel=.LabelForm(move draft)
+        }
+        .Color(i) => {
+            let .LabelForm(editor)=s.panel else {return}
+            if i>=GOOGLE_COLORS.len() {return}
+            let draft=editor.clone()
+            draft.swatch=.Some(i)
+            s.panel=.LabelForm(move draft)
+        }
+        .Save => {
+            let .LabelForm(editor)=s.panel else {return}
+            let draft=editor.clone()
+            save_tag(mut s,draft)
+        }
+    }
+}
+
+fn save_tag(mut s:State,editor:LabelEditor) needs {http.Client} {
+    let name=editor.name.trim()
+    if name.is_empty() || name.len()>255 {s.notice="Use a name of 1–255 bytes";return}
+    let id=if editor.original is .Some(l) {l.id.clone()}else{""}
+    for l in s.labels {
+        if fold(l.name)==fold(name) && l.id!=id {s.notice="That name is already in use";return}
+    }
+    if sample_active(s) {sample_tag(mut s,editor,name);return}
+    let key=""
+    if editor.original is .Some(l) {
+        let fields=""
+        if name!=l.name && !outlook_labels(s) {fields.push(",\"name\":${std.json.encode(name)}")}
+        if editor.swatch is .Some(i) {
+            let hex=if outlook_labels(s) {GRAPH_COLORS[i]}else{GOOGLE_COLORS[i]}
+            fields.push(",\"color\":{\"backgroundColor\":\"$hex\",\"textColor\":\"#000000\"}")
+        }
+        if fields.is_empty() {s.notice="No changes to save";return}
+        let body="{\"kind\":\"label\",\"id\":${std.json.encode(l.id)}$fields}"
+        let data=request(mut s.server,"/api/labels","PATCH",body)
+        if !(std.json.Cursor.new(data).bool_or("success",false) ?? false) {s.server.error="Could not confirm label edit";return}
+        key=l.id.clone()
+    } else {
+        let data=request(mut s.server,"/api/labels/create","POST","{\"name\":${std.json.encode(name)}}")
+        let label=std.json.Cursor.new(data).field("label") ?? {s.server.error="Could not confirm label creation";return}
+        key=label.str_or("id","") ?? ""
+        if key.is_empty() {s.server.error="Refresh to check label creation";return}
+    }
+    // Reload only the label list. Keep the selected conversations for Apply.
+    s.panel=.Mail
+    let .Some(labels)=read_labels(mut s.server) else {s.server.error="Saved. Refresh to reload labels";return}
+    let active=if s.label is .Some(i) {s.labels[i].id.clone()}else{""}
+    s.labels=move labels
+    s.label=.None
+    let cursor:Option<u64>=.None
+    for i in 0..s.labels.len() {
+        if s.labels[i].id==active {s.label=.Some(i)}
+        if s.labels[i].id==key {cursor=.Some(i)}
+    }
+    let .Some(at)=cursor else {s.server.error="Refresh to check saved label";return}
+    s.panel=.Labels(at)
+    s.notice=if editor.original.is_none() {"Created"}else{"Changes saved"}
+}
+
+fn tag_form(s:State,editor:LabelEditor,c:Palette,mut v:ui.View<Msg>) {
+    let ms=outlook_labels(s)
+    let noun=if ms {"category"}else{"label"}
+    let editing=editor.original.is_some()
+    let title=if editing {"Edit $noun"}else{"New $noun"}
+    let muted=font(mut v,c.secondary,14.0,false)
+    v.text("title",title,font(mut v,c.text,22.0,true))
+    if editing && ms {
+        v.text("name",editor.name,font(mut v,c.text,17.0,true))
+        v.text("hint","Outlook supports changing the color only.",muted)
+    } else {
+        let field=ui.FieldSpec {h:.Fixed(42.0),style:v.style(ui.Style {bg:.Some(color(c.card)),color:.Some(color(c.text)),radius:8.0,border:.Some(color(c.border)),border_w:1.0,font:ui.Font.sized(16.0,0u8),pad:ui.Insets.xy(12.0,5.0)})}
+        v.field("tag-name","Name",editor.name,field,label_input)
+    }
+    if editing {
+        v.text("color","Color",muted)
+        v.row("colors",ui.Box {gap:10.0}) {mut v =>
+            for i in 0..GOOGLE_COLORS.len() {
+                let hex=if ms {GRAPH_COLORS[i]}else{GOOGLE_COLORS[i]}
+                let rgb=label_rgb(hex,c.bullet)
+                v.row("color$i",ui.Box {w:.Fixed(32.0),h:.Fixed(32.0),align:.Center,justify:.Center,style:surface(mut v,rgb,16.0)}) {mut v =>
+                    v.on_click(.Tag(.Color(i)))
+                    let current=if editor.original is .Some(item) {tag_color(item,c.bullet)}else{c.bullet}
+                    if editor.swatch==.Some(i) || editor.swatch.is_none() && current==rgb {symbol(mut v,"check","checkmark",0x161820)}
+                }
+            }
+        }
+    }
+    v.row("buttons",ui.Box {gap:12.0}) {mut v =>
+        chip(mut v,c,"save",if editing {"Save   ⌘ ↵"}else{"Create   ⌘ ↵"},.Tag(.Save))
+        chip(mut v,c,"cancel","Cancel",.Back)
+    }
+    if !s.notice.is_empty() {v.text("feedback",s.notice,muted)}
+}
+
+// Mix equal parts label color and white to keep dark text legible in both themes.
+fn badge_color(item:Label)->u32 {
+    let rgb=tag_color(item,0x1000000)
+    if rgb>0xffffff {return 0xd2e3fc}
+    let red=rgb/65536
+    let green=rgb/256%256
+    let blue=rgb%256
+    (128+red/2)*65536+(128+green/2)*256+128+blue/2
+}

@@ -1,0 +1,27 @@
+namespace bloodmail
+
+test "linking hands signed state to the configured backend only" {
+    let origin="http://localhost:3210"
+    let auth="http://localhost:4550/auth?client_id=test&state=abc-_123.def&scope=email"
+    assert (linking_handoff(origin,.Google,auth) ?? "")=="http://localhost:3210/api/oauth/linking/browser-start?provider=google&state=abc-_123.def"
+    assert (linking_handoff(origin,.Microsoft,auth) ?? "").contains("provider=microsoft&state=abc-_123.def")
+    assert linking_handoff("https://example.org",.Google,auth).is_none()
+    assert linking_handoff(origin,.Google,"http://localhost:2/?state=a&state=b").is_none()
+    assert linking_handoff(origin,.Google,"http://localhost:2/?state=a%26x").is_none()
+    assert linking_handoff(origin,.Google,"http://localhost:2/?other=abc").is_none()
+}
+
+test "targeted reconnect uses the roster provider and cannot degrade into an unbound account link" {
+    let roster=std.json.decode<Accounts>(r#"{"emailAccounts":[{"id":"g","email":"g@example.org","account":{"provider":"google","disconnectedAt":null}},{"id":"m&x","email":"m@example.org","account":{"provider":"microsoft","disconnectedAt":"2026-01-01"}},{"id":"u","email":"u@example.org","account":{"provider":"unknown"}}]}"#)?
+    let accounts=roster.emailAccounts
+    let .Some((_,google))=linking_request(accounts,.Reconnect("g")) else {assert false;return}
+    let .Some((_,outlook))=linking_request(accounts,.Reconnect("m&x")) else {assert false;return}
+    assert google=="/api/google/linking/auth-url?emailAccountId=g"
+    assert outlook=="/api/outlook/linking/auth-url?emailAccountId=m%26x"
+    assert linking_request(accounts,.Reconnect("missing")).is_none()
+    assert linking_request(accounts,.Reconnect("u")).is_none()
+    assert linking_request(accounts,.Reconnect("")).is_none()
+    let s=State {server:Server {account:"g"},accounts:accounts.clone(),offline:true}
+    assert account_menu(s,"m@").choices[0].hint=="Disconnected"
+    assert command_menu(s,"reconnect m@").choices.len()==1
+}

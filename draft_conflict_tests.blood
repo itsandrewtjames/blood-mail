@@ -1,0 +1,68 @@
+namespace bloodmail
+
+test "stale editor cannot replace a provider draft and its copy uses a new identity" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed} {
+        let server=action_server()
+        let d=Draft {id:"d",messageId:"m",session:"s",body:"Local",revision:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",replyId:.Some("parent"),threadId:.Some("thread")}
+        d.attachments.push(DraftFile {id:"stable",providerAttachmentId:.Some("transient"),filename:"invoice.txt",size:8})
+        http.ClientStubCtrl.on_post("/api/user/drafts",412,"{}")
+        assert !save_draft(mut server,mut d)
+        assert d.sync is .Conflict && d.body=="Local" && http.ClientStubCtrl.request_count()==1
+        let .Json(body)=http.ClientStubCtrl.requests()[0].body else {assert false;return}
+        assert std.json.Cursor.new(body).field("expectedRevision")?.as_str()?==d.revision
+        let ids=std.json.Cursor.new(body).field("expectedAttachmentIds")?
+        let .Some(file)=ids.next_elem()? else {assert false;return}
+        assert file.as_str()?=="stable" && ids.next_elem()?.is_none()
+        assert transition_save(d.sync,.Edit(1)) is .Conflict
+        assert transition_save(d.sync,.Restart(1)) is .Conflict
+        fork_draft(mut d)
+        assert d.id.is_empty() && d.session.is_empty() && d.messageId.is_empty() && d.body=="Local"
+        assert d.replyId==.Some("parent") && draft_due(d,10)
+    }
+}
+
+test "unsupported provider HTML stays protected through edits restart and delivery until copied" {
+    provide {http.Client.Stub(.empty()),std.sys.Random.Fixed,std.sys.Clock.Fixed} {
+        let server=action_server()
+        let d=Draft {id:"original",session:"existing",messageId:"m",revision:"rev",to:"studio@example.com",body:"Price",attachments:[DraftFile {id:"x",filename:"x.txt",size:4}]}
+        restore_identity(mut d,IdentityBook {},"","<table><tr><td colspan='2'>Price</td></tr></table>")
+        for event in [DraftEvent.Edit(12),DraftEvent.CheckpointFailed,DraftEvent.Restart(27),DraftEvent.Start(1),DraftEvent.Complete(1,true)] {
+            d.sync=transition_save(d.sync,event)
+            assert d.sync is .Unsupported && !draft_due(d,9000)
+        }
+        let restored=std.json.decode<Draft>(std.json.encode(d))?
+        assert !save_draft(mut server,mut restored)
+        assert prepare_send(mut server,mut restored,5000).status=="failed"
+        assert http.ClientStubCtrl.request_count()==0
+        fork_draft(mut restored)
+        assert restored.messageId.is_empty() && restored.id.is_empty() && restored.revision.is_empty() && restored.session.is_empty()
+        assert restored.attachments.is_empty() && restored.body=="Price" && draft_due(restored,9000)
+    }
+}
+
+test "copying a protected draft leaves files behind and warns before delivery after restart" {
+    let file=DraftFile {id:"f",filename:"proof.png",size:10}
+    let draft=Draft {to:"editor@example.org",body:"Please review",sync:.Conflict,id:"draft",messageId:"original",
+        attachments:[file.clone()],body_cids:["proof"],cached_images:[CachedDraftImage {owner:"a",message:"original",file,source:"image"}]}
+    fork_draft(mut draft)
+    assert draft.cached_images.is_empty() && draft.attachments.is_empty() && draft.body_cids.is_empty()
+    let restored=std.json.Cursor.new(std.json.encode(draft)).decode<Draft>() ?? Draft {}
+    let s=State {server:Server {},draft:move restored,writing:true}
+    assert review_delivery(mut s,.Now)
+    assert review_delivery(mut s,.Later(100,.None))
+    let .SendReview(warning)=s.panel else {assert false;return}
+    assert warning.failed && !warning.missing
+}
+
+test "copying a draft never asks a provider to forward the original files" {
+    let d=Draft {sync:.Conflict,forward:.Some(ForwardSource {owner:"a",message:"original",thread:"thread",files:[]})}
+    fork_draft(mut d)
+    assert d.forward.is_none() && !draft_content(d,false).contains("forwardedMessageId")
+    assert d.attachment_failed
+    let unknown=Draft {sync:.Unsupported,files_unconfirmed:true}
+    fork_draft(mut unknown)
+    assert unknown.attachment_failed && !unknown.files_unconfirmed
+    let plain=Draft {sync:.Unsupported}
+    fork_draft(mut plain)
+    assert !plain.attachment_failed
+}

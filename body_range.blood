@@ -1,0 +1,114 @@
+namespace bloodmail
+
+test "a reverse body selection formats and replaces complete graphemes across paragraph boundaries" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"aé\n\n二b"}}
+    load_editor(mut s)
+    select_body(mut s,8,1)
+    assert s.active_line==0 && s.lines[0].selected()=="é" && s.lines[2].selected()=="二"
+    set_format(mut s,BOLD)
+    assert styled_html(s.draft)=="a<strong>é<br><br>二</strong>b"
+    edit_field(mut s,0,ui.FieldChange {operation:.Paste,selection:s.lines[0].selection,text:"four\r\nfive"})
+    assert s.draft.body=="afour\nfiveb" && s.lines.len()==2
+    assert s.active_line==1 && s.lines[1].selection.caret==4
+    assert styled_html(s.draft)=="a<strong>four<br>five</strong>b"
+}
+
+test "selection replacement rejects stale writes and preserves following paragraphs" {
+    let s=State {server:Server {},writing:true,draft:Draft {body:"first\nsecond\nthird",lists:[1,1,2]}}
+    load_editor(mut s)
+    select_body(mut s,2,8)
+    edit_field(mut s,1,ui.FieldChange {operation:.Type,selection:s.lines[1].selection,text:"x",basis:.Some(500)})
+    assert s.draft.body=="first\nsecond\nthird" && s.body_range.is_some()
+    edit_field(mut s,1,ui.FieldChange {operation:.Backspace,selection:s.lines[1].selection})
+    assert s.draft.body=="ficond\nthird" && s.lines[0].selection.caret==2
+    assert s.draft.lists.len()==2 && s.draft.lists[1]==2 && s.body_range.is_none()
+}
+
+fn clear_body_range(mut s:State) {
+    if s.body_range.is_none() {return}
+    for line in mut s.lines {
+        let p=line.selection.caret
+        line.select(p,p)
+    }
+    s.body_range=.None
+}
+
+fn select_body(mut s:State,anchor:u64,caret:u64) {
+    if s.draft.table.is_some() || !s.writing || s.lines.is_empty() {return}
+    if anchor>s.draft.body.len() || caret>s.draft.body.len() {return}
+    s.history.group=.None
+    clear_body_range(mut s)
+    let pos=0u64
+    let first=0u64
+    let last=0u64
+    for n in 0..s.lines.len() {
+        let end=pos+s.lines[n].value.len()
+        if anchor>=pos && anchor<=end {first=n}
+        if caret>=pos && caret<=end {last=n}
+        let a=std.num.max(pos,std.num.min(anchor,end))-pos
+        let b=std.num.max(pos,std.num.min(caret,end))-pos
+        s.lines[n].select(a,b)
+        pos=end+1
+    }
+    s.active_line=last
+    s.typing_style=.None
+    s.requested_focus=.Some(last)
+    if first!=last {s.body_range=.Some(ui.FieldSelection {anchor,caret})}
+}
+
+// A paragraph field cannot represent a selected newline. Apply the edit in
+// body coordinates, preserving both unselected ends and the outer list items.
+fn replace_body_range(mut s:State,range:ui.FieldSelection,text:str) {
+    let a=range.start()
+    let b=range.end()
+    if a>=b || b>s.draft.body.len() {return}
+    let start=0u64
+    let end=0u64
+    let pos=0u64
+    for n in 0..s.lines.len() {
+        if pos<=a {start=n}
+        if pos<=b {end=n}
+        pos+=s.lines[n].value.len()+1
+    }
+    let inserted=text.replace("\r\n","\n").replace("\r","\n")
+    let style=common_style(s.draft.formats,a,b)
+    let body=s.draft.body[0..a].clone()
+    body.push(inserted)
+    body.push(s.draft.body[b..s.draft.body.len()])
+    replace_styles(mut s.draft,a,b,inserted.len(),style)
+    s.draft.body=move body
+    let caret=a+inserted.len()
+    complete_urls(mut s.draft,a,caret,true)
+    let next=start
+    for k in 0..inserted.len() {if inserted.byte(k)==10 {next+=1}}
+    if start<s.draft.lists.len() {
+        let kind=continuation(s.draft.lists[start])
+        for _ in start..end {
+            if start+1<s.draft.lists.len() {let _=s.draft.lists.remove(start+1) ?? return}
+        }
+        let child=list_kind(s.draft,start+1)
+        let limit=if kind!=0 && list_item(kind)==list_item(child) {list_depth(kind)+1}else{0u64}
+        if list_depth(child)>limit {lift_children(mut s.draft,start+1,list_depth(child)-limit)}
+        for _ in start..next {s.draft.lists.insert(start+1,kind) ?? return}
+    }
+    rebuild_lines(mut s)
+    let offset=caret-line_start(s.lines,next)
+    s.lines[next].select(offset,offset)
+    s.active_line=next
+    s.requested_focus=.Some(next)
+}
+
+fn adjacent_column(line:ui.TextField,other:ui.TextField)->u64 {
+    let i=0u64
+    let j=0u64
+    while i<line.selection.caret && j<other.value.len() {
+        i=line.value.next_grapheme(i)
+        j=other.value.next_grapheme(j)
+    }
+    j
+}
+
+fn extend_key(s:State,mut v:ui.View<Msg>,i:u64,pos:u64,up:bool,target:u64) {
+    let anchor=if s.body_range is .Some(range) {range.anchor}else{pos+s.lines[i].selection.anchor}
+    v.on_key(if up {.Up}else{.Down},ui.Mods {shift:true},.BodyRange(anchor,target))
+}

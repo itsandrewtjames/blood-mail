@@ -1,0 +1,136 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Invitation {
+    version:str,title:str,organizer:str,start:str,end:Option<str>,allDay:bool,recurring:bool,
+    response:Option<str>,calendarSynced:bool,location:Option<str>,conferenceUrl:Option<str>
+}
+enum MeetingRequest { Read, Respond(str,str) }
+enum MeetingState { Queued(MeetingRequest), Waiting(bool), Ready(Invitation), Review(Invitation,str), Done(str,bool), Failed, Unknown }
+struct MeetingPanel {key:ReaderKey,phase:MeetingState}
+enum MeetingAction { Open(u64), Choose(str), Confirm, Cancel }
+
+fn meeting_action(mut s:State,action:MeetingAction) {
+    if s.offline {s.notice="Reconnect to check this invitation";return}
+    if action is .Open(n) {
+        let .Some(key)=reader_key(s,n) else {return}
+        s.focus=n
+        s.panel=.Meeting(MeetingPanel {key:move key,phase:.Queued(.Read)})
+        return
+    }
+    let .Meeting(p)=s.panel else {return}
+    if reader_key(s,s.focus)!=.Some(p.key.clone()) {return}
+    let phase:MeetingState=match action {
+        .Choose(value)=>{
+            let .Ready(invite)=p.phase else {return}
+            if value!="accepted" && value!="tentative" && value!="declined" {return}
+            .Review(invite.clone(),value.clone())
+        }
+        .Confirm=>{
+            let .Review(invite,value)=p.phase else {return}
+            .Queued(.Respond(invite.version.clone(),value.clone()))
+        }
+        .Cancel=>{
+            let .Review(invite,_)=p.phase else {return}
+            .Ready(invite.clone())
+        }
+        _=>return
+    }
+    s.panel=.Meeting(MeetingPanel {key:p.key.clone(),phase:move phase})
+}
+
+fn start_meeting(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Meeting(panel)=s.panel else {return false}
+    let .Queued(op)=panel.phase else {return false}
+    if s.offline || reader_key(s,s.focus)!=.Some(panel.key.clone()) {return false}
+    if requests.try_send(.Meeting(s.server.clone(),panel.key.clone(),op.clone())) is .Ok(_) {
+        s.panel=.Meeting(MeetingPanel {key:panel.key.clone(),phase:.Waiting(op is .Respond(_,_))})
+        return true
+    }
+    false
+}
+
+fn fetch_meeting(mut server:Server,key:ReaderKey,op:MeetingRequest)->MeetingState needs {http.Client} {
+    if server.account!=key.owner {return .Failed}
+    server.error=""
+    let path="/api/messages/calendar-invitation"
+    if op is .Respond(version,response) {
+        let body="{\"messageId\":${std.json.encode(key.message)},\"response\":${std.json.encode(response)},\"expectedVersion\":${std.json.encode(version)}}"
+        let result=request(mut server,path,"POST",body)
+        let page=std.json.Cursor.new(result)
+        if (page.str_or("response","") ?? "")!=response {return .Unknown}
+        let synced=page.field("calendarSynced") ?? return .Unknown
+        return .Done(response.clone(),synced.decode<bool>() ?? return .Unknown)
+    }
+    let result=request(mut server,"$path?messageId=${url_part(key.message)}","GET","")
+    let json=std.json.Cursor.new(result).field("invitation") ?? return .Failed
+    let invite=json.decode<Invitation>() ?? return .Failed
+    if invite.version.len()!=64 || invite.organizer.is_empty() {return .Failed}
+    .Ready(move invite)
+}
+
+fn accept_meeting(mut s:State,key:ReaderKey,move phase:MeetingState)->bool {
+    let .Meeting(panel)=s.panel else {return false}
+    let .Waiting(write)=panel.phase else {return false}
+    if panel.key!=key || reader_key(s,s.focus)!=.Some(key.clone()) || s.offline {return false}
+    if write!=(phase is .Done(_,_) || phase is .Unknown) {return false}
+    s.panel=.Meeting(MeetingPanel {key:key.clone(),phase:move phase})
+    true
+}
+
+fn meeting_days(start:str,end:Option<str>)->str {
+    let .Some(until)=end else {return start.clone()}
+    // DATE values have no time zone and the end date is exclusive.
+    let stamp=std.time.parse_rfc3339("${until}T00:00:00Z") ?? return start.clone()
+    if stamp.ns<86400000000000 {return start.clone()}
+    let last=mail_date(time.TimeZone.fixed(0,"UTC"),stamp.ns.to_u64()/1000000-86400000,"%Y-%m-%d")
+    if last<=start {return start.clone()}
+    "$start  –  $last"
+}
+
+fn meeting_status(response:Option<str>)->str {
+    match response {
+        .Some("accepted")=>"Your response · Yes"
+        .Some("tentative")=>"Your response · Maybe"
+        .Some("declined")=>"Your response · No"
+        _=>"Are you going?"
+    }
+}
+
+fn draw_meeting(s:State,p:MeetingPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let normal=font(mut v,colors.text,15.0,false)
+    let muted=font(mut v,colors.secondary,14.0,false)
+    v.text("type","Calendar invitation",font(mut v,colors.accent,14.0,true))
+    match p.phase {
+        .Ready(invite) | .Review(invite,_)=>{
+            v.text_box("title",short(invite.title,180),.Fill,.Hug,font(mut v,colors.text,23.0,true))
+            let when=if invite.allDay {meeting_days(invite.start,invite.end)}else{local_timestamp(s.zone,invite.start)}
+            if invite.end is .Some(end) && !invite.allDay {when.push("  –  ${local_timestamp(s.zone,end)}")}
+            if invite.allDay {when.push("  ·  All day")}else if invite.start.ends_with("Z") {when.push("  ·  Local time")}
+            if invite.recurring {when.push("  ·  Recurring")}
+            v.text_box("when",when,.Fill,.Hug,normal)
+            v.text_box("organizer","Organizer   ${invite.organizer}",.Fill,.Hug,normal)
+            if invite.location is .Some(place) {v.text_box("place",short(place,320),.Fill,.Hug,muted)}
+            if p.phase is .Review(_,value) {
+                let action=if invite.calendarSynced {"Update the connected calendar"}else{"Email an RSVP to ${invite.organizer}"}
+                v.text_box("review","$action with your response “$value”?",.Fill,.Hug,normal)
+                v.row("buttons",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"cancel","Cancel",.Meeting(.Cancel))
+                    chip(mut v,colors,"confirm","Confirm response   ⌘ ↵",.Meeting(.Confirm))
+                }
+            } else {
+                if invite.conferenceUrl is .Some(url) && !web_link(url).is_empty() {chip(mut v,colors,"join","Review meeting link",.ReviewLink(url.clone()))}
+                v.text("status",meeting_status(invite.response),muted)
+                v.row("buttons",ui.Box {gap:12.0}) {mut v =>
+                    chip(mut v,colors,"yes","Yes   Y",.Meeting(.Choose("accepted")))
+                    chip(mut v,colors,"maybe","Maybe   M",.Meeting(.Choose("tentative")))
+                    chip(mut v,colors,"no","No   N",.Meeting(.Choose("declined")))
+                }
+            }
+        }
+        .Done(value,synced)=>v.text("done",if synced {"Calendar updated · $value"}else{"RSVP emailed · $value"},normal)
+        .Failed=>v.text("error","Could not load a supported invitation for this account.",normal)
+        .Unknown=>v.text_box("unknown","Response unconfirmed. Check Sent and your calendar before trying again.",.Fill,.Hug,normal)
+        _=>v.text("loading","Contacting Inbox Zero…",muted)
+    }
+}

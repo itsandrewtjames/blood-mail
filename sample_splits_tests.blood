@@ -1,0 +1,87 @@
+namespace bloodmail
+
+test "demo split changes retain the active split by identity, never by position" {
+    provide {http.Client.Stub(.empty())} {
+        let s=sample_state()
+        s.writing=false
+        s.mail.items=split_fixture().items.clone()
+        s.splits=[Split {id:"all",name:"All"},Split {id:"unread",name:"Unread",filters:[SplitFilter {kind:"UNREAD"}]},Split {id:"other-inbox",name:"Other"}]
+        manage_splits(mut s,.New)
+        manage_splits(mut s,.Name("Priority"))
+        manage_splits(mut s,.Add("STARRED"))
+        manage_splits(mut s,.Save)
+        assert s.splits.len()==4 && s.splits[2].name=="Priority" && s.splits[3].id=="other-inbox"
+        s.split=2
+        let id=s.splits[2].id.clone()
+        manage_splits(mut s,.Move(2,1))
+        assert s.split==1 && s.splits[1].id==id && !s.visible.threads.is_empty()
+        manage_splits(mut s,.Visibility(1))
+        assert s.splits[1].hideFromAll
+        manage_splits(mut s,.Edit(1))
+        manage_splits(mut s,.Name("Other"))
+        manage_splits(mut s,.Add("UNREAD"))
+        manage_splits(mut s,.Match)
+        manage_splits(mut s,.Save)
+        assert s.splits[1].name=="Other (custom)" && !s.splits[1].matchAll && s.splits[1].filters.len()==2
+        manage_splits(mut s,.Review(1))
+        manage_splits(mut s,.Delete)
+        assert s.split==0 && s.splits.len()==3 && s.splits[1].id=="unread"
+        manage_splits(mut s,.Library)
+        let .Splits(.Library(presets))=s.panel else {assert false;return}
+        let preset=presets[0].presetId.clone()
+        manage_splits(mut s,.Install(preset))
+        assert s.splits[2].name=="Starred" && s.splits[2].filters[0].kind=="STARRED"
+        manage_splits(mut s,.Senders)
+        manage_splits(mut s,.Bundles)
+        assert s.mail.grouping.groupBySender && s.mail.grouping.bundleInbox
+        s.server.account="other"
+        manage_splits(mut s,.Senders)
+        assert s.mail.grouping.groupBySender && s.server.error=="Reconnect to save inbox splits"
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "connected split changes require a server response and honor the returned order" {
+    let s=State {server:action_server(),mail:delta_fixture(),split:1,splits:[
+        Split {id:"all",name:"All"},
+        Split {id:"unread",name:"Unread",filters:[SplitFilter {kind:"UNREAD"}]},
+        Split {id:"other-inbox",name:"Other"}
+    ]}
+    let path="/api/mail/v1/accounts/a/splits"
+    provide {http.Client.Stub(.empty())} {
+        manage_splits(mut s,.New)
+        manage_splits(mut s,.Name("Priority"))
+        manage_splits(mut s,.Add("STARRED"))
+        http.ClientStubCtrl.on_post(path,400,"{}")
+        manage_splits(mut s,.Save)
+        assert !s.server.error.is_empty() && s.splits.len()==3 && s.panel is .Splits(.Editor(_,_))
+        assert http.ClientStubCtrl.request_count()==1
+    }
+    provide {http.Client.Stub(.empty())} {
+        s.server.error=""
+        http.ClientStubCtrl.on_post(path,200,r#"{"splits":[{"id":"all","name":"All"},{"id":"server-id","name":"Priority","filters":[{"kind":"STARRED"}]},{"id":"unread","name":"Unread","filters":[{"kind":"UNREAD"}]}]}"#)
+        manage_splits(mut s,.Save)
+        assert s.server.error.is_empty() && s.panel is .Splits(.List)
+        assert s.split==2 && s.splits.len()==4 && s.splits[1].id=="server-id" && s.splits[3].id=="other-inbox"
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "default inbox preference follows its stable id and resets on deletion" {
+    provide {http.Client.Stub(.empty())} {
+        let s=sample_state()
+        s.writing=false
+        s.mail.items=split_fixture().items.clone()
+        s.splits=[Split {id:"all",name:"All"},Split {id:"unread",name:"Unread",filters:[SplitFilter {kind:"UNREAD"}]},Split {id:"star",name:"Starred",filters:[SplitFilter {kind:"STARRED"}]},Split {id:"other-inbox",name:"Other"}]
+        manage_splits(mut s,.Startup(1))
+        assert preferred_split(s.splits)==1 && s.split==0
+        manage_splits(mut s,.Startup(3))
+        assert preferred_split(s.splits)==1
+        manage_splits(mut s,.Move(1,2))
+        assert preferred_split(s.splits)==2 && s.splits[2].id=="unread"
+        manage_splits(mut s,.Review(2))
+        manage_splits(mut s,.Delete)
+        assert preferred_split(s.splits)==0
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

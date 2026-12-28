@@ -1,0 +1,81 @@
+namespace bloodmail
+
+struct MailAlert {owner:str,id:str,thread:str,key:str,time:u64,index:u64}
+
+fn alert_eligible(m:Message)->bool {
+    !m.removed && !m.read && matches_place(m,"inbox") && !m.roles.contains("draft") && !m.roles.contains("sent")
+}
+
+// One privacy-preserving alert per batch, pointing at the newest arrival.
+fn incoming_alert(s:State,phase:PollPhase,reply:PollResult,since:u64,now:u64)->Option<MailAlert> {
+    if !s.pane.alerts || !(phase is .Reading) || !poll_current(s,phase,reply) || !reply.error.is_empty() {return .None}
+    let .Some(mail)=reply.mail else {return .None}
+    if mail.owner!=s.mail.owner {return .None}
+    let cutoff=if now>300000 && now-300000>since {now-300000}else{since}
+    let fresh=Set.new<str>()
+    for m in s.mail.items {
+        if m.time>cutoff {fresh.insert(m.id.clone())}
+    }
+    let latest=cutoff
+    let result:Option<MailAlert> = .None
+    for i in 0..mail.items.len() {
+        let m=mail.items[i]
+        if m.time<=latest || m.time>now || now-m.time>=300000 || !alert_eligible(m) {continue}
+        if m.id.is_empty() || m.thread.is_empty() || fresh.contains(m.id) {continue}
+        latest=m.time
+        let key=std.enc.hex_32(std.crypto.sha256("${mail.owner.len()}:${mail.owner}${m.id}"))
+        result=.Some(MailAlert {owner:mail.owner.clone(),id:m.id.clone(),thread:m.thread.clone(),key,time:m.time,index:i})
+    }
+    move result
+}
+
+fn current_alert(s:State,alert:MailAlert)->bool {
+    if !s.pane.alerts || s.mail.owner!=alert.owner || s.server.account!=alert.owner {return false}
+    if s.panel is .Cleanup(_) || s.panel is .Locked || s.panel is .SignedOut || s.panel is .Setup(_) || s.panel is .Welcome || s.panel is .Authorizing(_) {return false}
+    if alert.index<s.mail.items.len() && s.mail.items[alert.index].id==alert.id {
+        let m=s.mail.items[alert.index]
+        return m.thread==alert.thread && alert_eligible(m)
+    }
+    for m in s.mail.items {
+        if m.id==alert.id {return m.thread==alert.thread && alert_eligible(m)}
+    }
+    false
+}
+
+fn clear_alert(mut active:Option<MailAlert>)->bool needs {ui.desktop.Host} {
+    let .Some(alert)=active else {return true}
+    let dismissed=(try ui.desktop.dismiss_notification(alert.key)) is .Ok(_)
+    active=.None
+    dismissed
+}
+
+fn post_alert(mut active:Option<MailAlert>,move alert:MailAlert)->bool needs {ui.desktop.Host} {
+    if !clear_alert(mut active) {return false}
+    let note=ui.desktop.Notification {title:"Blood Mail",body:"New mail in your inbox",identifier:.Some(alert.key.clone())}
+    if (try ui.desktop.notify(note)) is .Err(_) {return false}
+    active=.Some(move alert)
+    true
+}
+
+fn check_alert(mut active:Option<MailAlert>,mut s:State,now:u64)->bool needs {ui.desktop.Host} {
+    let .Some(alert)=active else {return false}
+    if now<alert.time || now-alert.time>=300000 || !current_alert(s,alert) {
+        let _=clear_alert(mut active)
+        return false
+    }
+    let .Some(key)=ui.desktop.poll_notification_click() ?? .None else {return false}
+    if key!=alert.key {return false}
+    let thread=alert.thread.clone()
+    let _=clear_alert(mut active)
+    if !poll_list(s) || !s.pending.is_empty() {return false}
+    let previous=destination(s)
+    show_folder(mut s,5)
+    for i in 0..s.visible.threads.len() {
+        if s.visible.threads[i].id==thread {
+            open_thread(mut s,i,true)
+            remember_page(mut s,move previous)
+            return true
+        }
+    }
+    false
+}

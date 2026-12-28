@@ -1,0 +1,298 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SplitPreset { presetId:str, name:str, description:str, added:bool, createsSystemType:Option<str> = .None }
+@derive(std.Json)
+struct Presets { presets:Vec<SplitPreset> }
+@derive(std.Json)
+struct SavedSplits { defaultSplitId:Option<str> = .None, groupBySender:Option<bool> = .None, bundleInbox:Option<bool> = .None, splits:Vec<Split> }
+@derive(std.Json)
+struct SplitOrder { ids:Vec<str> }
+@derive(std.Json)
+struct SplitVisibility { kind:str="visibility",hideFromAll:bool }
+@derive(std.Json)
+struct InstallPreset { presetId:str }
+
+enum SplitScreen { List, Editor(Split,u64), Confirm(Split), Library(Vec<SplitPreset>) }
+enum SplitAction {
+    List, New, Senders, Bundles, Startup(u64), Bundle(u64), Visibility(u64), Edit(u64), Move(u64,u64), Review(u64), Delete, Library, Install(str),
+    Name(str), Match, Add(str), Pick(u64), Drop(u64), Value(str), Save
+}
+
+fn stored_tab(tab:Split)->bool { tab.id!="other-inbox" && tab.id!="all" }
+
+fn manage_splits(mut s:State, action:SplitAction) needs {http.Client} {
+    let base="/api/mail/v1/accounts/${s.server.account}/splits"
+    match action {
+        .List => s.panel=.Splits(.List)
+        .New => s.panel=.Splits(.Editor(Split {id:"",name:""},0))
+        .Edit(i) => {
+            if i<s.splits.len() && !s.splits[i].filters.is_empty() {
+                let tab=s.splits[i].clone()
+                if tab.originalName is .Some(name) {tab.name=name.clone()}
+                s.panel=.Splits(.Editor(move tab,0))
+            }
+        }
+        .Review(i) => {
+            if i<s.splits.len() && !s.splits[i].filters.is_empty() {s.panel=.Splits(.Confirm(s.splits[i].clone()))}
+        }
+        .Delete => {
+            let .Splits(.Confirm(tab))=s.panel else {return}
+            let path="$base/${url_part(tab.id)}"
+            save_splits(mut s,action,path,"DELETE","")
+        }
+        .Senders | .Bundles => {
+            let flag=if action is .Senders {"groupBySender"}else{"bundleInbox"}
+            let current=if action is .Senders {s.mail.grouping.groupBySender}else{s.mail.grouping.bundleInbox}
+            let from_list=s.panel is .Splits(.List)
+            save_splits(mut s,action,base,"PATCH","{\"$flag\":${!current}}")
+            if !from_list && s.server.error.is_empty() {s.panel=.Mail}
+        }
+        .Startup(i) => {
+            if i>=s.splits.len() || s.splits[i].id=="other-inbox" {return}
+            let id=s.splits[i].id.clone()
+            save_splits(mut s,action,base,"PATCH","{\"defaultSplitId\":${std.json.encode(id)}}")
+        }
+        .Bundle(i) => {
+            if i>=s.splits.len() || !bundle_filter(s.splits[i],false) {return}
+            let path="$base/${url_part(s.splits[i].id)}"
+            let body="{\"kind\":\"bundle\",\"bundleInInbox\":${!s.splits[i].bundleInInbox}}"
+            save_splits(mut s,action,path,"PATCH",body)
+        }
+        .Visibility(i) => {
+            if i>=s.splits.len() || s.splits[i].filters.is_empty() || !has_other_tab(s.splits) {return}
+            let path="$base/${url_part(s.splits[i].id)}"
+            let body=std.json.encode(SplitVisibility {hideFromAll:!s.splits[i].hideFromAll})
+            save_splits(mut s,action,path,"PATCH",body)
+        }
+        .Move(i,j) => {
+            if i>=s.splits.len() || j>=s.splits.len() || !stored_tab(s.splits[i]) || !stored_tab(s.splits[j]) {return}
+            let order=SplitOrder {ids:[s.splits[std.num.max(i,j)].id.clone(),s.splits[std.num.min(i,j)].id.clone()]}
+            save_splits(mut s,action,"$base/reorder","POST",std.json.encode(order))
+        }
+        .Library => {
+            if sample_active(s) {s.panel=.Splits(.Library(sample_presets(s.splits)));return}
+            if s.offline {s.server.error="Reconnect to browse presets";return}
+            let data=request(mut s.server,"$base/presets","GET","")
+            if !s.server.error.is_empty() {return}
+            let library=std.json.decode<Presets>(data) catch {std.json.Bad {..}=>{s.server.error="Unable to read presets";return}}
+            s.panel=.Splits(.Library(library.presets.clone()))
+        }
+        .Install(id) => save_splits(mut s,action,base,"POST",std.json.encode(InstallPreset {presetId:id.clone()}))
+        .Save => {
+            let .Splits(.Editor(tab,_))=s.panel else {return}
+            if tab.name.trim().is_empty() || tab.filters.is_empty() {s.server.error="Enter a name and add a condition";return}
+            for f in tab.filters {
+                if f.kind!="UNREAD" && f.kind!="STARRED" && (f.value ?? "").trim().is_empty() {
+                    s.server.error="Fill in each condition before saving"
+                    return
+                }
+            }
+            let path=if tab.id.is_empty() {base.clone()}else{"$base/${url_part(tab.id)}"}
+            let method=if tab.id.is_empty() {"POST"}else{"PATCH"}
+            let body=std.json.encode(tab)
+            save_splits(mut s,action,path,method,body)
+        }
+        _ => {
+            let .Splits(.Editor(source,current))=s.panel else {return}
+            let tab=source.clone()
+            let index=current
+            match action {
+                .Name(text) => tab.name=text.clone()
+                .Match => tab.matchAll=!tab.matchAll
+                .Add(kind) => {
+                    index=tab.filters.len()
+                    if index>=25 {s.server.error="Up to 25 conditions per split";return}
+                    tab.filters.push(SplitFilter {kind:kind.clone()})
+                }
+                .Pick(i) => {if i<tab.filters.len() {index=i}}
+                .Drop(i) => {let _=tab.filters.remove(i) ?? return;index=0}
+                .Value(text) => {if index<tab.filters.len() {tab.filters[index].value=.Some(text.clone())}}
+                _ => return
+            }
+            s.panel=.Splits(.Editor(move tab,index))
+        }
+    }
+}
+
+fn save_splits(mut s:State,action:SplitAction,path:str,method:str,body:str) needs {http.Client} {
+    if sample_active(s) {
+        s.server.error=""
+        let saved=sample_split_change(mut s,action) ?? return
+        apply_split_settings(mut s,saved)
+        return
+    }
+    if s.offline {s.server.error="Reconnect to save inbox splits";return}
+    let data=request(mut s.server,path,method,body)
+    if !s.server.error.is_empty() {
+        if s.server.error.starts_with("HTTP 400") {s.server.error="Check the name and conditions. For multiple senders or recipients, use Match any."}
+        return
+    }
+    let saved=std.json.decode<SavedSplits>(data) catch {std.json.Bad {..}=>{s.server.error="Refresh to check your changes";return}}
+    if action is .Startup(i) {
+        let expected=s.splits[i].id.clone()
+        let found=for tab in saved.splits {if tab.id==expected {break true}}else{false}
+        if saved.defaultSplitId!=.Some(expected.clone()) || !found {
+            s.server.error="Refresh to check the default tab"
+            return
+        }
+    }
+    apply_split_settings(mut s,saved)
+}
+
+fn apply_split_settings(mut s:State,saved:SavedSplits) {
+    if saved.groupBySender is .Some(enabled) {s.mail.grouping.groupBySender=enabled}
+    if saved.bundleInbox is .Some(enabled) {s.mail.grouping.bundleInbox=enabled}
+    s.expanded_groups.clear()
+    let active=if s.split<s.splits.len() {s.splits[s.split].id.clone()}else{""}
+    let preferred=saved.defaultSplitId.clone()
+    let google=has_other_tab(s.splits)
+    for tab in s.splits {
+        if preferred.is_none() && tab.preferred {preferred=.Some(tab.id.clone())}
+    }
+    s.splits=split_tabs(SplitSettings {splits:saved.splits.clone(),defaultSplitId:move preferred},google)
+    s.split=preferred_split(s.splits)
+    for i in 0..s.splits.len() {if s.splits[i].id==active {s.split=i}}
+    filter_mail(mut s)
+    s.panel=.Splits(.List)
+    s.notice="Inbox splits saved"
+}
+
+fn split_name_edit(move text:str)->Msg {.Splits(.Name(move text))}
+fn split_value_edit(move text:str)->Msg {.Splits(.Value(move text))}
+
+const CONDITION_KINDS:[str;7]=["FROM","TO","UNREAD","STARRED","LABEL","CATEGORY","OLDER_THAN"]
+const CONDITION_NAMES:[str;7]=["From","To","Unread","Starred","Label","Category","Older than"]
+
+fn condition_title(f:SplitFilter,labels:Vec<Label>)->str {
+    let name=f.kind.clone()
+    for i in 0..CONDITION_KINDS.len() {if CONDITION_KINDS[i]==f.kind {name=CONDITION_NAMES[i].clone()}}
+    if f.value is .Some(value) {
+        if f.kind=="LABEL" {for label in labels {if label.id==value {return "$name · ${label.name}"}}}
+        return "$name · $value"
+    }
+    move name
+}
+
+fn split_settings(s:State,screen:SplitScreen,c:Palette,mut v:ui.View<Msg>) {
+    let title=font(mut v,c.text,24.0,true)
+    let main=font(mut v,c.text,15.0,true)
+    let sub=font(mut v,c.secondary,13.0,false)
+    let accent=font(mut v,c.accent,14.0,true)
+    let field=ui.FieldSpec {h:.Fixed(42.0),style:v.style(ui.Style {bg:.Some(color(c.card)),color:.Some(color(c.text)),radius:8.0,border:.Some(color(c.border)),border_w:1.0,font:ui.Font.sized(16.0,0u8),pad:ui.Insets.xy(12.0,5.0)})}
+    match screen {
+        .List => {
+            v.row("heading",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+                v.text_box("title","Inbox splits",.Fill,.Hug,title)
+                chip(mut v,c,"sender",if s.mail.grouping.groupBySender {"Senders  •  On"}else{"Senders  •  Off"},.Splits(.Senders))
+                chip(mut v,c,"bundles",if s.mail.grouping.bundleInbox {"Bundles  •  On"}else{"Bundles  •  Off"},.Splits(.Bundles))
+                chip(mut v,c,"library","Browse presets",.Splits(.Library))
+                chip(mut v,c,"new","+  New split    N",.Splits(.New))
+            }
+            v.text("subtitle","Organize your inbox into tabs. Use the number keys to switch between them.",sub)
+            let visibility=has_other_tab(s.splits)
+            let startup=preferred_split(s.splits)
+            for i in 0..s.splits.len() {
+                let tab=s.splits[i]
+                v.row("split$i",ui.Box {w:.Fill,align:.Center,gap:10.0,h:.Fixed(56.0)}) {mut v =>
+                    v.text_box("number","${i+1}",.Fixed(24.0),.Hug,sub)
+                    v.col("about",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                        v.text_box("name",tab.name,.Fill,.Fixed(20.0),if s.split==i {accent}else{main})
+                        let terms=Vec.new<str>()
+                        for f in tab.filters {terms.push(condition_title(f,s.labels))}
+                        let detail=if tab.id=="other-inbox" {"Mail outside your other splits"}else if terms.is_empty() {"All inbox conversations"}else{std.text.join(terms,if tab.matchAll {"  and  "}else{"  or  "})}
+                        v.text_box("summary",detail,.Fill,.Fixed(18.0),sub)
+                    }
+                    if startup==i {v.text("startup","Default",accent)}
+                    else if tab.id!="other-inbox" {chip(mut v,c,"startup","Set default",.Splits(.Startup(i)))}
+                    if stored_tab(tab) {
+                        if s.mail.grouping.bundleInbox && !tab.hideFromAll && bundle_filter(tab,false) {
+                            chip(mut v,c,"bundle",if tab.bundleInInbox {"Unbundle"}else{"Bundle"},.Splits(.Bundle(i)))
+                        }
+                        if visibility && !tab.filters.is_empty() {
+                            chip(mut v,c,"visibility",if tab.hideFromAll {"Show in All"}else{"Hide from All"},.Splits(.Visibility(i)))
+                        }
+                        if i>0 && stored_tab(s.splits[i-1]) {chip(mut v,c,"up","↑",.Splits(.Move(i,i-1)))}
+                        if i+1<s.splits.len() && stored_tab(s.splits[i+1]) {chip(mut v,c,"down","↓",.Splits(.Move(i,i+1)))}
+                        if !tab.filters.is_empty() {
+                            chip(mut v,c,"edit","Edit",.Splits(.Edit(i)))
+                            chip(mut v,c,"remove","Delete",.Splits(.Review(i)))
+                        }
+                    }
+                }
+                v.rect("rule$i",ui.Box {w:.Fill,h:.Fixed(1.0),style:surface(mut v,c.divider,0.0)})
+            }
+        }
+        .Confirm(tab) => {
+            v.text("title","Delete ${tab.name}?",title)
+            v.text("detail","This removes the split from your account. All messages are kept.",sub)
+            v.row("choices",ui.Box {gap:10.0}) {mut v =>
+                chip(mut v,c,"cancel","Cancel",.Splits(.List))
+                chip(mut v,c,"delete","Delete split",.Splits(.Delete))
+            }
+        }
+        .Library(presets) => {
+            v.text("title","Split presets",title)
+            chip(mut v,c,"cancel","Back to splits",.Splits(.List))
+            for i in 0..presets.len() {
+                let p=presets[i]
+                v.row("preset$i",ui.Box {w:.Fill,align:.Center,gap:12.0}) {mut v =>
+                    v.col("detail",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                        v.text("name",p.name,main)
+                        v.text_box("description",p.description,.Fill,.Hug,sub)
+                        if p.createsSystemType.is_some() && !p.added {v.text("rule","Also creates a labeling rule in Inbox Zero.",sub)}
+                    }
+                    if p.added {v.text("added","Added",accent)}
+                    else {chip(mut v,c,"add","Add split",.Splits(.Install(p.presetId.clone())))}
+                }
+            }
+        }
+        .Editor(tab,index) => {
+            v.text("title",if tab.id.is_empty() {"New inbox split"}else{"Edit inbox split"},title)
+            v.field("name","Split name",tab.name,field,split_name_edit)
+            v.row("logic",ui.Box {gap:12.0,align:.Center}) {mut v =>
+                v.text("label","Show conversations matching",main)
+                chip(mut v,c,"mode",if tab.matchAll {"Match all"}else{"Match any"},.Splits(.Match))
+            }
+            for i in 0..tab.filters.len() {
+                let f=tab.filters[i]
+                v.row("item$i",ui.Box {w:.Fill,gap:10.0,align:.Center}) {mut v =>
+                    if index==i {v.text("mark","●",accent)}
+                    chip(mut v,c,"pick",condition_title(f,s.labels),.Splits(.Pick(i)))
+                    chip(mut v,c,"drop","Remove",.Splits(.Drop(i)))
+                }
+                if i==index && f.kind!="STARRED" && f.kind!="UNREAD" {
+                    if f.kind=="OLDER_THAN" {
+                        v.row("ages",ui.Box {gap:8.0}) {mut v =>
+                            for age in ["3d","1w","1m"] {chip(mut v,c,age,age,.Splits(.Value(age.clone())))}
+                        }
+                    } else if f.kind=="LABEL" {
+                        v.scroll("labels",ui.Box {w:.Fill,h:.Fixed(132.0),gap:6.0}) {mut v =>
+                            for l in s.labels {chip(mut v,c,l.id,l.name,.Splits(.Value(l.id.clone())))}
+                        }
+                    } else {
+                        let hint=if f.kind=="CATEGORY" {"Category name or inbox section"}else{"Email address or @domain.com"}
+                        v.field("target$i",hint,f.value ?? "",field,split_value_edit)
+                    }
+                }
+            }
+            v.text("more","Add a condition",sub)
+            v.row("conditions",ui.Box {gap:6.0}) {mut v =>
+                for i in 0..CONDITION_KINDS.len() {
+                    chip(mut v,c,"kind$i",CONDITION_NAMES[i],.Splits(.Add(CONDITION_KINDS[i].clone())))
+                }
+            }
+            v.row("actions",ui.Box {gap:12.0}) {mut v =>
+                chip(mut v,c,"save","Save split    ⌘ ↵",.Splits(.Save))
+                chip(mut v,c,"cancel","Cancel",.Splits(.List))
+            }
+        }
+    }
+    if !s.server.error.is_empty() {v.text_box("error",s.server.error,.Fill,.Hug,main)}
+
+}
+
+fn has_other_tab(tabs:Vec<Split>)->bool {
+    for tab in tabs {if tab.id=="other-inbox" {return true}}
+    false
+}

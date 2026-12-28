@@ -1,0 +1,470 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Draft {
+    forward:Option<ForwardSource> = .None,
+    cached_images:Vec<CachedDraftImage> = [],
+    body_cids:Vec<str> = [],lists:Vec<u64> = [],
+    table:Option<DraftTable> = .None,
+    links:Vec<DraftLink> = [],
+    formats:Vec<FormatRun> = [],
+    sender_request:Option<SenderRequest> = .None,
+    sender:str="",signature_id:str="",signature_html:str="",footer_html:str="",
+    sync:DraftSync = .Idle, revision:str="",
+    to: str = "", cc: str = "", bcc: str = "", subject: str = "", body: str = "",
+    session: str = "", id: str = "", messageId: str = "",
+    replyPreview:str="", replyId: Option<str> = .None, threadId: Option<str> = .None,
+    attachment_failed:bool=false, upload:Option<UploadRecord> = .None, attachments: Vec<DraftFile> = [], files_unconfirmed:bool=false
+}
+
+@derive(std.Json)
+struct PendingSend {
+    archive:Option<LocalEdit> = .None,
+    account: str = "", id: str = "", operation: str = "", receipt: Option<str> = .None,
+    status: str = "", due: u64 = 0
+}
+
+@derive(Copy)
+enum ScheduleChange { CancelSend, CancelReminder, RetrySend }
+
+struct Scheduled {
+    id: str, subject: str, to: str, sendAt: str, status: str, remindAt:str="", reminderStatus:str="", sentAt:str=""
+}
+
+fn action_id() -> str needs { std.sys.Random } {
+    let id = std.Uuid.v4() ?? return ""
+    id.text()
+}
+
+fn action_time() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+fn url_part(value: str) -> str {
+    let result = ""
+    std.enc.push_percent(mut result, value, .Component)
+    move result
+}
+
+fn action_failed(mut server: Server, message: str) -> bool {
+    if server.error.is_empty() { server.error = message.clone() }
+    false
+}
+
+fn session_json(account: str) -> str {
+    "{\"accountId\":${std.json.encode(account)},\"generation\":\"desktop\"}"
+}
+
+fn prepared(account: str, id: str, intent: str) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(intent))
+    let key = "{\"accountId\":${std.json.encode(account)},\"operationId\":${std.json.encode(id)}}"
+    "{\"key\":$key,\"session\":${session_json(account)},\"authority\":\"backend\",\"intent\":$intent,\"payloadHash\":\"$hash\"}"
+}
+
+fn operation_request(mut server: Server, id: str, verb: str, fields: str) -> str needs { http.Client } {
+    if id.is_empty() || server.account.is_empty() {
+        server.error = "Missing mailbox or operation identifier"
+        return ""
+    }
+    server.seq += 1
+    let path = "/api/mail/v1/accounts/${url_part(server.account)}/operations/${url_part(id)}"
+    let body = "{\"protocolVersion\":1,\"requestId\":\"bm-${server.seq}\",\"session\":${session_json(server.account)}$fields}"
+    request(mut server, path, verb, body)
+}
+
+fn submit(mut server: Server, id: str, operation: str) -> str needs { http.Client, std.sys.Random } {
+    let attempt = action_id()
+    if attempt.is_empty() {
+        server.error = "Could not start a new operation"
+        return ""
+    }
+    operation_request(mut server, id, "PUT", ",\"operation\":$operation,\"attemptId\":\"$attempt\"")
+}
+
+fn mutate_mail(mut server: Server, ids: Vec<str>, action: str) -> bool needs { http.Client, std.sys.Random } {
+    server.error = ""
+    let change=metadata_change(action)
+    if change.is_empty() {return action_failed(mut server,"Unknown mail action")}
+    change_messages(mut server,ids,change)
+}
+
+fn metadata_change(action:str) -> str {
+    match action {
+        "archive" => r#"{"kind":"archive"}"#
+        "unarchive" => r#"{"kind":"unarchive"}"#
+        "trash" => r#"{"kind":"trash"}"#
+        "restore_from_trash" => r#"{"kind":"restore_from_trash"}"#
+        "spam" => r#"{"kind":"set_spam","spam":true}"#
+        "not_spam" => r#"{"kind":"set_spam","spam":false}"#
+        "read" => r#"{"kind":"set_read","read":true}"#
+        "unread" => r#"{"kind":"set_read","read":false}"#
+        "star" => r#"{"kind":"set_starred","starred":true}"#
+        "unstar" => r#"{"kind":"set_starred","starred":false}"#
+        "discard_draft" => r#"{"kind":"discard_draft"}"#
+        _ => ""
+    }
+}
+
+fn snooze_mail(mut server: Server, ids: Vec<str>, until: u64) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } {
+    server.error = ""
+    if until <= action_time() { return action_failed(mut server,"Choose a future snooze time") }
+    change_messages(mut server,ids,"{\"kind\":\"snooze\",\"untilMs\":$until}")
+}
+
+fn folder_change(folder:str)->str {
+    "{\"kind\":\"move\",\"folderId\":${std.json.encode(folder)}}"
+}
+
+fn membership_change(membership:str,label:str,present:bool)->str {
+    "{\"kind\":\"set_membership\",\"membership\":\"$membership\",\"id\":${std.json.encode(label)},\"present\":$present}"
+}
+
+fn label_mail(mut server: Server, ids: Vec<str>, membership: str, label: str, present: bool) -> bool needs { http.Client, std.sys.Random } {
+    server.error = ""
+    if label.is_empty() || (membership != "label" && membership != "category") {
+        return action_failed(mut server,"Choose a label or category")
+    }
+    change_messages(mut server,ids,membership_change(membership,label,present))
+}
+
+fn metadata_intent(account: str, ids: Vec<str>, change: str) -> str {
+    if ids.is_empty() || ids.len() > 10000 { return "" }
+    let targets = Vec.new<str>()
+    let seen = Set.new<str>()
+    for id in ids {
+        if id.is_empty() || seen.contains(id) { return "" }
+        seen.insert(id.clone())
+        targets.push("{\"accountId\":${std.json.encode(account)},\"messageId\":${std.json.encode(id)}}")
+    }
+    "{\"kind\":\"metadata\",\"targets\":[${std.text.join(targets,",")}],\"change\":$change}"
+}
+
+fn applied(data: str, count: u64) -> bool {
+    let response = std.json.Cursor.new(data)
+    let status = response.str_or("status","") ?? ""
+    if status != "confirmed" { return false }
+    let targets = response.field("targets") ?? return false
+    let n: u64 = 0
+    loop {
+        let .Some(target) = targets.next_elem() ?? return false else { break }
+        let outcome = target.str_or("outcome","") ?? ""
+        if outcome != "applied" { return false }
+        n += 1
+    }
+    n == count
+}
+
+fn send_change(mut server:Server,ids:Vec<str>,change:str)->str needs {http.Client,std.sys.Random} {
+    server.error=""
+    let intent=metadata_intent(server.account,ids,change)
+    if intent.is_empty() {server.error="Invalid message selection or action";return ""}
+    let id=action_id()
+    if id.is_empty() {server.error="Could not start a new operation";return ""}
+    let operation=prepared(server.account,id,intent)
+    submit(mut server,id,operation)
+}
+
+fn change_messages(mut server: Server, ids: Vec<str>, change: str) -> bool needs { http.Client, std.sys.Random } {
+    let data=send_change(mut server,ids,change)
+    if !applied(data, ids.len()) { return action_failed(mut server,"Some messages were not updated. Refresh to check.") }
+    true
+}
+
+fn message_html(plain: str) -> str {
+    plain.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\r\n","\n").replace("\n","<br>")
+}
+
+fn draft_content(d: Draft, scheduled: bool) -> str {
+    let html = signed_html(d)
+    let reply = ""
+    if d.replyId is .Some(mid) {
+        if d.threadId is .Some(tid) {
+            reply = ",\"replyToEmail\":{\"messageId\":${std.json.encode(mid)},\"threadId\":${std.json.encode(tid)}}"
+        }
+    }
+    if d.forward is .Some(source) && d.id.is_empty() && !scheduled {
+        reply=",\"replyToEmail\":{\"forwardedMessageId\":${std.json.encode(source.message)},\"threadId\":${std.json.encode(source.thread)}}"
+    }
+    let ref = if scheduled { ",\"providerDraftId\":${std.json.encode(d.id)}" } else { "" }
+    let sender=if d.sender.is_empty() {""}else{"\"from\":${std.json.encode(d.sender)},"}
+    "{${sender}\"to\":${std.json.encode(d.to)},\"cc\":${std.json.encode(d.cc)},\"bcc\":${std.json.encode(d.bcc)},\"subject\":${std.json.encode(d.subject)},\"messageHtml\":${std.json.encode(html)}$reply$ref}"
+}
+
+// Gmail rewrites MIME part IDs when the message changes.
+fn refresh_after_save(d:Draft)->bool {
+    if d.forward.is_some() {return true}
+    for file in d.attachments {if file.disposition=="inline" {return true}}
+    false
+}
+
+fn save_draft(mut server: Server, mut d: Draft) -> bool needs { http.Client, std.sys.Random } {
+    if d.sync is .Unsupported {return action_failed(mut server,"Save a copy to keep the original formatting intact")}
+    server.error = ""
+    if d.sender_request.is_some() {return action_failed(mut server,"Waiting for sender settings")}
+    if d.files_unconfirmed || d.upload.is_some() {return action_failed(mut server,"Refresh attachments first")}
+    for cid in d.body_cids {if signature_file(d.attachments,"cid:$cid").is_none() {return action_failed(mut server,"Check the inline image before saving")}}
+    if d.forward is .Some(source) && (source.owner!=server.account || source.message.is_empty() || source.thread.is_empty() || d.replyId.is_some()) {
+        return action_failed(mut server,"Check the original message before forwarding")
+    }
+    if d.replyId.is_some() != d.threadId.is_some() { return action_failed(mut server,"Missing reply reference") }
+    if d.session.is_empty() { d.session = action_id() }
+    if d.session.is_empty() { return action_failed(mut server,"Unable to create a draft session") }
+    if !d.id.is_empty() && d.revision.is_empty() {
+        d.sync=.Conflict
+        return false
+    }
+    let revision=if d.id.is_empty() {"null"}else{std.json.encode(d.revision)}
+    let ref = if d.id.is_empty() { "" } else {
+        let ids=Vec.new<str>()
+        for file in d.attachments {ids.push(file.id.clone())}
+        ",\"draftId\":${std.json.encode(d.id)},\"expectedAttachmentIds\":${std.json.encode(ids)}"
+    }
+    let body = "{\"expectedRevision\":$revision,\"composeSessionId\":${std.json.encode(d.session)},\"content\":${draft_content(d,false)}$ref}"
+    let data = request(mut server,"/api/user/drafts","POST",body)
+    if server.error.starts_with("HTTP 412 ") || server.error.starts_with("HTTP 409 ") {
+        d.sync=.Conflict
+        server.error=""
+        return false
+    }
+    let reply = std.json.Cursor.new(data)
+    let sent = reply.bool_or("sessionSent",false) ?? false
+    if sent { return action_failed(mut server,"This draft was already sent") }
+    let id = reply.str_or("draftId","") ?? ""
+    if id.is_empty() { return action_failed(mut server,"Unable to save draft") }
+    d.id = move id
+    d.messageId = reply.str_or("messageId","") ?? ""
+    d.revision=reply.str_or("revision","") ?? ""
+    if d.revision.is_empty() {
+        d.sync=.Review
+        return action_failed(mut server,"Unable to confirm draft version")
+    }
+    if refresh_after_save(d) {
+        d.files_unconfirmed=true
+        if !refresh_files(mut server,mut d) {return false}
+    }
+    d.sync=.Saved
+    true
+}
+
+fn get_draft(mut server: Server, messageId: str,book:IdentityBook) -> Draft needs { http.Client } {
+    server.error = ""
+    let data = request(mut server,"/api/user/drafts?messageId=${url_part(messageId)}","GET","")
+    let p = std.json.Cursor.new(data)
+    let id = p.str_or("draftId","") ?? ""
+    if id.is_empty() {
+        let _ = action_failed(mut server,"Unable to open draft")
+        return Draft {}
+    }
+    let text = p.str_or("text","") ?? ""
+    if text.is_empty() { text = blocks_text(html_blocks(p.str_or("html","") ?? "")) }
+    let revision=p.str_or("revision","") ?? ""
+    let draft=Draft { revision:move revision,id: move id, messageId: messageId.clone(), to: p.str_or("to","") ?? "",
+        cc: p.str_or("cc","") ?? "", bcc: p.str_or("bcc","") ?? "", subject: p.str_or("subject","") ?? "",
+        body: move text }
+    // The message route returns transient MIME part IDs. Editing needs stable draft attachment IDs.
+    if (p.get_field("attachments") ?? .None) is .Some(entries) {
+        let list=entries
+        if (list.next_elem() ?? .None).is_some() {
+            draft.files_unconfirmed=true
+            let _=refresh_files(mut server,mut draft)
+        }
+    }
+    restore_identity(mut draft,book,p.str_or("from","") ?? "",p.str_or("html","") ?? "")
+    move draft
+}
+
+fn send_status(mut server: Server, mut pending: PendingSend, data: str) -> str {
+    let p = std.json.Cursor.new(data)
+    let status = p.str_or("status","") ?? ""
+    pending.status = match status {
+        "accepted" => "accepted"
+        "confirmed" => "confirmed"
+        "cancelled" => "cancelled"
+        "not_dispatched" => "failed"
+        "rejected" => "failed"
+        _ => "uncertain"
+    }
+    let receipt = p.str_or("receiptId","") ?? ""
+    if !receipt.is_empty() { pending.receipt = .Some(move receipt) }
+    if pending.status == "failed" {
+        let _ = action_failed(mut server, "Send rejected. Your draft is still available.")
+    }
+    if pending.status == "uncertain" {
+        let _ = action_failed(mut server, "Delivery is unconfirmed. Check Sent before retrying.")
+    }
+    pending.status.clone()
+}
+
+fn send_intent(d:Draft,now:u64,hold:u64)->Option<SendIntent> {
+    let compose = Compose {
+        to: d.to.clone(), cc: d.cc.clone(), bcc: d.bcc.clone(), subject: d.subject.clone(),
+        sender:d.sender.clone(),html: signed_html(d), message: d.replyId.clone(), conversation: d.threadId.clone(),
+        draft: d.id.clone(), session: d.session.clone(), now, hold
+    }
+    freeze(compose)
+}
+
+fn prepare_send(mut server: Server, mut d: Draft, hold: u64) -> PendingSend needs { http.Client, std.sys.Random, std.sys.Clock } {
+    server.error = ""
+    if recipients(d.to).is_empty() || hold > 60000 {
+        server.error = "Add a recipient and choose an undo delay under one minute"
+        return PendingSend { status: "failed" }
+    }
+    if !save_draft(mut server, mut d) { return PendingSend { status: "failed" } }
+    let .Some(intent) = send_intent(d,action_time(),hold) else {
+        server.error = "Check draft and recipient details"
+        return PendingSend { status: "failed" }
+    }
+    let id = action_id()
+    let operation = prepared(server.account, id, std.json.encode(intent))
+    if id.is_empty() {server.error="No operation ID available";return PendingSend {status:"failed"}}
+    PendingSend { account: server.account.clone(), id: move id, operation: move operation, due: intent.sendAtMs, status:"prepared" }
+}
+
+fn dispatch_send(mut server:Server, mut pending:PendingSend) needs {http.Client, std.sys.Random} {
+    if pending.status!="prepared" || pending.account!=server.account {return}
+    let data=submit(mut server,pending.id,pending.operation)
+    let _=send_status(mut server,mut pending,data)
+}
+
+fn inspection_due(pending:PendingSend, now:u64, last:u64) -> bool {
+    match pending.status {
+        "accepted" => now>=pending.due && now>=last+1000
+        "uncertain" => now>=last+5000
+        _ => false
+    }
+}
+
+fn inspect_send(mut server: Server, mut pending: PendingSend) -> str needs { http.Client } {
+    if pending.status != "accepted" && pending.status != "uncertain" { return pending.status.clone() }
+    if server.account != pending.account {
+        server.error = "Switch back to the sending account to check delivery"
+        return pending.status.clone()
+    }
+    server.error = ""
+    let fields = ",\"operation\":${pending.operation},\"receiptId\":${std.json.encode(pending.receipt)}"
+    let data = operation_request(mut server, pending.id, "POST", fields)
+    send_status(mut server,mut pending,data)
+}
+
+fn undo_send(mut server: Server, mut pending: PendingSend) -> bool needs { http.Client } {
+    if pending.status == "cancelled" { return true }
+    if server.account != pending.account || pending.status != "accepted" {
+        return action_failed(mut server,"This send cannot be undone")
+    }
+    server.error = ""
+    let data = operation_request(mut server,pending.id,"DELETE","")
+    let status = std.json.Cursor.new(data).str_or("status","") ?? ""
+    if status != "cancelled" { return action_failed(mut server, "Could not undo. Check delivery in Sent.") }
+    pending.status = "cancelled"
+    true
+}
+
+fn schedule_draft(mut server: Server, mut d: Draft, when: str, reminder:Option<u64>) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } {
+    server.error = ""
+    let at = std.time.parse_rfc3339(when) ?? return action_failed(mut server,"Invalid delivery time")
+    if at.ns <= std.sys.Clock.wall().ns || recipients(d.to).is_empty() {
+        return action_failed(mut server,"Choose a future time and a recipient")
+    }
+    let follow="null"
+    if reminder is .Some(ms) {
+        let time=std.time.Timestamp {ns:ms.to_i64()*1000000}
+        if time.ns<=at.ns {return action_failed(mut server,"Choose a reminder after delivery")}
+        follow=std.json.encode(std.time.format_rfc3339(time))
+    }
+    if !save_draft(mut server,mut d) { return false }
+    let id = action_id()
+    if id.is_empty() { return action_failed(mut server,"Unable to schedule delivery") }
+    let source = if d.messageId.is_empty() { id.clone() } else { d.messageId.clone() }
+    let mid = d.replyId ?? source.clone()
+    let copies = if d.messageId.is_empty() { "[]" } else { "[${std.json.encode(d.messageId)}]" }
+    let timestamp = std.time.format_rfc3339(at)
+    let body = "{\"clientMutationId\":\"$id\",\"threadId\":${std.json.encode(d.threadId)},\"messageIds\":[${std.json.encode(mid)}],\"email\":${draft_content(d,true)},\"draftMessageIds\":$copies,\"sendAt\":\"$timestamp\",\"remindAt\":$follow}"
+    let data = request(mut server,"/api/user/scheduled-emails","POST",body)
+    let saved = std.json.Cursor.new(data).str_or("id","") ?? ""
+    if saved.is_empty() { return action_failed(mut server,"Unable to confirm scheduled delivery") }
+    true
+}
+
+fn scheduled_mail(mut server: Server) -> Vec<Scheduled> needs { http.Client } {
+    server.error = ""
+    let data = request(mut server,"/api/user/scheduled-emails?includeReminders=true","GET","")
+    let result = Vec.new<Scheduled>()
+    let rows = std.json.Cursor.new(data).field("scheduledEmails") ?? {
+        let _ = action_failed(mut server,"Unable to load scheduled messages")
+        return []
+    }
+    loop {
+        let .Some(r) = rows.next_elem() ?? .None else { break }
+        result.push(Scheduled {
+            id: r.str_or("id","") ?? "", to: r.str_or("to","") ?? "",
+            subject: r.str_or("subject","") ?? "", sendAt: r.str_or("sendAt","") ?? "",
+            reminderStatus:r.str_or("reminderStatus","") ?? "", sentAt:r.str_or("sentAt","") ?? "",
+            remindAt:r.str_or("remindAt","") ?? "", status: r.str_or("status","") ?? ""
+        })
+    }
+    move result
+}
+
+fn change_schedule(mut server: Server, id: str, change:ScheduleChange) -> bool needs { http.Client } {
+    server.error = ""
+    if id.is_empty() { return action_failed(mut server,"Select a scheduled message") }
+    let path="/api/user/scheduled-emails/${url_part(id)}"
+    let data=match change {
+        .CancelSend => request(mut server,path,"DELETE","{}")
+        .CancelReminder => request(mut server,"$path/reminder","DELETE","{}")
+        .RetrySend => request(mut server,"$path/retry","POST","{}")
+    }
+    if !(std.json.Cursor.new(data).bool_or("success",false) ?? false) {
+        return action_failed(mut server,match change {
+            .CancelSend => "Unable to cancel scheduled delivery"
+            .CancelReminder => "Unable to cancel reminder. Refresh Scheduled."
+            .RetrySend => "Retry unavailable. Check Sent before sending again."
+        })
+    }
+    true
+}
+
+fn transfer_file(mut server:Server,mut d:Draft,id:str,name:str,mime:str,move data:Vec<u8>,slot:str,inline_image:bool=false) -> bool needs {http.Client,std.sys.Env,std.sys.Fs} {
+    if data.len()>=DIRECT_UPLOAD {return large_file(mut server,mut d,id,name,mime,data,slot)}
+    let disposition=if inline_image {"inline&contentId=$id%40bloodmail.local"}else{"attachment"}
+    let path = "/api/user/drafts/${url_part(d.id)}/attachments?id=$id&filename=${url_part(name)}&mimeType=${url_part(mime)}&size=${data.len()}&disposition=$disposition"
+    let req = http.ClientRequest.post("${server.url}$path").with_bytes_body(move data)
+    req = req.with_header("Cookie",server.cookie) ?? return action_failed(mut server,"Invalid session")
+    req = req.with_header("X-Email-Account-ID",server.account) ?? return action_failed(mut server,"Invalid mailbox")
+    req = req.with_header("Content-Type","application/octet-stream") ?? return action_failed(mut server,"Invalid upload")
+    if !retire_upload(server,slot) {return action_failed(mut server,"Cannot retire recovery copy")}
+    d.files_unconfirmed=true
+    let resp = http.Client.execute(req) ?? return action_failed(mut server,"Unable to upload attachment")
+    if resp.status < 200 || resp.status >= 300 { return action_failed(mut server,"Attachment upload failed") }
+    accept_files(mut server,mut d,resp.text() ?? "","",true)
+}
+
+fn download_attachment(mut server: Server, messageId: str, attachmentId: str, limit:u64=26214400) -> Vec<u8> needs { http.Client } {
+    server.error = ""
+    if server.account.is_empty() || messageId.is_empty() || attachmentId.is_empty() {
+        server.error = "Missing attachment reference"
+        return []
+    }
+    let path = "/api/mail/v1/accounts/${url_part(server.account)}/attachment-content?messageId=${url_part(messageId)}&attachmentId=${url_part(attachmentId)}"
+    download_bytes(mut server,path,false,limit)
+}
+
+fn original_bytes(mut server:Server,id:str)->Vec<u8> needs {http.Client} {
+    server.error=""
+    if server.account.is_empty() || id.is_empty() {server.error="Missing message reference";return []}
+    download_bytes(mut server,"/api/messages/source?messageId=${url_part(id)}",true,50*1024*1024)
+}
+
+fn download_bytes(mut server:Server,path:str,original:bool,limit:u64)->Vec<u8> needs {http.Client} {
+    let req = http.ClientRequest.get("${server.url}$path").with_max_response_bytes(limit)
+    req = req.with_header("Cookie",server.cookie) ?? { server.error = "Invalid session"; return [] }
+    req = req.with_header("X-Email-Account-ID",server.account) ?? { server.error = "Invalid mailbox"; return [] }
+    let resp = http.Client.execute(req) ?? { server.error = "Unable to download file"; return [] }
+    if original && (resp.status!=200 || resp.body.is_empty() || resp.header("Content-Type")!=.Some("application/octet-stream")) {
+        server.error="Original message unavailable"
+        return []
+    }
+    if resp.status != 200 { server.error = "Download failed"; return [] }
+    move resp.body
+}

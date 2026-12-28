@@ -1,0 +1,203 @@
+namespace bloodmail
+
+// None is an unsent action. Some carries the exact operation that may already
+// have reached the server. Reopening that state permits inspection only.
+@derive(std.Json)
+struct LocalEdit {
+    id:str, owner:str, action:str, ids:Vec<str>, submitted:Option<str> = .None
+}
+
+fn offline_action(action:str) -> bool {
+    match action {
+        "star" | "unstar" | "read" | "unread" | "archive" | "unarchive" => true
+        _ => false
+    }
+}
+
+fn project_edit(mut mail:Mailbox, ids:Vec<str>, action:str) {
+    let targets=id_set(ids)
+    for m in mut mail.items {
+        if !targets.contains(m.id) {continue}
+        match action {
+            "archive" => m.roles.retain {role=>role!="inbox"}
+            "unarchive" => {if !m.roles.contains("inbox") {m.roles.push("inbox")}}
+            "read" | "unread" => m.read=action=="read"
+            "star" | "unstar" => m.starred=action=="star"
+            _ => {}
+        }
+    }
+}
+
+// Only changed targets are ever recorded. The inverse therefore restores
+// mixed selections exactly, including when a previous edit is still pending.
+fn queue_edit(mut s:State,ids:Vec<str>,action:str,dispatch:bool=false) needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if !offline_action(action) {s.notice="Reconnect for that action";return}
+    if ids.is_empty() {s.notice="Already up to date";return}
+    let id=action_id()
+    if id.is_empty() || !s.cached || s.mail.owner!=s.server.account {
+        s.server.error="Saved mailbox unavailable"
+        return
+    }
+    let submitted:Option<str> = .None
+    if dispatch {
+        let intent=metadata_intent(s.mail.owner,ids,metadata_change(action))
+        if !s.mail.edits.is_empty() || intent.is_empty() {s.server.error="Cannot prepare mailbox change";return}
+        submitted=.Some(prepared(s.mail.owner,id,intent))
+    }
+    let anchor=list_anchor(s)
+    project_edit(mut s.mail,ids,action)
+    s.mail.edits.push(LocalEdit {submitted:move submitted,id:move id,owner:s.server.account.clone(),action:action.clone(),ids:ids.clone()})
+    persist(mut s)
+    if !s.cached {
+        let _=s.mail.edits.try_pop()
+        project_edit(mut s.mail,ids,inverse(action))
+        s.server.error="Cannot save offline changes"
+        return
+    }
+    s.undo=.None
+    filter_mail(mut s)
+    restore_anchor(mut s,anchor)
+    s.notice=if dispatch {"Saved locally · Syncing…"}else{"Queued locally · Z to undo"}
+}
+
+fn undo_local(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Some(edit)=s.mail.edits.try_pop() else {return}
+    if edit.submitted.is_some() {
+        s.mail.edits.push(move edit)
+        s.notice="Check sync before undoing"
+        return
+    }
+    let anchor=list_anchor(s)
+    project_edit(mut s.mail,edit.ids,inverse(edit.action))
+    persist(mut s)
+    if !s.cached {
+        project_edit(mut s.mail,edit.ids,edit.action)
+        s.mail.edits.push(move edit)
+        s.server.error="Could not save undo"
+        return
+    }
+    filter_mail(mut s)
+    restore_anchor(mut s,anchor)
+    s.notice="Offline change undone"
+}
+
+fn settle_head(mut s:State) -> bool needs {http.Client,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if s.mail.edits.is_empty() {return true}
+    let edit=s.mail.edits[0].clone()
+    if edit.owner!=s.server.account || edit.owner!=s.mail.owner || !offline_action(edit.action) {
+        return action_failed(mut s.server,"Mailbox mismatch")
+    }
+    let data=""
+    if edit.submitted is .Some(op) {
+        data=operation_request(mut s.server,edit.id,"POST",",\"operation\":$op,\"receiptId\":null")
+    } else {
+        let intent=metadata_intent(edit.owner,edit.ids,metadata_change(edit.action))
+        if intent.is_empty() || edit.id.is_empty() {return action_failed(mut s.server,"Invalid saved change")}
+        let op=prepared(edit.owner,edit.id,intent)
+        s.mail.edits[0].submitted=.Some(op.clone())
+        persist(mut s)
+        if !s.cached {
+            s.mail.edits[0].submitted=.None
+            return action_failed(mut s.server,"Cannot save sync state")
+        }
+        data=submit(mut s.server,edit.id,op)
+    }
+    acknowledge_edit(mut s,edit,data)
+}
+
+fn acknowledge_edit(mut s:State,edit:LocalEdit,data:str)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if s.mail.edits.is_empty() || edit.owner!=s.mail.owner || edit.owner!=s.server.account ||
+        edit.id!=s.mail.edits[0].id || edit.owner!=s.mail.edits[0].owner || s.mail.edits[0].submitted.is_none() {return false}
+    if !applied(data,edit.ids.len()) {
+        let status=std.json.Cursor.new(data).str_or("status","") ?? ""
+        if status=="not_dispatched" {s.mail.edits[0].submitted=.None}
+        return action_failed(mut s.server,"Sync incomplete · check again")
+    }
+    let .Some(done)=s.mail.edits.try_remove(0) else {return false}
+    persist(mut s)
+    if !s.cached {
+        s.mail.edits.insert(0,move done) ?? return false
+        return action_failed(mut s.server,"Cannot save sync result")
+    }
+    true
+}
+
+fn reconnect(mut s:State) needs {http.Client,std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let a=list_anchor(s)
+    if s.mail.edits.is_empty() {
+        refresh(mut s)
+        s.offline=!s.server.error.is_empty()
+        restore_anchor(mut s,a)
+        return
+    }
+    s.offline=true
+    let remote=State {server:s.server.clone(),now:s.now,zone:s.zone.clone()}
+    refresh(mut remote)
+    if !remote.server.error.is_empty() {s.server.error=remote.server.error.clone();return}
+    if remote.server.account!=s.mail.owner {s.server.error="Reconnect the saved account";return}
+    s.server.error=""
+    while !s.mail.edits.is_empty() {
+        if !settle_head(mut s) {return}
+    }
+    // Refresh from a clean snapshot so concurrent mail and provider-assigned
+    // folder IDs survive rather than being replaced by the offline projection.
+    if !sync_mail(mut remote.server,mut remote.mail) {
+        s.server.error=remote.server.error.clone()
+        return
+    }
+    s.mail=move remote.mail
+    s.accounts=move remote.accounts
+    s.labels=move remote.labels
+    s.splits=move remote.splits
+    s.label=.None
+    if s.split>=s.splits.len() {s.split=preferred_split(s.splits)}
+    s.offline=false
+    filter_mail(mut s)
+    restore_anchor(mut s,a)
+    s.notice="Offline changes synced"
+}
+
+fn can_dispatch_edit(s:State,msg:Msg)->bool {
+    if s.writing || !(s.panel is .Mail) || !s.search.is_empty() || !s.cached || s.offline ||
+        sample_active(s) || !s.mail.edits.is_empty() || s.mail.owner!=s.server.account || !s.sending.status.is_empty() {return false}
+    match msg {
+        .Change(_) => s.selected.is_none()
+        .ReaderArchive(owner,id) => can_archive_reader(s,owner,id)
+        _ => false
+    }
+}
+
+fn edit_input(msg:Msg)->bool {
+    match msg {
+        .Up | .Down | .PaneOpen(_) | .Back | .ReaderFocus(_) | .Fold(_) | .Quote(_) => true
+        _ => false
+    }
+}
+
+fn dispatch_edit(mut s:State,move anchor:ListAnchor,jobs:std.sync.Channel<WriteJob>)->Option<ActiveEdit> {
+    let edit=s.mail.edits[0]
+    let op=edit.submitted ?? return .None
+    let job=WriteJob.Edit(s.server.clone(),edit.id.clone(),op.clone())
+    if !(jobs.try_send(move job) is .Ok(_)) {
+        s.offline=true
+        s.notice="Check sync before continuing"
+        return .None
+    }
+    s.server.seq+=1
+    .Some(ActiveEdit {owner:edit.owner.clone(),id:edit.id.clone(),anchor:move anchor})
+}
+
+fn finish_edit(mut s:State,active:ActiveEdit,reply:EditReply,now:u64)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    if reply.owner!=active.owner || reply.id!=active.id {return false}
+    if s.mail.edits.is_empty() || s.mail.owner!=active.owner || s.server.account!=active.owner || s.mail.edits[0].id!=active.id {return true}
+    let edit=s.mail.edits[0].clone()
+    if !acknowledge_edit(mut s,edit,reply.data) {
+        s.offline=true
+        s.notice="Sync incomplete · Check again"
+        return true
+    }
+    s.undo=.Some(Reversal {anchor:active.anchor.clone(),account:active.owner.clone(),
+        action:.Metadata(edit.ids.clone(),inverse(edit.action)),expires:now+15000})
+    s.notice="Updated   ·   Z to undo"
+    true
+}

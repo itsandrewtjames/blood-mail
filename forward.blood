@@ -1,0 +1,56 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ForwardSource {owner:str,message:str,thread:str,files:Vec<FilePart>}
+
+fn forward_draft(m:Message,owner:str,zone:time.TimeZone)->Draft {
+    let subject=if m.subject.lower().starts_with("fwd:") {m.subject.clone()}else{"Fwd: ${m.subject}"}
+    let d=Draft {subject:move subject,body:"\n\n---------- Forwarded message ----------\nFrom: ${m.sender}\n"}
+    d.body.push("Date: ${mail_date(zone,m.time,"%b %d, %Y %H:%M")}\nSubject: ${m.subject}\n")
+    if !m.to.is_empty() {d.body.push("To: ${std.text.join(m.to,", ")}\n")}
+    if !m.cc.is_empty() {d.body.push("Cc: ${std.text.join(m.cc,", ")}\n")}
+    d.body.push("\n")
+    if m.blocks.is_empty() {d.body.push(m.text)}
+    for block in m.blocks {
+        if block.text.is_empty() {continue}
+        if block.quoted {d.body.push("> ")}
+        if block.kind is .Bullet {d.body.push("• ")}
+        let start=d.body.len()
+        d.body.push(block.text)
+        if block.kind is .Heading || block.kind is .Subheading || block.kind is .Strong {
+            append_style(mut d.formats,start,d.body.len(),BOLD)
+        } else {
+            for span in block.formats {
+                append_style(mut d.formats,start+span.start,start+span.end,span.style)
+            }
+        }
+        for link in block.links {
+            let dest=web_link(link.url)
+            if !dest.is_empty() {d.links.push(DraftLink {start:start+link.start,end:start+link.end,url:move dest})}
+        }
+        let url=web_link(block.link)
+        if !url.is_empty() {d.links.push(DraftLink {start,end:d.body.len(),url:move url})}
+        d.body.push("\n")
+    }
+    if !m.files.is_empty() {
+        d.forward=.Some(ForwardSource {owner:owner.clone(),message:m.id.clone(),thread:m.thread.clone(),files:m.files.clone()})
+        d.sync=.Edited(0)
+    }
+    move d
+}
+
+// Match duplicates individually. Providers assign new IDs when creating the draft.
+fn copied_files(source:ForwardSource,actual:Vec<DraftFile>)->bool {
+    if source.files.len()!=actual.len() {return false}
+    let used=Set.new<str>()
+    for part in source.files {
+        let found=for file in actual {
+            if file.filename!=part.filename || used.contains(file.id) {continue}
+            if part.size>0 && file.size!=part.size {continue}
+            used.insert(file.id.clone())
+            break true
+        }else{false}
+        if !found {return false}
+    }
+    true
+}

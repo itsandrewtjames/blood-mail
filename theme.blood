@@ -1,0 +1,24 @@
+namespace bloodmail
+
+struct Palette {
+    background:u32=0x26282c, sidebar:u32=0x212326, card:u32=0x2d2f34,
+    text:u32=0xe9eaec, secondary:u32=0x999ca3, accent:u32=0x60a5fa,
+    divider:u32=0x35373b, rowLine:u32=0x2d3034, rowFocus:u32=0x2a2f38,
+    navigation:u32=0xc9cbd0, selectedFolder:u32=0x1c2639, bullet:u32=0x54575c,
+    hover:u32=0x3a3d43, selectedThread:u32=0x243750, highlighted:u32=0x354359,
+    border:u32=0x50535a, composeBorder:u32=0x41434a, danger:u32=0xff9b97,
+    brand:u32=0xff6676, star:u32=0xf5be50, primary:u32=0x396df2
+}
+
+fn palette(light:bool)->Palette {
+    if !light {return Palette {}}
+    Palette {
+        background:0xffffff, sidebar:0xf5f7fa, card:0xf4f6f9,
+        text:0x192335, secondary:0x536176, accent:0x1457bc,
+        divider:0xdce2eb, rowLine:0xeaeef4, rowFocus:0xeef4fe,
+        navigation:0x39465a, selectedFolder:0xe0ebff, bullet:0x8a98ab,
+        hover:0xe2e8f1, selectedThread:0xe3edff, highlighted:0xdfeaff,
+        border:0xc1cbd9, composeBorder:0xb5c3d6, danger:0xaf2335,
+        brand:0xd62845, star:0xb56c00, primary:0x205fdb
+    }
+}

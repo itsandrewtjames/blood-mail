@@ -1,0 +1,79 @@
+namespace bloodmail
+
+@derive(Copy)
+struct BodyHit {at:u64,top:f32,bottom:f32}
+
+@derive(Copy)
+enum BodyDrag {Idle, Pressed(BodyHit), Extending(BodyHit)}
+
+fn body_pointer(mut drag:BodyDrag,s:State,scene:ui.Scene<Msg>,ev:ui.engine.HostEvent,host:ui.engine.HostText)->Option<ui.FieldSelection> needs {ui.WindowHost} {
+    if ev.kind==ui.engine.EV_BLUR || ev.kind==ui.engine.EV_KEY {drag=.Idle;return .None}
+    let x=ev.a.to_f32()/16.0
+    let y=ev.b.to_f32()/16.0
+    if ev.kind==ui.engine.EV_DOWN {
+        drag=.Idle
+        if !(ui.engine.button_from_mods(ev.mods) is .Left) {return .None}
+        let .Some(view)=scene.rect_of(editor_key()) else {return .None}
+        if !view.contains(x,y) {return .None}
+        if body_hit(s,scene,host,x,y) is .Some(hit) && y>=hit.top && y<hit.bottom {drag=.Pressed(hit)}
+        return .None
+    }
+    if ev.kind!=ui.engine.EV_MOVE && ev.kind!=ui.engine.EV_UP {return .None}
+    let start=match drag {
+        .Idle=>return .None
+        .Pressed(hit)=>hit
+        .Extending(hit)=>hit
+    }
+    let local=drag is .Pressed(_) && y>=start.top && y<start.bottom
+    if ev.kind==ui.engine.EV_UP {drag=.Idle}
+    if local {return .None}
+    let .Some(hit)=body_hit(s,scene,host,x,y) else {return .None}
+    if ev.kind!=ui.engine.EV_UP {drag=.Extending(start)}
+    .Some(ui.FieldSelection {anchor:start.at,caret:hit.at})
+}
+
+// Wrapped rows share a paragraph. Only the active field has paragraph-relative
+// stops. The continuation fields use offsets relative to their visible slice.
+fn body_hit(s:State,scene:ui.Scene<Msg>,host:ui.engine.HostText,x:f32,y:f32)->Option<BodyHit> needs {ui.WindowHost} {
+    let i=0u64
+    let row=0u64
+    let base=0u64
+    let offset=0u64
+    for field in scene.slab.v.fields {
+        if i>=s.lines.len() {break}
+        let active=field.id==line_key(s.draft,i)
+        if !active && field.id!=body_row_key(s.draft,i,"wrap$i-$row") {continue}
+        let node=field.node.to_u64()
+        if node>=scene.slab.shown.presented.len() || node>=scene.slab.shown.id.len() || scene.slab.shown.id[node]!=field.id {return .None}
+        let rect=scene.slab.shown.presented[node]
+        let first=field.first_stop.to_u64()
+        let count=field.stop_count.to_u64()
+        let last=offset+field.value_len.to_u64()
+        let origin=if active {0u64}else{offset}
+        if count>0 {
+            if first+count>scene.slab.v.field_stops.len() {return .None}
+            last=origin+scene.slab.v.field_stops[first+count-1].byte
+        }
+        if last>s.lines[i].value.len() {return .None}
+        if y<rect.y+rect.h || (i+1==s.lines.len() && last==s.lines[i].value.len()) {
+            let local=x-rect.x-4.0
+            let at=0u64
+            if count>0 {
+                let stops=scene.slab.v.field_stops
+                let k=first
+                while k+1<first+count && (stops[k].x+stops[k+1].x)*0.5<=local {k+=1}
+                at=origin+stops[k].byte
+            }else if last>0 {
+                let text=s.lines[i].value
+                let bytes:Vec<u8>=std.slice.to_vec(text)
+                let font=run_font(common_style(s.draft.formats,base,base+last))
+                at=hit_grapheme(host,font,text,bytes,0,last,local)
+            }
+            return .Some(BodyHit {at:base+at,top:rect.y,bottom:rect.y+rect.h})
+        }
+        offset=last
+        row+=1
+        if last==s.lines[i].value.len() {base+=last+1;i+=1;offset=0;row=0}
+    }
+    .None
+}

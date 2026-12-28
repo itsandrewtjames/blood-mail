@@ -1,0 +1,73 @@
+namespace bloodmail
+
+fn sample_presets(tabs:Vec<Split>)->Vec<SplitPreset> {
+    let result=Vec.new<SplitPreset>()
+    for (kind,name,description) in [("STARRED","Starred","Conversations you have starred."),("UNREAD","Unread","Conversations with unread messages.")] {
+        let added=for tab in tabs {
+            if tab.filters.len()==1 && tab.filters[0].kind==kind {break true}
+        }else{false}
+        result.push(SplitPreset {presetId:kind.clone(),name:name.clone(),description:description.clone(),added})
+    }
+    move result
+}
+
+fn sample_split_change(mut s:State,action:SplitAction)->Option<SavedSplits> {
+    if !sample_active(s) {return .None}
+    let saved=SavedSplits {splits:s.splits.clone()}
+    // The shared projection adds the synthetic Other tab and disambiguates its name.
+    saved.splits.retain {tab=>tab.id!="other-inbox"}
+    for tab in mut saved.splits {
+        if tab.originalName is .Some(name) {tab.name=name.clone();tab.originalName=.None}
+    }
+    match action {
+        .Senders=>saved.groupBySender=.Some(!s.mail.grouping.groupBySender)
+        .Bundles=>saved.bundleInbox=.Some(!s.mail.grouping.bundleInbox)
+        .Startup(i)=>saved.defaultSplitId=.Some(saved.splits[i].id.clone())
+        .Bundle(i)=>saved.splits[i].bundleInInbox=!saved.splits[i].bundleInInbox
+        .Visibility(i)=>saved.splits[i].hideFromAll=!saved.splits[i].hideFromAll
+        .Move(i,j)=>{
+            let previous=saved.splits[i].clone()
+            saved.splits[i]=saved.splits[j].clone()
+            saved.splits[j]=move previous
+        }
+        .Delete=>{
+            let .Splits(.Confirm(tab))=s.panel else {return .None}
+            saved.splits.retain {item=>item.id!=tab.id}
+        }
+        .Save | .Install(_)=>{
+            let tab=Split {id:"",name:""}
+            if action is .Install(id) {
+                for preset in sample_presets(saved.splits) {
+                    if preset.presetId!=id || preset.added {continue}
+                    tab.name=preset.name.clone()
+                    tab.filters=[SplitFilter {kind:id.clone()}]
+                }
+                if tab.filters.is_empty() {return .None}
+            } else {
+                let .Splits(.Editor(editor,_))=s.panel else {return .None}
+                tab=editor.clone()
+                tab.name=editor.name.trim()
+                tab.originalName=.None
+            }
+            for other in saved.splits {
+                if other.id!=tab.id && fold(other.name)==fold(tab.name) {
+                    s.server.error="That split name is already in use"
+                    return .None
+                }
+            }
+            if tab.id.is_empty() {
+                let box=s.sample.clone() ?? return .None
+                box.split_sequence+=1
+                tab.id="sample-split-${box.split_sequence}"
+                s.sample=.Some(move box)
+                saved.splits.push(move tab)
+            } else {
+                for i in 0..saved.splits.len() {
+                    if saved.splits[i].id==tab.id {saved.splits[i]=tab.clone();break}
+                }
+            }
+        }
+        _=>return .None
+    }
+    .Some(move saved)
+}

@@ -1,0 +1,975 @@
+namespace bloodmail
+
+const GLYPHS: [str;9] = ["tray","star","paperplane","doc","archivebox","envelope","exclamationmark.octagon","trash","clock"]
+
+fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb,1.0) }
+fn surface(mut v: ui.View<Msg>, rgb: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg:.Some(color(rgb)),radius:radius,clip_children:true })
+}
+fn font(mut v: ui.View<Msg>, rgb: u32, size: f32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { color:.Some(color(rgb)),font:ui.Font.sized(size,if bold { ui.FACE_SEMIBOLD } else { 0u8 }) })
+}
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, rgb: u32) {
+    let style=font(mut v,rgb,14.0,false)
+    v.icon_styled(key,name,ui.Size {w:16.0,h:16.0},ui.IconSpec {pt_size:14.0},style)
+}
+fn short(text: str, limit: u64) -> str {
+    if text.len()<=limit { return text.clone() }
+    let n=text.floor_char_boundary(limit)
+    "${text[0..n]}…"
+}
+fn name_of(m: Message) -> str {
+    let end=m.sender.find("<") ?? m.sender.len()
+    let name=m.sender[0..end].trim().replace("\"","")
+    if name.is_empty() { return address(m.sender) }
+    name
+}
+fn search_edit(move t:str)->Msg { .Search(move t) }
+fn to_edit(move t:str)->Msg { .To(move t) }
+fn subject_edit(move t:str)->Msg { .Subject(move t) }
+fn compose_keys(mut v:ui.View<Msg>) {
+    v.on_key(.Char(111),ui.Mods {cmd:true,shift:true},.PopOut)
+    v.on_key(.Char(112),ui.Mods {cmd:true,shift:true},.PopOut)
+    v.on_key(.Char(107),ui.Mods {cmd:true},.Identity(.Open))
+    v.on_key(.Enter,ui.Mods {cmd:true},.Send)
+    v.on_key(.Char(97),ui.Mods {cmd:true,shift:true},.Attach(false))
+    v.on_key(.Char(117),ui.Mods {cmd:true,shift:true},.Attach(false))
+    v.on_key(.Char(44),ui.Mods {cmd:true,shift:true},.ReviewEdits)
+    v.on_key(.Char(60),ui.Mods {cmd:true,shift:true},.ReviewEdits)
+    v.on_key(.Char(105),ui.Mods {cmd:true,shift:true},.Attach(true))
+    v.on_key(.Char(115),ui.Mods {cmd:true},.Save)
+    v.on_key(.Escape,ui.Mods {},.Close)
+}
+fn chip(mut v:ui.View<Msg>,colors:Palette,key:str,title:str,move msg:Msg) {
+    let style=v.style(ui.Style {bg:.Some(color(colors.card)),hover_bg:.Some(color(colors.hover)),color:.Some(color(colors.text)),radius:7.0,pad:ui.Insets.xy(10.0,6.0),font:ui.Font.sized(13.0,0u8)})
+    v.button_box(key,title,.Hug,.Fixed(30.0),style,move msg)
+}
+fn participants(s:State,t:Thread)->str {
+    if t.bundle is .Some(b) && b.folded {return b.title.clone()}
+    let names=Vec.new<str>()
+    for n in 0..t.members.len() {
+        let m=s.mail.items[reader_member(t.members,n)]
+        let name=if address(m.sender)==s.accounts[0].email {"me"}else{name_of(m)}
+        if !names.contains(name) {names.push(name.clone())}
+    }
+    let who=short(std.text.join(names,", "),28)
+    who.clone()
+}
+
+fn list_jump_keys(mut v:ui.View<Msg>,extend:bool) {
+    let height=v.height()
+    v.key(.Home,ui.Mods {shift:extend},.Jump(.First,extend,height))
+    v.key(.End,ui.Mods {shift:extend},.Jump(.Last,extend,height))
+    v.key(.Up,ui.Mods {cmd:true,shift:extend},.Jump(.First,extend,height))
+    v.key(.Down,ui.Mods {cmd:true,shift:extend},.Jump(.Last,extend,height))
+    v.key(.PageUp,ui.Mods {shift:extend},.Jump(.PageUp,extend,height))
+    v.key(.PageDown,ui.Mods {shift:extend},.Jump(.PageDown,extend,height))
+}
+
+fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape,ui.Mods {},if s.detached && s.panel is .Mail {.Close}else{.Back})
+    if s.sending.status=="accepted" || s.undo.is_some() || !s.mail.edits.is_empty() { v.key(.Char(122),ui.Mods {},.Undo) }
+    if s.accounts.len()>1 && s.panel is .Mail {
+        let ids=ordered_account_ids(s)
+        let drafts=if s.selected is .Some(i) && i<s.visible.threads.len() && !s.writing {s.visible.threads[i].drafts.len()}else{0u64}
+        v.key(.Char(48),ui.Mods {cmd:true},.CombinedInbox)
+        for i in 0..std.num.min(ids.len(),9u64) {
+            if i>=drafts {v.key(.Char(49u32+i.to_u32()),ui.Mods {cmd:true},.Account(ids[i].clone()))}
+        }
+    }
+    if s.writing {
+        if s.panel is .Commands(_) || s.panel is .Tracking(_) || s.panel is .SendReview(_) {return}
+        v.key(.Char(111),ui.Mods {cmd:true,shift:true},.PopOut)
+        v.key(.Char(112),ui.Mods {cmd:true,shift:true},.PopOut)
+        v.key(.Char(107),ui.Mods {cmd:true},.Identity(.Open))
+        v.key(.Enter,ui.Mods {cmd:true,shift:true},if s.draft.replyId.is_some() {.SendDone}else{.PickDelivery})
+        v.key(.Char(108),ui.Mods {cmd:true,shift:true},.PickDelivery)
+        v.key(.Char(97),ui.Mods {cmd:true,shift:true},.Attach(false))
+        v.key(.Char(117),ui.Mods {cmd:true,shift:true},.Attach(false))
+        v.key(.Char(44),ui.Mods {cmd:true,shift:true},.ReviewEdits)
+        v.key(.Char(60),ui.Mods {cmd:true,shift:true},.ReviewEdits)
+        v.key(.Char(105),ui.Mods {cmd:true,shift:true},.Attach(true))
+        v.key(.Enter,ui.Mods {cmd:true},.Send)
+        v.key(.Char(115),ui.Mods {cmd:true},.Save)
+        return
+    }
+    if s.panel is .Translation(p) {
+        if p.phase is .Review || p.phase is .Failed {
+            for i in 0..translation_languages().len() {
+                v.key(.Char(49u32+i.to_u32()),ui.Mods {},.Translate(.Language(i)))
+            }
+            v.key(.Tab,ui.Mods {},.Translate(.Scope))
+            v.key(.Enter,ui.Mods {cmd:true},.Translate(.Confirm))
+        }
+        if p.phase is .Ready(_,_) {v.key(.Char(116),ui.Mods {},.Translate(.Toggle))}
+        return
+    }
+    if s.panel is .Meeting(p) {
+        if p.phase is .Ready(_) {
+            v.key(.Char(121),ui.Mods {},.Meeting(.Choose("accepted")))
+            v.key(.Char(109),ui.Mods {},.Meeting(.Choose("tentative")))
+            v.key(.Char(110),ui.Mods {},.Meeting(.Choose("declined")))
+        }
+        if p.phase is .Review(_,_) {v.key(.Enter,ui.Mods {cmd:true},.Meeting(.Confirm))}
+        return
+    }
+    if s.panel is .Opens(p) {
+        if !s.offline && !(p.phase is .Waiting || p.phase is .Queued) {v.key(.Char(114),ui.Mods {},.Opens(s.focus))}
+        return
+    }
+    if s.panel is .Team(p) {
+        if p.phase is .List(rows,i) && !rows.is_empty() {
+            v.key(.Up,ui.Mods {},.Team(.Move(false)))
+            v.key(.Down,ui.Mods {},.Team(.Move(true)))
+            v.key(.Char(106),ui.Mods {},.Team(.Move(true)))
+            v.key(.Char(107),ui.Mods {},.Team(.Move(false)))
+            v.key(.Char(109),ui.Mods {},.Team(.Mute(i)))
+            v.key(.Enter,ui.Mods {},.Team(.Read(i)))
+        }
+        if p.phase is .Review(_,_) || p.phase is .Revoke(_) {v.key(.Enter,ui.Mods {cmd:true},.Team(.Confirm))}
+        if p.phase is .Private(_,peers) && !peers.is_empty() {v.key(.Enter,ui.Mods {},.Team(.Choose(0)))}
+        if p.phase is .Active(d) {
+            for j in 0..d.letters.len() {
+                if !d.letters[j].attachments.is_empty() {v.key(.Char(115),ui.Mods {cmd:true},.Team(.File(j,0)));break}
+            }
+            v.key(.Enter,ui.Mods {cmd:true},.Team(.Post))
+            if d.share.capabilities.manage {v.key(.Char(46),ui.Mods {cmd:true},.Team(.Stop))}
+            for i in 0..d.share.participants.len() {
+                if d.share.participants[i].memberId!=d.member {v.key(.Char(109),ui.Mods {cmd:true,shift:true},.Team(.Mention(i)));break}
+            }
+        }
+        return
+    }
+    if s.panel is .Reasons(p) {
+        if s.focus>0 {
+            v.key(.Up,ui.Mods {},.Reason(s.focus-1))
+            v.key(.Char(107),ui.Mods {},.Reason(s.focus-1))
+        }
+        if s.selected is .Some(i) && i<s.visible.threads.len() && s.focus+1<s.visible.threads[i].members.len() {
+            v.key(.Down,ui.Mods {},.Reason(s.focus+1))
+            v.key(.Char(106),ui.Mods {},.Reason(s.focus+1))
+        }
+        if p.phase is .Failed {v.key(.Char(114),ui.Mods {},.Reason(s.focus))}
+        return
+    }
+    if s.panel is .SenderInfo(card) {
+        for k in 0..card.recent.len() {
+            v.key(.Char(49u32+k.to_u32()),ui.Mods {},.Sender(.Recent(k)))
+        }
+        if card.phase is .Review(_,_) || card.phase is .ReviewUnsubscribe(_) {v.key(.Enter,ui.Mods {cmd:true},.Sender(.Confirm))}
+        if card.phase is .Ready(_) {
+            v.key(.Char(97),ui.Mods {},.Sender(.Toggle))
+            v.key(.Char(117),ui.Mods {},.Sender(.Unsubscribe))
+        }
+        v.key(.Char(99),ui.Mods {},.Sender(.Write))
+        v.key(.Char(102),ui.Mods {},.Sender(.History))
+        return
+    }
+    if s.panel is .Advanced(_) {
+        v.key(.Enter,ui.Mods {cmd:true},.Advanced(.Run))
+        return
+    }
+    if s.panel is .LabelForm(_) {
+        v.key(.Enter,ui.Mods {cmd:true},.Tag(.Save))
+        return
+    }
+    if s.panel is .Labels(i) {
+        v.key(.Char(110),ui.Mods {},.Tag(.New))
+        if i<s.labels.len() {
+            if i>0 {v.key(.Up,ui.Mods {},.Tag(.Select(i-1)))}
+            if i+1<s.labels.len() {v.key(.Down,ui.Mods {},.Tag(.Select(i+1)))}
+            v.key(.Char(101),ui.Mods {},.Tag(.Edit(i)))
+            if !s.visible.threads.is_empty() {
+                v.key(.Enter,ui.Mods {},.Membership(s.labels[i].id.clone(),true))
+                v.key(.Char(114),ui.Mods {},.Membership(s.labels[i].id.clone(),false))
+            }
+        }
+        return
+    }
+    if s.panel is .Splits(screen) {
+        if screen is .Editor(_,_) {v.key(.Enter,ui.Mods {cmd:true},.Splits(.Save))}
+        if screen is .List {v.key(.Char(110),ui.Mods {},.Splits(.New))}
+        return
+    }
+    if s.panel is .SignOut {v.key(.Enter,ui.Mods {cmd:true},.ConfirmSignOut);return}
+    if s.panel is .Remove(_) {
+        v.key(.Enter,ui.Mods {cmd:true},.ConfirmRemoval)
+        return
+    }
+    if s.panel is .File(file) {
+        v.key(.Char(115),ui.Mods {cmd:true},.SaveFile)
+        if file.index>0 {v.key(.Char(107),ui.Mods {},.PreviewAt(file.index-1))}
+        if file.index+1<file.files.len() {v.key(.Char(106),ui.Mods {},.PreviewAt(file.index+1))}
+        v.key(.Up,ui.Mods {},.FilePage(false))
+        v.key(.Down,ui.Mods {},.FilePage(true))
+        return
+    }
+    if s.panel is .Print(_) {v.key(.Char(115),ui.Mods {cmd:true},.Print(.Save));return}
+    if s.panel is .Original(_) {
+        v.key(.Char(115),ui.Mods {cmd:true},.SaveOriginal)
+        v.key(.Char(106),ui.Mods {},.SourcePage(true))
+        v.key(.Char(107),ui.Mods {},.SourcePage(false))
+        return
+    }
+    if s.panel is .Parents(p) {
+        v.key(.Up,ui.Mods {},.ParentStep(false))
+        v.key(.Down,ui.Mods {},.ParentStep(true))
+        v.key(.Char(106),ui.Mods {},.ParentStep(true))
+        v.key(.Char(107),ui.Mods {},.ParentStep(false))
+        v.key(.Enter,ui.Mods {},.ParentChoice(p.cursor))
+        return
+    }
+    if !(s.panel is .Mail) {return}
+    if combined_ready(s) {v.key(.Char(114),ui.Mods {cmd:true},.Refresh)}
+    if s.combined.pane is .Some(menu) && s.selected.is_none() {
+        v.key(.Up,ui.Mods {},.Up)
+        v.key(.Down,ui.Mods {},.Down)
+        v.key(.Char(106),ui.Mods {},.Down)
+        v.key(.Char(107),ui.Mods {},.Up)
+        list_jump_keys(mut v,false)
+        v.key(.Enter,ui.Mods {},.PaneOpen(menu.index))
+        v.key(.Char(118),ui.Mods {shift:true},.CombinedLayout)
+        v.key(.Char(47),ui.Mods {},.CombinedLayout)
+        return
+    }
+    v.key(.Char(91),ui.Mods {cmd:true},.History(false))
+    v.key(.Char(93),ui.Mods {cmd:true},.History(true))
+    if !s.layout.field_focused {
+        v.key(.Char(47),ui.Mods {},.FocusSearch)
+        if s.selected.is_some() {v.key(.Char(46),ui.Mods {},.ThreadActions)}
+    }
+    v.key(.Char(102),ui.Mods {cmd:true},.Suggestions)
+    v.key(.Char(102),ui.Mods {cmd:true,shift:true},.Advanced(.Open))
+    v.key(.Char(107),ui.Mods {cmd:true},.Commands)
+    if s.combined.pane.is_none() && poll_list(s) {v.key(.Char(114),ui.Mods {cmd:true},.Refresh)}
+    if s.selected.is_none() {
+        v.key(.Char(103),ui.Mods {},.ToggleGroup(s.cursor))
+        v.key(.Char(97),ui.Mods {cmd:true},.SelectAll)
+        v.key(.Char(112),ui.Mods {shift:true},.TogglePreview)
+        if cycle_splits(s) {
+            let count=s.splits.len()
+            v.key(.Tab,ui.Mods {},.Tab((s.split+1)%count))
+            v.key(.Tab,ui.Mods {shift:true},.Tab((s.split+count-1)%count))
+        }
+        if !s.layout.field_focused {
+            for extend in [false,true] {list_jump_keys(mut v,extend)}
+        }
+        v.key(.Char(106),ui.Mods {shift:true},.Extend(true))
+        v.key(.Char(107),ui.Mods {shift:true},.Extend(false))
+        v.key(.Up,ui.Mods {shift:true},.Extend(false))
+        v.key(.Down,ui.Mods {shift:true},.Extend(true))
+    }
+    if s.selected is .Some(i) {
+        let t=s.visible.threads[i]
+        for j in 0..std.num.min(t.drafts.len(),9u64) {
+            v.key(.Char(49u32+j.to_u32()),ui.Mods {cmd:true},.Edit(s.mail.items[t.drafts[j]].id.clone()))
+        }
+        if !sample_active(s) && !s.offline {
+            v.key(.Char(109),ui.Mods {},.Team(.Open))
+            v.key(.Char(101),ui.Mods {shift:true},.Sender(.Shortcut(s.focus,.AutoArchive)))
+            v.key(.Char(117),ui.Mods {shift:true},.Sender(.Shortcut(s.focus,.Unsubscribe)))
+        }
+        v.key(.Char(112),ui.Mods {cmd:true},.Print(.Open))
+        v.key(.Char(114),ui.Mods {shift:true},.Reason(s.focus))
+        v.key(.Char(112),ui.Mods {shift:true},.Sender(.Open(s.focus)))
+        v.key(.Char(116),ui.Mods {shift:true},.Translate(.Open(s.focus)))
+        v.key(.Char(105),ui.Mods {shift:true},.Meeting(.Open(s.focus)))
+        v.key(.Char(103),ui.Mods {},.ProviderKey)
+        v.key(.Char(99),ui.Mods {shift:true},.CopyThread)
+        v.key(.Char(100),ui.Mods {shift:true},.Headers(s.focus))
+        v.key(.Space,ui.Mods {},.Fold(s.focus))
+        v.key(.Char(113),ui.Mods {},.Quote(s.focus))
+    }
+    v.key(.Char(63),ui.Mods {},.Help)
+    if s.selected.is_none() {v.key(.Char(109),ui.Mods {},.MovePicker)}
+    v.key(.Char(108),ui.Mods {},.Labels)
+    v.key(.Up,ui.Mods {},.Up)
+    v.key(.Down,ui.Mods {},.Down)
+    v.key(.Enter,ui.Mods {},.Enter)
+    v.key(.Char(108),ui.Mods {cmd:true,shift:true},.ToggleTheme)
+    v.key(.Char(98),ui.Mods {cmd:true},.ToggleRail)
+    if !s.layout.field_focused {v.key(.Char(118),ui.Mods {},.MovePicker)}
+    v.key(.Char(118),ui.Mods {shift:true},reader_layout_action(s))
+    if split_reader(s,v.width()) {
+        let available=pane_space(s,v.width())
+        let width=pane_width(available,s.pane.width)
+        v.key(.Char(91),ui.Mods {},.ResizePane(pane_width(available,width-32.0),true))
+        v.key(.Char(93),ui.Mods {},.ResizePane(pane_width(available,width+32.0),true))
+        let count=pane_count(s)
+        if count>0 {
+            let height=v.height()
+            v.key(.Home,ui.Mods {},.PaneOpen(0))
+            v.key(.End,ui.Mods {},.PaneOpen(count-1))
+            v.key(.Up,ui.Mods {cmd:true},.PaneOpen(0))
+            v.key(.Down,ui.Mods {cmd:true},.PaneOpen(count-1))
+            v.key(.PageUp,ui.Mods {},.PaneOpen(pane_page(pane_cursor(s),count,height,false)))
+            v.key(.PageDown,ui.Mods {},.PaneOpen(pane_page(pane_cursor(s),count,height,true)))
+        }
+    }
+    if s.selected.is_some() {
+        v.key(.Char(106),ui.Mods {},.PaneOpen(pane_cursor(s)+1))
+        v.key(.Char(107),ui.Mods {},.PaneOpen(if pane_cursor(s)==0 {0u64}else{pane_cursor(s)-1}))
+    } else {
+        v.key(.Char(106),ui.Mods {},.Down)
+        v.key(.Char(107),ui.Mods {},.Up)
+    }
+    v.key(.Char(99),ui.Mods {},.New)
+    v.key(.Char(114),ui.Mods {},.Reply)
+    v.key(.Char(97),ui.Mods {},.ReplyAll)
+    v.key(.Char(102),ui.Mods {},.Forward)
+    v.key(.Char(100),ui.Mods {},.Folder(3))
+    v.key(.Char(116),ui.Mods {},.Scheduled)
+    v.key(.Char(120),ui.Mods {},.Toggle(s.cursor))
+    v.key(.Char(105),ui.Mods {},if s.folder==SNOOZED {.Unsnooze}else{.Change("unarchive")})
+    v.key(.Char(101),ui.Mods {},.Change("archive"))
+    v.key(.Char(115),ui.Mods {},.Change("toggle_star"))
+    v.key(.Char(117),ui.Mods {},.Change("unread"))
+    v.key(.Char(35),ui.Mods {},.Change(if s.folder==7 {"restore_from_trash"}else{"trash"}))
+    v.key(.Char(33),ui.Mods {},.Change(if s.folder==6 {"not_spam"}else{"spam"}))
+    v.key(.Char(104),ui.Mods {},.WakePicker)
+    for i in 0..std.num.min(s.splits.len(),9u64) { v.key(.Char(49u32+i.to_u32()),ui.Mods {},.Tab(i)) }
+}
+fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let normal=font(mut v,colors.navigation,14.0,false)
+    let muted=font(mut v,colors.secondary,12.5,false)
+    let active=font(mut v,colors.text,14.0,true)
+    let blue=font(mut v,colors.accent,12.0,true)
+    let panel=surface(mut v,colors.sidebar,0.0)
+    let hover=v.style(ui.Style {radius:8.0,hover_bg:.Some(color(colors.card))})
+    let sel=surface(mut v,colors.selectedFolder,8.0)
+    let box=v.style(ui.Style {radius:10.0,border_w:1.0,border:.Some(color(colors.divider)),bg:.Some(color(colors.background)),hover_bg:.Some(color(colors.divider))})
+    if s.pane.collapsed {
+        v.col("rail",ui.Box {w:.Fixed(rail_width(s)),h:.Fill,align:.Center,style:panel,pad:ui.Insets.xy(7.0,11.0),gap:8.0}) {mut v =>
+            tool(mut v,colors,"expand","sidebar.left",.ToggleRail)
+            tool(mut v,colors,"compose","square.and.pencil",.New)
+            for i in 0..TITLES.len() {
+                let current=i==s.folder && s.label.is_none()
+                v.row("folder$i",ui.Box {w:.Fixed(38.0),h:.Fixed(34.0),align:.Center,justify:.Center,style:if current {sel}else{hover}}) {mut v =>
+                    v.on_click(.Folder(i))
+                    symbol(mut v,"symbol",GLYPHS[i],if current {colors.accent}else{colors.secondary})
+                }
+            }
+            v.space()
+            if s.offline || !s.server.error.is_empty() || !s.notice.is_empty() {
+                symbol(mut v,"status",if s.offline {"icloud.slash"}else if !s.server.error.is_empty() {"exclamationmark.triangle"}else{"info.circle"},colors.accent)
+                v.on_click(.ToggleRail)
+            }
+            tool(mut v,colors,"refresh","arrow.clockwise",.Refresh)
+            tool(mut v,colors,"appearance",if s.pane.light {"moon"}else{"sun.max"},.ToggleTheme)
+            tool(mut v,colors,"help","keyboard",.Help)
+            tool(mut v,colors,"account","person.crop.circle",.ChooseAccount)
+        }
+        return
+    }
+    v.col("rail",ui.Box {w:.Fixed(rail_width(s)),h:.Fill,style:panel,pad:ui.Insets.xy(8.0,10.0),gap:8.0}) {mut v =>
+        v.row("brand",ui.Box {h:.Fixed(34.0),align:.Center,gap:6.0,pad:ui.Insets.xy(10.0,0.0)}) {mut v =>
+            symbol(mut v,"mark","drop.fill",colors.brand)
+            v.text("brand","Blood Mail",active)
+            v.space()
+            symbol(mut v,"previous","chevron.left",if s.navigation.past.is_empty() {colors.border}else{colors.text})
+            if !s.navigation.past.is_empty() {v.on_click(.History(false))}
+            symbol(mut v,"next","chevron.right",if s.navigation.future.is_empty() {colors.border}else{colors.text})
+            if !s.navigation.future.is_empty() {v.on_click(.History(true))}
+            tool(mut v,colors,"collapse","sidebar.left",.ToggleRail)
+            symbol(mut v,"refresh","arrow.clockwise",colors.secondary)
+            v.on_click(.Refresh)
+        }
+        v.row("compose",ui.Box {h:.Fixed(40.0),style:box,pad:ui.Insets.xy(10.0,0.0),gap:10.0,align:.Center}) {mut v =>
+            v.on_click(.New)
+            symbol(mut v,"pen","square.and.pencil",colors.accent)
+            if s.minimized is .Some(d) {
+                let detail=if d.sync is .Review || d.sync is .Conflict || d.sync is .Local {save_label(d,s.offline)}
+                    else if !d.subject.trim().is_empty() {d.subject.clone()}
+                    else if !d.to.is_empty() {d.to.clone()}else{"No subject"}
+                v.col("resume",ui.Box {w:.Fill,h:.Hug}) {mut v =>
+                    v.text("compose","Resume draft",normal)
+                    v.text_box("subject",detail,.Fill,.Fixed(16.0),muted)
+                }
+            }else{
+                v.text("compose","Compose",normal)
+                v.space()
+            }
+            v.text("key","C",muted)
+        }
+        v.scroll("folders",ui.Box {h:.Fill,gap:2.0}) {mut v =>
+            for i in 0..TITLES.len() {
+                if i>0 && !s.more && i!=s.folder && !(sample_active(s) && (i==2 || i==3)) {continue}
+                let current=s.folder==i && s.label.is_none()
+                v.row("folder$i",ui.Box {h:.Fixed(32.0),align:.Center,gap:10.0,pad:ui.Insets.xy(10.0,0.0),style:if current {sel}else{hover}}) {mut v =>
+                    v.on_click(.Folder(i))
+                    symbol(mut v,"symbol",GLYPHS[i],if current {colors.accent}else{colors.secondary})
+                    v.text("label",TITLES[i],if current {active}else{normal})
+                    v.space()
+                    if i==SNOOZED && !s.mail.reminders.is_empty() {v.text("count","${s.mail.reminders.len()}",blue)}
+                    if i==0 { v.text("count","${s.visible.unread}",blue) }
+                }
+            }
+            v.row("more",ui.Box {h:.Fixed(36.0),align:.Center,pad:ui.Insets.xy(10.0,0.0),style:hover}) {mut v =>
+                v.on_click(.More)
+                v.text("label",if s.more {"Less"}else{"More"},muted)
+                v.space()
+                symbol(mut v,"arrow",if s.more {"chevron.down"}else{"chevron.right"},colors.secondary)
+            }
+            if s.more {
+                chip(mut v,colors,"schedule","Scheduled",.Scheduled)
+            }
+            if !s.mail.folders.is_empty() {
+                v.text("folders","Folders",muted)
+                for i in 0..s.mail.folders.len() {
+                    let folder=s.mail.folders[i]
+                    let current=s.folder==CUSTOM_FOLDER && s.label.is_none() && s.custom==folder.id
+                    v.row("custom$i",ui.Box {h:.Fixed(31.0),align:.Center,gap:10.0,pad:ui.Insets.xy(10.0,0.0),style:if current {sel}else{hover}}) {mut v =>
+                        v.on_click(.BrowseFolder(folder.id.clone()))
+                        symbol(mut v,"icon","folder",colors.secondary)
+                        v.text("name",short(folder.name,25),normal)
+                    }
+                }
+            }
+            if !s.labels.is_empty() {
+                v.row("labels",ui.Box {h:.Fixed(36.0),align:.Center,pad:ui.Insets.xy(10.0,0.0)}) {mut v =>
+                    v.text("label",if outlook_labels(s) {"Categories"}else{"Labels"},muted)
+                    v.space()
+                    tool(mut v,colors,"add","plus",.Tag(.New))
+                }
+            }
+            for i in 0..s.labels.len() {
+                let l=s.labels[i]
+                v.row("label$i",ui.Box {h:.Fixed(31.0),align:.Center,gap:10.0,pad:ui.Insets.xy(10.0,0.0),style:if s.label==.Some(i) {sel}else{hover}}) {mut v =>
+                    v.on_click(.Label(i))
+                    v.rect("bullet",ui.Box {w:.Fixed(10.0),h:.Fixed(10.0),style:surface(mut v,tag_color(l,colors.bullet),5.0)})
+                    v.text("label",short(l.name,27),normal)
+                }
+            }
+        }
+        v.row("utilities",ui.Box {h:.Fixed(32.0),align:.Center,gap:6.0}) {mut v =>
+        v.row("keys",ui.Box {w:.Fill,h:.Fixed(30.0),align:.Center,gap:10.0,pad:ui.Insets.xy(10.0,0.0),style:hover}) {mut v =>
+            v.on_click(.Help)
+            symbol(mut v,"icon","keyboard",colors.secondary)
+            v.text("label","Keyboard shortcuts",normal)
+            v.space()
+            v.text("hint","?",muted)
+        }
+        tool(mut v,colors,"appearance",if s.pane.light {"moon"}else{"sun.max"},.ToggleTheme)
+        }
+        if sample_active(s) {
+            v.row("sample",ui.Box {h:.Fixed(28.0),align:.Center}) {mut v =>
+                v.text("state","Demo · Local only",blue)
+            }
+        }else if s.offline {
+            let status=if s.mail.edits.is_empty() {"Offline · saved mail"} else {"Offline · ${s.mail.edits.len()} queued"}
+            v.row("offline",ui.Box {h:.Fixed(28.0),align:.Center,gap:8.0,style:hover}) {mut v =>
+                v.on_click(.Refresh)
+                v.text("state",status,blue)
+                v.space()
+                v.text("sync","Retry",normal)
+            }
+        }
+        if !s.server.error.is_empty() { v.text("error",short(s.server.error,32),font(mut v,colors.danger,12.0,false)) }
+        if !s.notice.is_empty() { v.text("notice",s.notice,blue) }
+        if !s.offline && s.sending.status!="accepted" && s.undo is .Some(prior) && prior.action is .Filing(_,partial) {
+            v.row("undo-move",ui.Box {h:.Fixed(30.0),align:.Center,pad:ui.Insets.xy(8.0,0.0),style:hover}) {mut v =>
+                v.on_click(.Undo)
+                v.text("result",if partial {"Partial move"}else{"Moved"},normal)
+                v.space()
+                v.text("undo","Undo   Z",blue)
+            }
+        }
+        v.rect("rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,colors.divider,0.0)})
+        if s.accounts.len()>1 {
+            v.row("combined",ui.Box {h:.Fixed(30.0),align:.Center,gap:10.0,pad:ui.Insets.xy(8.0,0.0),style:hover}) {mut v =>
+                v.on_click(.CombinedInbox)
+                symbol(mut v,"inboxes","tray.2",colors.text)
+                v.text("title","Combined inbox",normal)
+            }
+        }
+        if !s.accounts.is_empty() {
+            v.row("account",ui.Box {h:.Fixed(42.0),align:.Center,gap:10.0,pad:ui.Insets.xy(8.0,0.0)}) {mut v =>
+                v.on_click(.ChooseAccount)
+                symbol(mut v,"user","person.crop.circle",colors.text)
+                v.col("address",ui.Box {gap:3.0}) {mut v =>
+                    v.text("title","Inbox Zero",normal)
+                    v.text("email",short(s.accounts[0].email,23),muted)
+                }
+            }
+        }
+    }
+}
+fn checkbox(mut v:ui.View<Msg>,colors:Palette,checked:bool,i:u64) {
+    symbol(mut v,"check",if checked {"checkmark.square.fill"}else{"square"},if checked {colors.accent}else{colors.secondary})
+    v.on_click(.Toggle(i))
+}
+
+fn inbox_toolbar(s:State,colors:Palette,paired:bool,mut v:ui.View<Msg>) {
+    let width=pane_space(s,v.width())
+    let input=v.style(ui.Style {bg:.Some(color(colors.card)),color:.Some(color(colors.text)),radius:8.0,pad:ui.Insets.xy(10.0,0.0)})
+    v.row("top",ui.Box {h:.Fixed(56.0),align:.Center,pad:ui.Insets.xy(12.0,0.0),gap:16.0}) {mut v =>
+        v.field("search","Search mail",s.search,ui.FieldSpec {h:.Fixed(32.0),style:input},search_edit)
+        v.on_key(.Enter,ui.Mods {},.SearchNow)
+        v.on_key(.Escape,ui.Mods {},.Back)
+        if pane_width(width,s.pane.width)>0.0 {
+            tool(mut v,colors,"layout",if paired {"list.bullet"}else{"rectangle.split.2x1"},.SetPane(if paired {.List}else{.Pinned}))
+        }
+        tool(mut v,colors,"options","slider.horizontal.3",.ViewOptions)
+        chip(mut v,colors,"suggestions","Filters   ⌘F",.Suggestions)
+        symbol(mut v,"sync","arrow.clockwise",colors.secondary)
+        v.on_click(.Refresh)
+    }
+}
+
+fn inbox(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let normal=font(mut v,colors.text,14.0,false)
+    let strong=font(mut v,colors.text,14.0,true)
+    let muted=font(mut v,colors.secondary,14.0,false)
+    let small=font(mut v,colors.secondary,12.0,false)
+    let line=surface(mut v,colors.rowLine,0.0)
+    let focus=surface(mut v,colors.rowFocus,0.0)
+    let plain=v.style(ui.Style {hover_bg:.Some(color(colors.card)),clip_children:true})
+    let accent=surface(mut v,colors.accent,0.0)
+    let width=pane_space(s,v.width())
+    let viewport=list_height(v.height())
+    let draft_style=font(mut v,colors.accent,13.0,true)
+    let tag_style=surface(mut v,0xd2e3fc,5.0)
+    let tag_text=font(mut v,0x253f62,11.0,true)
+    let sender_w=std.num.min(256.0,std.num.max(108.0,(width-256.0)*0.26))
+    v.col("main",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+        inbox_toolbar(s,colors,false,mut v)
+        v.row("tabs",ui.Box {h:.Fixed(37.0),align:.Center,pad:ui.Insets.xy(12.0,0.0),gap:TAB_GAP}) {mut v =>
+            if !s.checked.is_empty() {
+                v.text("selection","${s.checked.len()} selected",strong)
+                if s.folder==SNOOZED {chip(mut v,colors,"wake","Unsnooze",.Unsnooze)}
+                else {chip(mut v,colors,"archive","Archive",.Change("archive"))}
+                chip(mut v,colors,"read","Mark read",.Change("read"))
+                chip(mut v,colors,"trash","Trash",.Change("trash"))
+                chip(mut v,colors,"cancel","Clear",.Back)
+                if s.folder!=3 && v.width()>530.0 {chip(mut v,colors,"move","Move to…",.MovePicker)}
+            } else if !s.search.is_empty() {
+                match s.search_phase {
+                    .Queued | .Waiting => v.text("query","Searching provider…    ${s.visible.threads.len()} saved",muted)
+                    .Invalid(reason) => v.text("invalid",reason,muted)
+                    .Retry => {
+                        chip(mut v,colors,"retry","Retry search",.SearchNow)
+                        v.text("failed","Search interrupted · keeping ${s.visible.threads.len()} previous results",muted)
+                    }
+                    .Complete => v.text("query","Search results    ${s.visible.threads.len()}",strong)
+                    .Local => v.text("query","Saved mail    ${s.visible.threads.len()}",strong)
+                }
+            }
+            else if s.label is .Some(i) { v.text("label",s.labels[i].name,strong) }
+            else if s.folder==0 {
+                split_strip(s,mut v,std.num.max(120.0,width-280.0),normal,muted,accent)
+            } else if s.folder==SNOOZED && s.mail.reminders_stale {
+                v.text("folder","Snoozed   ·   Reminders unavailable, showing last sync",strong)
+                chip(mut v,colors,"retry","Retry",.Refresh)
+            } else { v.text("folder",folder_title(s),strong) }
+        }
+        v.scroll("list",ui.Box {h:.Fill}) {mut v =>
+            let span=list_range(s.layout,viewport)
+            let first=span.first
+            let end=std.num.min(s.visible.threads.len(),span.end)
+            if first>0 { v.spacer("before",.Fill,.Fixed(s.layout.offsets[first].to_f32())) }
+            let today=s.layout.today
+            for i in first..end {
+                let t=s.visible.threads[i]
+                let m=s.mail.items[t.members[0]]
+                let date_time=row_time(t,s.mail)
+                let day=local_day(s.zone,date_time)
+                let end_y=if i+1<s.layout.offsets.len() {s.layout.offsets[i+1]}else{s.layout.total}
+                if end_y-s.layout.offsets[i]>row_height(s.pane.expanded)+1 {
+                    let title=group_label(s.zone,today,date_time)
+                    v.row("day$i",ui.Box {h:.Fixed(42.0),align:.Center,pad:ui.Insets.xy(52.0,0.0)}) {mut v =>
+                        v.text("day",title,muted)
+                    }
+                }
+                let chosen=s.checked.contains(t.id)
+                let style=if t.unread {strong}else{normal}
+                let sender=participants(s,t)
+                let preview=list_preview(t,s.mail,if s.pane.expanded {240u64}else{72u64})
+                let badges=row_labels(t,s.mail.items,s.labels)
+                let count=if t.bundle is .Some(b) && b.folded {b.size}else if m.roles.contains("draft") {1u64}else{t.members.len()+t.drafts.len()}
+                let subject=if folded_bundle(t) {bundle_summary(t,s.mail)}else{conversation_title(t,s.mail)}
+                let height=row_height(s.pane.expanded).to_f32()
+                v.row("mail$i",ui.Box {h:.Fixed(height),align:.Center,style:if i==s.cursor || chosen {focus}else{plain}}) {mut v =>
+                    v.on_click(.Open(i))
+                    v.rect("focus",ui.Box {w:.Fixed(2.0),h:.Fixed(height-8.0),style:if s.cursor==i {accent}else{plain}})
+                    v.row("check",ui.Box {w:.Fixed(50.0),align:.Center,gap:5.0,pad:ui.Insets.xy(8.0,0.0)}) {mut v =>
+                        checkbox(mut v,colors,chosen,i)
+                        if t.unread { v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:surface(mut v,colors.accent,3.0)}) }
+                    }
+                    v.col("content",ui.Box {w:.Fill,h:.Hug,gap:4.0}) {mut v =>
+                        v.row("heading",ui.Box {w:.Fill,h:.Fixed(20.0),align:.Center}) {mut v =>
+                            v.row("sender",ui.Box {w:.Fixed(sender_w),h:.Fixed(20.0),align:.Center,gap:5.0,style:plain}) {mut v =>
+                                if t.bundle is .Some(b) {
+                                    if b.first {tool(mut v,colors,"disclose",if b.folded {"chevron.right"}else{"chevron.down"},.ToggleGroup(i))}
+                                    else {v.spacer("indent",.Fixed(26.0),.Fixed(1.0))}
+                                }
+                                v.text("name",short(sender,if !t.drafts.is_empty() {18}else{28}),style)
+                                if !t.drafts.is_empty() { v.text("draft","Draft",draft_style) }
+                                if count>1 { v.text("count","$count",small) }
+                            }
+                            v.row("summary",ui.Box {w:.Fill,gap:10.0,align:.Center,pad:ui.Insets.xy(10.0,0.0),style:plain}) {mut v =>
+                                if !badges.is_empty() {
+                                    let label=s.labels[badges[0]]
+                                    let background=badge_color(label)
+                                    v.row("badge",ui.Box {w:.Hug,h:.Fixed(18.0),align:.Center,pad:ui.Insets.xy(6.0,0.0),style:surface(mut v,background,5.0)}) {mut v =>
+                                        v.text("label",short(label.name,18),tag_text)
+                                    }
+                                    if badges.len()>1 {v.text("others","+${badges.len()-1}",small)}
+                                }
+                                if s.pane.expanded {
+                                    v.text_box("subject",subject,.Fill,.Fixed(18.0),style)
+                                } else {
+                                    v.text("subject",short(subject,46),style)
+                                    v.text_box("preview",preview,.Fill,.Fixed(18.0),muted)
+                                }
+                            }
+                            if !folded_bundle(t) && t.drafts.is_empty() {
+                                if message_code(m,s.labels) is .Some(code) {
+                                    v.row("copy",ui.Box {w:.Hug,h:.Fixed(20.0),gap:5.0,align:.Center,pad:ui.Insets.xy(8.0,3.0),style:tag_style}) {mut v =>
+                                        v.on_click(.CopyCode(code.clone()))
+                                        symbol(mut v,"icon","doc.on.doc",0x253f62)
+                                        v.text("code",code,tag_text)
+                                    }
+                                }
+                            }
+                            if has_attachment(t,s.mail.items) {symbol(mut v,"attached","paperclip",colors.secondary)}
+                            if t.wake>0 {chip(mut v,colors,"wake",mail_date(s.zone,t.wake,"%b %d  %H:%M"),.Open(i))}
+                            else {v.text_box("date",mail_date(s.zone,m.time,if day==today {"%H:%M"}else{"%b %d"}),.Fixed(65.0),.Hug,small)}
+                        }
+                        if s.pane.expanded {v.text_box("snippet",preview,.Fill,.Fixed(18.0),muted)}
+                    }
+                }
+                v.rect("sep$i",ui.Box {h:.Fixed(1.0),style:line})
+            }
+            if end<s.layout.offsets.len() { v.spacer("after",.Fill,.Fixed((s.layout.total-s.layout.offsets[end]).to_f32())) }
+            if s.visible.threads.is_empty() && s.server.error.is_empty() && !searching(s.search_phase) && !(s.search_phase is .Retry) && !(s.search_phase is .Invalid(_)) {
+                v.col("empty",ui.Box {w:.Fill,gap:10.0,pad:ui.Insets.all(40.0),align:.Center}) {mut v =>
+                    symbol(mut v,"icon","tray",colors.secondary)
+                    if !s.search.is_empty() {
+                        v.text("summary","No matching conversations",strong)
+                        chip(mut v,colors,"clear","Clear search",.Back)
+                    } else if s.folder==0 && s.label.is_none() && s.split<s.splits.len() {
+                        v.text("summary","No conversations in ${s.splits[s.split].name}",strong)
+                        for i in 0..s.splits.len() {
+                            if s.splits[i].filters.is_empty() && s.splits[i].id!="other-inbox" {
+                                if s.split!=i {chip(mut v,colors,"all","View all mail in Inbox",.Tab(i))}
+                                break
+                            }
+                        }
+                    } else if s.folder==SNOOZED && s.label.is_none() {
+                        v.text("summary",if s.mail.reminders.is_empty() {"No snoozed conversations"}else{"Snoozed messages unavailable in saved mail"},strong)
+                        chip(mut v,colors,"inbox","Back to Inbox",.Folder(0))
+                    } else { v.text("summary","No conversations",strong) }
+                }
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    if s.panel is .Setup(form) {setup_view(form,s.notice,mut v);return}
+    if s.panel is .Locked || s.panel is .Welcome || s.panel is .Authorizing(_) {welcome_view(s,mut v);return}
+    if s.panel is .SignedOut || s.panel is .Cleanup(_) {signed_out_view(s,mut v);return}
+    let colors=palette(s.pane.light)
+    if !s.writing {shortcuts(s,mut v)}
+    v.stack("window",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+    if !s.detached {mailbox_view(s,mut v)}
+    if s.writing { composer(s,mut v) }
+    if s.panel is .Tracking(p) {draw_tracking(s,p,mut v,colors)}
+    if s.panel is .SendReview(review) {review_view(review,colors,mut v)}
+    if s.panel is .Commands(menu) {
+        if menu.kind is .Combined {draw_combined(s,menu,colors,mut v)}
+        else {draw_menu(s,menu,colors,mut v)}
+    }
+    if s.sending.status=="uncertain" {
+        v.row("pending",ui.Box {w:.Fill,h:.Fill,align:.End,justify:.Center,pad:ui.Insets.all(22.0)}) {mut v =>
+            v.text("checking","Checking delivery · Please wait before resending",font(mut v,colors.accent,14.0,true))
+        }
+    }
+    if s.sending.status=="accepted" {
+        v.row("toast",ui.Box {w:.Fill,h:.Fill,align:.End,justify:.Center,pad:ui.Insets.all(22.0)}) {mut v =>
+            chip(mut v,colors,"undo",if sample_active(s) {"Saving to demo Sent…    Undo   Z"}else{"Sending message…    Undo"},.Undo)
+        }
+    }
+    }
+}
+
+fn mailbox_view(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let root=surface(mut v,colors.background,0.0)
+    v.row("app",ui.Box {w:.Fill,h:.Fill,style:root}) {mut v =>
+        sidebar(s,mut v)
+        v.rect("line",ui.Box {w:.Fixed(1.0),h:.Fill,style:surface(mut v,colors.divider,0.0)})
+        if !(s.panel is .Mail) && !(s.panel is .Commands(_)) && !(s.panel is .Tracking(_)) && !(s.panel is .SendReview(_)) { panel_view(s,mut v) } else if s.selected is .Some(i) {
+            if split_reader(s,v.width()) {pane_list(s,mut v)}
+            reader(s,mut v,i)
+        } else if split_reader(s,v.width()) {
+            pane_list(s,mut v)
+            empty_reader(s,colors,mut v)
+        } else if s.combined.pane.is_some() {pane_list(s,mut v)}else{inbox(s,mut v)}
+    }
+}
+
+fn tool(mut v:ui.View<Msg>,colors:Palette,key:str,icon:str,move msg:Msg) {
+    let box=v.style(ui.Style {radius:6.0,hover_bg:.Some(color(colors.divider))})
+    v.row(key,ui.Box {w:.Fixed(32.0),h:.Fixed(32.0),align:.Center,justify:.Center,style:box}) {mut v =>
+        symbol(mut v,"icon",icon,colors.text)
+    }
+    v.on_click(move msg)
+}
+
+fn reader(s:State,mut v:ui.View<Msg>,i:u64) {
+    let colors=palette(s.pane.light)
+    let t=s.visible.threads[i]
+    let m=s.mail.items[t.members[0]]
+    let small=font(mut v,colors.secondary,12.0,false)
+    let bold=font(mut v,colors.text,14.0,true)
+    let paired=split_reader(s,v.width())
+    let title=font(mut v,colors.text,if paired {19.0}else{23.0},true)
+    let margin=if paired {15.0}else{std.num.max(20.0,(pane_space(s,v.width())-976.0)*0.5)}
+    let list_width=if paired {pane_width(pane_space(s,v.width()),s.pane.width)+6.0}else{0.0}
+    // Deduct the rail divider, focus stripe and both layers of card padding.
+    let body_width=v.width()-rail_width(s)-list_width-2.0*margin-84.0
+    v.col("reader",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(margin,0.0)}) {mut v =>
+        v.row("tools",ui.Box {h:.Fixed(67.0),align:.Center,gap:5.0}) {mut v =>
+            if !paired {tool(mut v,colors,"back","arrow.left",.Back)}
+            tool(mut v,colors,"pane",if paired {"arrow.up.left.and.arrow.down.right"}else{"rectangle.split.2x1"},reader_layout_action(s))
+            v.text_box("title",conversation_title(t,s.mail),.Fill,.Fixed(30.0),title)
+            if t.members.len()>1 {
+                tool(mut v,colors,"messages",if s.folded.is_empty() {"chevron.up.chevron.down"}else{"chevron.down.chevron.up"},.ToggleMessages)
+            }
+            if s.folder==SNOOZED {chip(mut v,colors,"wake","Unsnooze",.Unsnooze)}
+            else {tool(mut v,colors,"archive","archivebox",.Change(if s.folder==4 {"unarchive"}else{"archive"}))}
+            tool(mut v,colors,"mail","envelope",.Change(if t.unread {"read"}else{"unread"}))
+            tool(mut v,colors,"star",if t.starred {"star.fill"}else{"star"},.Change(if t.starred {"unstar"}else{"star"}))
+            tool(mut v,colors,"label","tag",.Labels)
+            tool(mut v,colors,"snooze","clock",.WakePicker)
+            tool(mut v,colors,"trash",if s.folder==7 {"arrow.uturn.left"}else{"trash"},.Change(if s.folder==7 {"restore_from_trash"}else{"trash"}))
+            tool(mut v,colors,"reply","arrowshape.turn.up.left",.Reply)
+            if s.folder!=3 {tool(mut v,colors,"move","folder",.MovePicker)}
+        }
+        v.scroll("conversation${t.id}",ui.Box {h:.Fill,gap:9.0}) {mut v =>
+            if t.wake>0 {
+                chip(mut v,colors,"reminder","Snoozed until ${mail_date(s.zone,t.wake,"%b %d, %Y  ·  %H:%M")}   ·   Change",.WakePicker)
+            }
+            for n in 0..t.members.len() {
+                let index=reader_member(t.members,n)
+                let item=s.mail.items[index]
+                let name=if sent_by_me(item,s.accounts[0].email) {"Me"}else{name_of(item)}
+                let folded=s.folded.contains(item.id)
+                let card=surface(mut v,colors.card,6.0)
+                v.row("msg$n",ui.Box {style:card}) {mut v =>
+                    v.rect("stripe",ui.Box {w:.Fixed(3.0),h:.Fill,style:surface(mut v,if n==s.focus {colors.accent}else{colors.card},1.5)})
+                    v.col("copy",ui.Box {w:.Fill,pad:ui.Insets.xy(15.0,14.0),gap:14.0}) {mut v =>
+                        v.row("header",ui.Box {align:.Center,gap:9.0}) {mut v =>
+                            v.on_click(.Fold(n))
+                            v.row("profile",ui.Box {w:.Fixed(23.0),h:.Fixed(16.0),align:.Center,justify:.Center}) {mut v =>
+                                v.on_click(.Sender(.Open(n)))
+                                symbol(mut v,"avatar","person.crop.circle.fill",colors.accent)
+                            }
+                            v.text("sender",if paired || folded {short(name,23)}else{name.clone()},bold)
+                            if folded {
+                                v.text_box("preview",preview_text(item,160),.Fill,.Fixed(18.0),small)
+                            } else {
+                                v.text("to",if name=="Me" && !item.to.is_empty() {"to ${address(item.to[0])}"}else{"to me"},small)
+                                v.space()
+                            }
+                            v.row("why",ui.Box {w:.Fixed(24.0),h:.Fixed(16.0),align:.Center,justify:.Center}) {mut v =>
+                                v.on_click(.Reason(n))
+                                symbol(mut v,"rules","bolt",colors.secondary)
+                            }
+                            v.row("addresses",ui.Box {w:.Fixed(32.0),h:.Fixed(16.0),align:.Center,justify:.Center}) {mut v =>
+                                v.on_click(.Headers(n))
+                                symbol(mut v,"info","info.circle",if s.headers==item.id {colors.accent}else{colors.secondary})
+                            }
+                            v.text("date",mail_date(s.zone,item.time,"%b %d, %Y  ·  %H:%M"),small)
+                            symbol(mut v,"fold",if folded {"chevron.right"}else{"chevron.down"},colors.secondary)
+                        }
+                        if !folded {v.col("detail",ui.Box {pad:ui.Insets.xy(25.0,1.0),gap:8.0}) {mut v =>
+                            if s.headers==item.id {
+                                show_headers(mut v,item,s.accounts[0].email,colors)
+                                if open_key(s,n).is_some() {chip(mut v,colors,"opens","Message opens",.Opens(n))}
+                                v.row("tools",ui.Box {gap:8.0}) {mut v =>
+                                    chip(mut v,colors,"original","Show original",.Original(n,false))
+                                    chip(mut v,colors,"eml","Download message",.Original(n,true))
+                                    chip(mut v,colors,"translate","Translate   ⇧ T",.Translate(.Open(n)))
+                                }
+                            }
+                            if item.invitation {chip(mut v,colors,"invite","Calendar invitation   ⇧ I",.Meeting(.Open(n)))}
+                            render_body(s,item,n,body_width,mut v)
+                            for j in 0..item.files.len() {
+                                v.row("file$j",ui.Box {gap:9.0,align:.Center}) {mut v =>
+                                    symbol(mut v,"icon","paperclip",colors.secondary)
+                                    chip(mut v,colors,"preview",short(item.files[j].filename,40),.PreviewFile(index,j))
+                                    tool(mut v,colors,"save","arrow.down.to.line",.Download(index,j))
+                                }
+                            }
+                        }}
+                    }
+                }
+            }
+            if !m.roles.contains("draft") {
+                for j in 0..t.drafts.len() {
+                    let d=s.mail.items[t.drafts[j]]
+                    let key=if j<9 {"   ⌘${j+1}"}else{""}
+                    v.row("draft$j",ui.Box {gap:10.0,align:.Center}) {mut v =>
+                        chip(mut v,colors,"edit","Edit draft$key",.Edit(d.id.clone()))
+                        v.text_box("preview",preview_text(d,80),.Fill,.Fixed(18.0),small)
+                    }
+                }
+            }
+            v.row("actions",ui.Box {gap:8.0,pad:ui.Insets.xy(0.0,9.0)}) {mut v =>
+                if m.roles.contains("draft") { chip(mut v,colors,"edit","Edit draft",.Edit(m.id.clone())) }
+                else {
+                    chip(mut v,colors,"reply","Reply   R",.Reply)
+                    chip(mut v,colors,"all","Reply all",.ReplyAll)
+                    chip(mut v,colors,"forward","Forward",.Forward)
+                    chip(mut v,colors,"spam",if s.folder==6 {"Not spam"}else{"Spam"},.Change(if s.folder==6 {"not_spam"}else{"spam"}))
+                }
+            }
+        }
+    }
+}
+
+fn cc_edit(move t:str)->Msg { .Cc(move t) }
+fn bcc_edit(move t:str)->Msg { .Bcc(move t) }
+
+fn composer(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    let normal=font(mut v,colors.text,14.0,false)
+    let field=v.style(ui.Style {bg:.Some(color(colors.background)),color:.Some(color(colors.text)),font:ui.Font.sized(14.0,0u8),pad:ui.Insets.xy(4.0,5.0)})
+    let shell=v.style(ui.Style {bg:.Some(color(colors.background)),border:.Some(color(colors.composeBorder)),border_w:1.0,radius:12.0,clip_children:true})
+    let field_spec=ui.FieldSpec {style:field,h:.Fixed(36.0)}
+    let w=if s.detached {v.width()}else{std.num.min(v.width()-32.0,608.0)}
+    let h=if s.detached {v.height()}else{std.num.min(v.height()-44.0,670.0)}
+    v.row("composeLayer",ui.Box {style:v.style(ui.Style {overlay:true}),w:.Fill,h:.Fill,align:.End,justify:.End,pad:ui.Insets.all(if s.detached {0.0}else{16.0})}) {mut v =>
+        v.stack("composeStack",ui.Box {w:.Fixed(w),h:.Fixed(h)}) {mut v =>
+            v.col("dialog",ui.Box {style:shell,w:.Fixed(w),h:.Fixed(h),gap:5.0,pad:ui.Insets.xy(15.0,10.0)}) {mut v =>
+                shortcuts(s,mut v)
+                v.row("head",ui.Box {h:.Fixed(36.0),align:.Center}) {mut v =>
+                    v.text("heading",if s.draft.replyId.is_some() {"Reply"}else{"New message"},font(mut v,colors.text,14.0,true))
+                    if s.directory is .Reconnect(_) {v.space()}
+                    else {identity_controls(s,colors,mut v)}
+                    if !s.offline && s.directory is .Reconnect(owner) && owner==s.server.account {
+                        chip(mut v,colors,"reconnect","Reconnect contacts",.LinkAccount(.Reconnect(owner.clone())))
+                    }
+                    v.text("sync",if sample_active(s) {"Demo · Local only"}else{save_label(s.draft,s.offline)},font(mut v,colors.secondary,12.0,false))
+                    v.spacer("gap",.Fixed(10.0),.Fixed(1.0))
+                    chip(mut v,colors,"discard","Discard edits",.ReviewEdits)
+                    if s.detached {chip(mut v,colors,"dock","Return to mailbox",.PopOut)}
+                    else {tool(mut v,colors,"popOut","arrow.up.right",.PopOut)}
+                    tool(mut v,colors,"close","minus",.Close)
+                }
+                v.rect("rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,colors.divider,0.0)})
+                v.row("recipients",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                    v.text("label","To",normal)
+                    v.field("to","",s.draft.to,field_spec,to_edit)
+                    contact_keys(s,mut v,.To)
+                    chip(mut v,colors,"cc","Cc   Bcc",.Extra)
+                }
+                if s.extra {
+                    v.row("ccRow",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                        v.text("label","Cc",normal)
+                        v.field("cc","",s.draft.cc,field_spec,cc_edit)
+                        contact_keys(s,mut v,.Cc)
+                    }
+                    v.row("bccRow",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                        v.text("label","Bcc",normal)
+                        v.field("bcc","",s.draft.bcc,field_spec,bcc_edit)
+                        contact_keys(s,mut v,.Bcc)
+                    }
+                }
+                v.field("subject","Subject",s.draft.subject,field_spec,subject_edit)
+                    compose_keys(mut v)
+                if s.draft.table is .Some(layout) {table_editor(s,layout,mut v,field,colors,w-48.0)}
+                else if s.format_preview {preview_body(s.draft,mut v,colors,w-48.0)}
+                else {body_editor(s,mut v,field,w-48.0)}
+                if !s.draft.body_cids.is_empty() {
+                    if !s.body_display.logos.is_empty() {
+                        v.row("pictures",ui.Box {w:.Fill,h:.Hug,gap:8.0}) {mut v =>
+                            for pic in s.body_display.logos {picture_view(mut v,pic.block,"",pic.size,pic.id)}
+                        }
+                    }else {v.text("placeholder","Inline image",normal)}
+                }
+                format_bar(s,mut v,colors)
+                if !s.draft.signature_html.is_empty() || !s.draft.footer_html.is_empty() {signature_view(s,colors,w-48.0,mut v)}
+                if !s.draft.replyPreview.is_empty() {
+                    v.row("parent",ui.Box {w:.Fill,h:.Fixed(28.0),align:.Center,gap:9.0}) {mut v =>
+                        v.rect("quote",ui.Box {w:.Fixed(2.0),h:.Fixed(20.0),style:surface(mut v,colors.accent,1.0)})
+                        v.text_box("preview",s.draft.replyPreview,.Fill,.Fixed(17.0),font(mut v,colors.secondary,13.0,false))
+                    }
+                }
+                if !s.server.error.is_empty() { v.text("error",s.server.error,font(mut v,colors.danger,13.0,false)) }
+                if s.draft.upload is .Some(record) {
+                    v.row("interrupted",ui.Box {h:.Fixed(36.0),align:.Center,gap:10.0}) {mut v =>
+                        v.text_box("file","Interrupted · ${short(record.name,22)}",.Fill,.Fixed(20.0),normal)
+                        chip(mut v,colors,"retry","Recover upload",.RecoverUpload(true))
+                        chip(mut v,colors,"skip","Use server files",.RecoverUpload(false))
+                    }
+                } else if s.draft.files_unconfirmed {
+                    v.row("verify",ui.Box {h:.Fixed(36.0),align:.Center,gap:10.0}) {mut v =>
+                        if copy_required(s.draft) {
+                            v.text("warning","The original draft’s files could not be verified.",normal)
+                        }else{
+                            v.text("warning","Check attachments before sending",normal)
+                            chip(mut v,colors,"reload","Refresh attachments",.RefreshFiles)
+                        }
+                    }
+                } else if s.draft.forward is .Some(source) {
+                    v.row("forward-files",ui.Box {h:.Fixed(36.0),align:.Center,gap:10.0}) {mut v =>
+                        symbol(mut v,"icon","paperclip",colors.secondary)
+                        let state=if copy_required(s.draft) {"Original files"}else if s.offline {"Waiting for connection"}else if s.draft.sync is .Review {"Check forwarded files"}else{"Copying attachments"}
+                        v.text_box("files","$state · ${source.files.len()} · ${if source.files.is_empty() {""}else{short(source.files[0].filename,30)}}",.Fill,.Fixed(20.0),normal)
+                    }
+                } else if !s.draft.attachments.is_empty() {
+                    let height=std.num.min(3u64,s.draft.attachments.len()).to_f32()*36.0
+                    v.scroll("files",ui.Box {h:.Fixed(height)}) {mut v =>
+                        for i in 0..s.draft.attachments.len() {
+                            let file=s.draft.attachments[i]
+                            v.row("attachment$i",ui.Box {h:.Fixed(36.0),gap:10.0,align:.Center}) {mut v =>
+                                symbol(mut v,"icon","paperclip",colors.secondary)
+                                v.text_box("name",short(file.filename,38),.Fill,.Fixed(20.0),normal)
+                                let size=if file.size<1024 {"${file.size} B"}else{"${file.size/1024} KiB"}
+                                v.text("size",size,normal)
+                                if copy_required(s.draft) {
+                                    v.text("original","Read only",font(mut v,colors.secondary,13.0,false))
+                                }else{chip(mut v,colors,"remove","Remove",.RemoveFile(file.id.clone()))}
+                            }
+                        }
+                    }
+                }
+                if s.after_save is .Some(intent) {
+                    let status=if intent.delivery is .Later(_,_) {"Scheduling after save…   Editing cancels send."}else{"Sending after save…   Editing cancels send."}
+                    v.row("wait-send",ui.Box {h:.Fixed(43.0),align:.Center,gap:10.0}) {mut v =>
+                        v.text("wait",status,normal)
+                        v.space()
+                        chip(mut v,colors,"cancel-send","Cancel send   Esc",.Back)
+                    }
+                } else if copy_required(s.draft) {
+                    v.row("conflict",ui.Box {h:.Fixed(43.0),align:.Center,gap:10.0}) {mut v =>
+                        chip(mut v,colors,"copy","Save as new draft",.ForkDraft)
+                        let note=if !s.draft.attachments.is_empty() || s.draft.files_unconfirmed {"Reattach files to the new draft."}
+                            else if s.draft.sync is .Unsupported {"Original formatting stays in Drafts."}
+                            else {"Your edits are local until you save a copy."}
+                        v.text("note",note,normal)
+                    }
+                } else {
+                v.row("foot",ui.Box {h:.Fixed(43.0),align:.Center,gap:10.0}) {mut v =>
+                    v.row("send",ui.Box {style:surface(mut v,colors.primary,8.0),w:.Fixed(76.0),h:.Fixed(38.0),align:.Center,justify:.Center}) {mut v =>
+                        v.on_click(.Send)
+                        v.text("text","Send",font(mut v,0xffffff,14.0,true))
+                    }
+                    chip(mut v,colors,"save","Save draft",.Save)
+                    chip(mut v,colors,"later","Send in 1 hour",.Schedule)
+                    chip(mut v,colors,"plan","Send later…",.PickDelivery)
+                    v.space()
+                    if s.draft.body_cids.len()<BODY_IMAGE_LIMIT {chip(mut v,colors,"insert-image","Image",.Attach(true))}
+                    tool(mut v,colors,"file","paperclip",.Attach(false))
+                }
+                }
+            }
+            if s.contacts is .Some(menu) {contact_list(menu,colors,mut v,w)}
+        }
+    }
+}

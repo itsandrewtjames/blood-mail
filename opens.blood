@@ -1,0 +1,94 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct OpenReceipt {messageId:str,threadId:str,openCount:u64,firstOpenedAt:Option<str>,lastOpenedAt:Option<str>}
+@derive(Eq)
+struct OpenTicket {key:ReaderKey,sequence:u64}
+@derive(Copy)
+enum OpenPhase {Queued,Waiting,Offline,Failed,Untracked,Unopened,Opened(u64,u64,u64)}
+struct OpenPanel {ticket:OpenTicket,phase:OpenPhase}
+
+fn open_key(s:State,n:u64)->Option<ReaderKey> {
+    let key=reader_key(s,n) ?? return .None
+    let index=s.selected ?? return .None
+    let thread=s.visible.threads[index]
+    let m=s.mail.items[reader_member(thread.members,n)]
+    if sample_active(s) || key.thread.is_empty() || key.thread!=thread.id || !m.roles.contains("sent") || m.roles.contains("draft") {return .None}
+    .Some(move key)
+}
+
+fn show_opens(mut s:State,n:u64) {
+    let key=open_key(s,n) ?? return
+    s.focus=n
+    s.open_sequence+=1
+    s.panel=.Opens(OpenPanel {ticket:OpenTicket {key:move key,sequence:s.open_sequence},phase:if s.offline {.Offline}else{.Queued}})
+}
+
+fn decode_opens(data:str,key:ReaderKey)->OpenPhase fails {std.json.Bad} {
+    let map=std.json.Cursor.new(data).field("opens")?
+    let .Some(value)=map.get_field(key.message)? else {return .Untracked}
+    let row=value.decode<OpenReceipt>()?
+    if row.messageId!=key.message || row.threadId!=key.thread {return .Failed}
+    if row.openCount==0 {
+        if row.firstOpenedAt.is_some() || row.lastOpenedAt.is_some() {return .Failed}
+        return .Unopened
+    }
+    let first=std.time.parse_rfc3339(row.firstOpenedAt ?? return .Failed) ?? return .Failed
+    let last=std.time.parse_rfc3339(row.lastOpenedAt ?? return .Failed) ?? return .Failed
+    if first.ns<0 || last.ns<first.ns {return .Failed}
+    .Opened(row.openCount,(first.ns/1000000).to_u64(),(last.ns/1000000).to_u64())
+}
+
+fn fetch_opens(mut server:Server,key:ReaderKey)->OpenPhase needs {http.Client} {
+    if server.account!=key.owner {return .Failed}
+    server.error=""
+    let data=request(mut server,"/api/user/sent-message-opens?threadId=${url_part(key.thread)}","GET","")
+    if !server.error.is_empty() {return .Failed}
+    decode_opens(data,key) ?? .Failed
+}
+
+fn start_opens(mut s:State,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Opens(p)=s.panel else {return false}
+    if !(p.phase is .Queued) || s.offline || open_key(s,s.focus)!=.Some(p.ticket.key.clone()) {return false}
+    if requests.try_send(.Opens(s.server.clone(),p.ticket.clone())) is .Ok(_) {
+        s.panel=.Opens(OpenPanel {ticket:p.ticket.clone(),phase:.Waiting})
+        return true
+    }
+    false
+}
+
+fn accept_opens(mut s:State,ticket:OpenTicket,phase:OpenPhase)->bool {
+    let .Opens(p)=s.panel else {return false}
+    if !(p.phase is .Waiting) || p.ticket!=ticket || open_key(s,s.focus)!=.Some(ticket.key.clone()) {return false}
+    s.panel=.Opens(OpenPanel {ticket:ticket.clone(),phase:if s.offline {.Offline}else{phase}})
+    true
+}
+
+fn draw_opens(s:State,p:OpenPanel,mut v:ui.View<Msg>,colors:Palette) {
+    let .Some(i)=s.selected else {return}
+    if open_key(s,s.focus)!=.Some(p.ticket.key.clone()) {return}
+    let m=s.mail.items[reader_member(s.visible.threads[i].members,s.focus)]
+    let title=font(mut v,colors.text,22.0,true)
+    let body=font(mut v,colors.text,15.0,false)
+    let small=font(mut v,colors.secondary,13.0,false)
+    v.row("top",ui.Box {align:.Center,gap:10.0}) {mut v =>
+        v.text("title","Message opens",title)
+        v.space()
+        if !s.offline && !(p.phase is .Waiting || p.phase is .Queued) {chip(mut v,colors,"refresh","Refresh   R",.Opens(s.focus))}
+    }
+    v.text_box("subject",m.subject,.Fill,.Hug,body)
+    v.text("sent","Sent ${mail_date(s.zone,m.time,"%b %d, %Y  ·  %H:%M")}",small)
+    match p.phase {
+        .Queued | .Waiting=>v.text("pending","Checking for opens…",body)
+        .Failed=>v.text("failed","Couldn’t load open activity. Press R to retry.",body)
+        .Offline=>v.text("offline","Reconnect to check open activity.",body)
+        .Untracked=>v.text("missing","No tracking record for this message.",body)
+        .Unopened=>v.text("zero","No opens recorded yet.",body)
+        .Opened(count,first,last)=>{
+            v.text("count",if count==1 {"1 recorded open"}else{"$count recorded opens"},title)
+            v.text("first","First open   ${mail_date(s.zone,first,"%b %d, %Y  ·  %H:%M")}",body)
+            if count>1 {v.text("last","Last open   ${mail_date(s.zone,last,"%b %d, %Y  ·  %H:%M")}",body)}
+        }
+    }
+    v.text_box("note","Mail apps can load images automatically or block them. Opens can’t confirm who read a message.",.Fill,.Hug,small)
+}

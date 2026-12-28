@@ -1,0 +1,39 @@
+namespace bloodmail
+
+test "session cleanup removes staged and orphaned encrypted files without touching another login" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let other=server.clone()
+        other.cookie="session=b"
+        assert save_fixture(server,"first")
+        assert save_fixture(other,"other")
+        let .Some(ctx)=cache_context(server) else {assert false;return}
+        assert cache_put(ctx,"upload/abandoned","orphan")
+        let path=cache_path(ctx,"upload/abandoned")
+        std.sys.Fs.write("$path.new",[1u8,2u8])?
+        assert erase_session_files(ctx)
+        assert load_cache(server).is_none() && load_cache(other).is_some()
+        assert !(std.sys.Fs.exists(path)?)
+        assert !(std.sys.Fs.exists("$path.new")?)
+        assert erase_session_files(ctx)
+    }
+}
+
+test "sign out refuses a pending draft or send including work in a different mailbox" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let s=State {server:server.clone(),accounts:[Account {id:"a",email:"a@example.org"},Account {id:"b",email:"b@example.org"}]}
+        assert check_signout(s).is_empty()
+        s.minimized=.Some(Draft {subject:"unfinished"})
+        assert !check_signout(s).is_empty()
+        s.minimized=.None
+        s.sending.status="uncertain"
+        assert !check_signout(s).is_empty()
+        s.sending.status="confirmed"
+        server.account="b"
+        assert save_fixture(server,"local draft")
+        assert !check_signout(s).is_empty()
+    }
+}

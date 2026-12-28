@@ -1,0 +1,244 @@
+namespace bloodmail
+
+fn editor_key()->ui.Id {
+    ui.key("window").child("composeLayer").child("composeStack").child("dialog").child("editor")
+}
+
+fn line_key(d:Draft,i:u64) -> ui.Id {body_row_key(d,i,"ink$i")}
+
+fn body_row_key(d:Draft,i:u64,row:str)->ui.Id {
+    let editor=editor_key()
+    if d.table is .Some(layout) && layout.columns>0 {return editor.child("row${i/layout.columns}").child("cell$i").child(row).child("line$i")}
+    if list_kind(d,i)!=0 {return editor.child("item$i").child("paragraph").child(row).child("line$i")}
+    editor.child(row).child("line$i")
+}
+
+fn load_editor(mut s:State) {
+    s.history=BodyHistory {}
+    rebuild_lines(mut s)
+}
+
+fn rebuild_lines(mut s:State) {
+    s.body_range=.None
+    if !s.draft.cc.is_empty() || !s.draft.bcc.is_empty() {s.extra=true}
+    s.format_preview=false
+    s.active_line=0
+    s.typing_style=.None
+    s.lines.clear()
+    for line in s.draft.body.split("\n") {
+        s.lines.push(ui.TextField {value:line.clone()})
+    }
+    if s.lines.is_empty() { s.lines.push(ui.TextField {}) }
+}
+
+fn body_text(lines: Vec<ui.TextField>) -> str {
+    let text=""
+    for i in 0..lines.len() {
+        if i>0 {text.push("\n")}
+        text.push(lines[i].value)
+    }
+    move text
+}
+
+fn split_line(mut lines:Vec<ui.TextField>, i:u64) {
+    if i>=lines.len() {return}
+    let a=lines[i].selection.start()
+    let b=lines[i].selection.end()
+    let text=lines[i].value.clone()
+    let before=text[0..a].clone()
+    let after=text[b..text.len()].clone()
+    lines[i]=ui.TextField {value:move before}
+    lines.insert(i+1,ui.TextField {value:move after}) ?? return
+}
+
+fn join_line(mut lines:Vec<ui.TextField>, i:u64) {
+    if i==0 || i>=lines.len() {return}
+    let line=lines.remove(i) ?? return
+    let n=lines[i-1].value.len()
+    lines[i-1].value.push(line.value)
+    lines[i-1].selection=ui.FieldSelection {anchor:n,caret:n}
+    lines[i-1].rev+=1
+}
+
+fn body_editor(s:State,mut v:ui.View<Msg>,style:ui.StyleId,width:f32) {
+    v.scroll("editor",ui.Box {h:.Fill}) {mut v =>
+        let pos=0u64
+        let counter=Vec.new<u64>()
+        let colors=palette(s.pane.light)
+        let cursor=SpanCursor {}
+        for i in 0..s.lines.len() {
+            let label=if i==0 && s.draft.body.is_empty() {"Write a message…"}else{""}
+            let end=pos+s.lines[i].value.len()
+            let span=draft_span(s.draft,mut cursor,pos)
+            let bits=0u64
+            if pos==end && i==s.active_line {bits=s.typing_style ?? 0}
+            else if cursor.style<s.draft.formats.len() && s.draft.formats[cursor.style].end>=end {bits=span.bits}
+            let item=list_kind(s.draft,i)
+            let mark=nested_mark(item,mut counter)
+            if mark.is_empty() {body_field(s,mut v,style,i,label,bits,1,cursor,pos,width,false)}
+            else {
+                v.row("item$i",ui.Box {w:.Fill,align:.Start}) {mut v =>
+                    if list_depth(item)>0 {v.spacer("indent",.Fixed(list_depth(item).to_f32()*22.0),.Fixed(1.0))}
+                    v.text_box("marker",mark,.Fixed(marker_width(mark)),.Fixed(29.0),font(mut v,colors.text,14.0,false))
+                    v.col("paragraph",ui.Box {w:.Fill,h:.Hug}) {mut v =>
+                        body_field(s,mut v,style,i,label,bits,1,cursor,pos,width-marker_width(mark)-list_depth(item).to_f32()*22.0,false)
+                    }
+                }
+            }
+            pos=end+1
+        }
+    }
+}
+
+fn body_field(s:State,mut v:ui.View<Msg>,style:ui.StyleId,i:u64,label:str,bits:u64,step:u64,cursor:SpanCursor,pos:u64,width:f32,header:bool) {
+    let stops=Vec.new<ui.authority.GlyphStop>()
+    let parts=Vec.new<Fragment>()
+    let line=s.lines[i]
+    let highlight=s.body_range.is_some() && !line.selection.empty()
+    if !line.marked_line.is_empty() || !layout_paragraph(mut v,s.draft,cursor,pos,pos+line.value.len(),width,if header {BOLD}else{0u64},highlight,mut stops,mut parts) {
+        v.stack("ink$i",ui.Box {w:.Fill,h:.Fixed(29.0)}) {mut v =>
+            v.text_field("line$i",label,line,ui.FieldSpec {font:.Some(run_font(bits)),style,h:.Fixed(29.0)},|move change| Msg.Line(i,move change))
+            body_keys(s,mut v,i,pos,step,true,true)
+        }
+        return
+    }
+    let colors=palette(s.pane.light)
+    let rows=visual_lines(line.value,stops,width)
+    let active=visual_caret(rows,stops,line.selection.caret)
+    let field=v.style(ui.Style {bg:.Some(ui.Color.from_rgb(colors.background,0.0)),color:.Some(ui.Color.from_rgb(colors.text,0.0)),caret_ink:.Some(color(colors.text)),pad:ui.Insets.xy(4.0,5.0)})
+    let fragment=0u64
+    for n in 0..rows.len() {
+        let row=rows[n]
+        while fragment<parts.len() && parts[fragment].b<=row.first {fragment+=1}
+        let key=if n==active {"ink$i"}else{"wrap$i-$n"}
+        v.stack(key,ui.Box {w:.Fill,h:.Fixed(29.0)}) {mut v =>
+            if highlight || (n!=active && !line.selection.empty()) {
+                paint_row_selection(mut v,stops,row,line.selection)
+            }
+            paint_visual_line(mut v,line.value,colors,parts,fragment,stops,row)
+            let before=v.fields.len()
+            let spec=ui.FieldSpec {font:.Some(run_font(bits)),style:field,h:.Fixed(29.0)}
+            let offset=if n==active {0u64}else{stops[row.first].byte}
+            if n==active && highlight {
+                // The field host only paints the focused row. Paint the whole
+                // range together, including the frame before focus is restored.
+                let caret=line.selection.caret
+                let projected=ui.TextField {value:line.value.clone(),rev:line.rev,selection:ui.FieldSelection {anchor:caret,caret}}
+                v.text_field("line$i",label,projected,spec,|move change| Msg.Line(i,move change))
+            } else if n==active {
+                v.text_field("line$i",label,line,spec,|move change| Msg.Line(i,move change))
+            } else {
+                let slice=ui.TextField {value:line.value[offset..stops[row.last].byte].clone(),rev:line.rev}
+                v.text_field("line$i",label,slice,spec,|move change| Msg.Line(i,row_change(move change,offset)))
+            }
+            if v.fields.len()>before {
+                v.fields[before].first_stop=v.field_stops.len().to_u32()
+                v.fields[before].stop_count=(row.last-row.first+1).to_u32()
+                for j in row.first..row.last+1 {
+                    v.field_stops.push(ui.authority.GlyphStop {byte:stops[j].byte-offset,x:stops[j].x-stops[row.first].x})
+                }
+            }
+            body_keys(s,mut v,i,pos,step,n==0,n+1==rows.len())
+            if n==active {
+                if n>0 {
+                    let change=vertical_selection(rows,stops,n,n-1,line.selection.caret)
+                    if s.draft.table.is_none() {extend_key(s,mut v,i,pos,true,pos+change.selection.caret)}
+                    v.on_key(.Up,ui.Mods {},.Line(i,move change))
+                }
+                if n+1<rows.len() {
+                    let change=vertical_selection(rows,stops,n,n+1,line.selection.caret)
+                    if s.draft.table.is_none() {extend_key(s,mut v,i,pos,false,pos+change.selection.caret)}
+                    v.on_key(.Down,ui.Mods {},.Line(i,move change))
+                }
+            }
+        }
+    }
+}
+
+priv fn body_keys(s:State,mut v:ui.View<Msg>,i:u64,pos:u64,step:u64,first:bool,last:bool) {
+    compose_keys(mut v)
+    v.on_key(.Char(118),ui.Mods {cmd:true},.PasteBody(i))
+    v.on_key(.Char(98),ui.Mods {cmd:true},.Format(BOLD))
+    v.on_key(.Char(105),ui.Mods {cmd:true},.Format(ITALIC))
+    v.on_key(.Char(117),ui.Mods {cmd:true},.Format(UNDERLINE))
+    v.on_key(.Char(120),ui.Mods {cmd:true,shift:true},.Format(STRIKE))
+    v.on_key(.Char(122),ui.Mods {cmd:true},.Line(i,ui.FieldChange {operation:.Undo,selection:s.lines[i].selection}))
+    v.on_key(.Char(122),ui.Mods {cmd:true,shift:true},.Line(i,ui.FieldChange {operation:.Redo,selection:s.lines[i].selection}))
+    if s.draft.table.is_none() {
+        let anchor=if s.body_range is .Some(range) {range.anchor}else{pos+s.lines[i].selection.anchor}
+        let finish=pos+s.lines[i].value.len()
+        v.on_key(.Home,ui.Mods {},.BodyRange(pos,pos))
+        v.on_key(.End,ui.Mods {},.BodyRange(finish,finish))
+        v.on_key(.Home,ui.Mods {shift:true},.BodyRange(anchor,pos))
+        v.on_key(.End,ui.Mods {shift:true},.BodyRange(anchor,finish))
+        if first {
+            let target=if i==0 {0u64}else{pos-1-s.lines[i-1].value.len()+adjacent_column(s.lines[i],s.lines[i-1])}
+            extend_key(s,mut v,i,pos,true,target)
+        }
+        if last {
+            let end=pos+s.lines[i].value.len()
+            let target=if i+1==s.lines.len() {end}else{end+1+adjacent_column(s.lines[i],s.lines[i+1])}
+            extend_key(s,mut v,i,pos,false,target)
+        }
+        if s.lines.len()>1 {
+            v.on_key(.Char(97),ui.Mods {cmd:true},.BodyRange(0,s.draft.body.len()))
+            v.on_key(.Up,ui.Mods {cmd:true,shift:true},.BodyRange(anchor,0))
+            v.on_key(.Down,ui.Mods {cmd:true,shift:true},.BodyRange(anchor,s.draft.body.len()))
+            if s.body_range.is_some() {
+                v.on_key(.Char(99),ui.Mods {cmd:true},.BodyClipboard(false))
+                v.on_key(.Char(120),ui.Mods {cmd:true},.BodyClipboard(true))
+                v.on_key(.Backspace,ui.Mods {},.Join(i))
+            }
+        }
+        if list_kind(s.draft,i)!=0 {
+            v.on_key(.Tab,ui.Mods {},.Indent(true))
+            v.on_key(.Tab,ui.Mods {shift:true},.Indent(false))
+        }
+        v.on_key(.Char(55),ui.Mods {cmd:true,shift:true},.ListStyle(NUMBERS))
+        v.on_key(.Char(57),ui.Mods {cmd:true,shift:true},.ListStyle(QUOTED_LINE))
+        v.on_key(.Char(56),ui.Mods {cmd:true,shift:true},.ListStyle(BULLETS))
+    }
+    v.on_key(.Enter,ui.Mods {},.Break(i))
+    if first && i>=step {v.on_key(.Up,ui.Mods {},.Focus(i-step))}
+    if (i>0 || list_kind(s.draft,i)!=0) && s.draft.table.is_none() && s.lines[i].selection.end()==0 {v.on_key(.Backspace,ui.Mods {},.Join(i))}
+    if last && i+step<s.lines.len() {v.on_key(.Down,ui.Mods {},.Focus(i+step))}
+}
+
+fn table_editor(s:State,layout:DraftTable,mut v:ui.View<Msg>,style:ui.StyleId,colors:Palette,width:f32) {
+    if layout.columns==0 || s.lines.len()!=layout.headers.len() {return}
+    let columns=layout.columns
+    let cursor=SpanCursor {}
+    let pos=0u64
+    let cell_width=std.num.max(28.0,width/columns.to_f32()-18.0)
+    v.scroll("editor",ui.Box {h:.Fill,w:.Fill,gap:2.0}) {mut v =>
+        for row in 0..s.lines.len()/columns {
+            v.row("row$row",ui.Box {w:.Fill,h:.Hug,gap:2.0}) {mut v =>
+                for col in 0..columns {
+                    let i=row*columns+col
+                    let header=layout.headers[i]
+                    let tint=if header {colors.divider}else{colors.hover}
+                    let end=pos+s.lines[i].value.len()
+                    v.col("cell$i",ui.Box {w:.Fill,h:.Hug,pad:ui.Insets.all(6.0),style:surface(mut v,tint,4.0)}) {mut v =>
+                        if s.format_preview {preview_range(s.draft,mut v,colors,cell_width,mut cursor,pos,end,header)}
+                        else {
+                            let _=draft_span(s.draft,mut cursor,pos)
+                            let bits=common_style(s.draft.formats,pos,end)
+                            if header {bits=bits | BOLD}
+                            body_field(s,mut v,style,i,"",bits,columns,cursor,pos,cell_width,header)
+                        }
+                    }
+                    pos=end+1
+                }
+            }
+        }
+    }
+}
+
+test "return and backspace preserve UTF-8 text across paragraphs" {
+    let lines:Vec<ui.TextField>=[ui.TextField {value:"café notes",selection:ui.FieldSelection {anchor:5,caret:5}}]
+    split_line(mut lines,0)
+    assert body_text(lines)=="café\n notes"
+    join_line(mut lines,1)
+    assert body_text(lines)=="café notes"
+    assert lines[0].selection.caret==5
+}

@@ -1,0 +1,23 @@
+namespace bloodmail
+
+fn copy_required(d:Draft)->bool {
+    d.sync is .Conflict || d.sync is .Unsupported
+}
+
+fn fork_draft(mut d:Draft) {
+    if !copy_required(d) || d.upload.is_some() {return}
+    d.id=""
+    d.messageId=""
+    d.session=""
+    d.revision=""
+    // A fresh provider draft would otherwise request the forwarded files again.
+    if d.files_unconfirmed || d.forward.is_some() || !d.attachments.is_empty() || !d.body_cids.is_empty() {
+        d.attachment_failed=true
+    }
+    d.forward=.None
+    d.cached_images.clear()
+    d.body_cids.clear()
+    d.attachments.clear()
+    d.files_unconfirmed=false
+    d.sync=.Edited(0)
+}

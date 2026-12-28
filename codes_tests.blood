@@ -1,0 +1,26 @@
+namespace bloodmail
+
+test "sign-in chips match grouped, prefixed and alphanumeric codes without copying dates and phone numbers" {
+    assert code_in("Questions? Call (555) 123-4567. Your code is 482913")==.Some("482913")
+    assert code_in("G-482193 is your verification code")==.Some("482193")
+    assert code_in("Use 123-456 or 123456")==.Some("123456")
+    assert code_in("Your login code is K7Q2XM")==.Some("K7Q2XM")
+    assert code_in("Your verification code:482913")==.Some("482913")
+    assert code_in("Copy 123 456. Expires soon.")==.Some("123456")
+    for text in ["+1 555 123 4567","$1234.56","10:30 on 2026-10-29","Save 1500% today","Copyright 2026","AB123456789","invalid1234","€4567"] {
+        assert code_in(text).is_none()
+    }
+}
+
+test "a row offers a code only from the current message with a matching subject or label" {
+    let m=split_fixture().items[0].clone()
+    m.subject="Order confirmation"
+    m.preview="Order 123456"
+    assert message_code(m,[]).is_none()
+    m.labels=["hidden"]
+    assert message_code(m,[Label {id:"hidden",name:"OTP",r#type:.None}])==.Some("123456")
+    m.subject="Your one-time password is 7429"
+    assert message_code(m,[])==.Some("7429")
+    m.roles=["draft"]
+    assert message_code(m,[]).is_none()
+}

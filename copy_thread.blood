@@ -1,0 +1,38 @@
+namespace bloodmail
+
+fn copy_conversation(s:State)->Option<str> {
+    if s.writing || !(s.panel is .Mail) || !(s.reader_load is .Idle) {return .None}
+    let .Some(index)=s.selected else {return .None}
+    if index>=s.visible.threads.len() {return .None}
+    let thread=s.visible.threads[index]
+    let sections:Vec<str>=[]
+    for pos in 0..thread.members.len() {
+        let i=reader_member(thread.members,pos)
+        if i>=s.mail.items.len() {return .None}
+        let m=s.mail.items[i]
+        if m.removed || m.roles.contains("draft") {continue}
+        if m.thread!=thread.id || !body_ready(m) {return .None}
+        if sections.is_empty() {sections.push("Subject: ${printable(m.subject,false)}")}
+        let lines:Vec<str>=["From: ${printable(m.sender,false)}"]
+        if !m.to.is_empty() {lines.push("To: ${printable(std.text.join(m.to,", "),false)}")}
+        if !m.cc.is_empty() {lines.push("Cc: ${printable(std.text.join(m.cc,", "),false)}")}
+        if m.time>0 {lines.push("Date: ${mail_date(s.zone,m.time,"%F %H:%M")}")}
+        let files:Vec<str>=[]
+        for f in m.files {
+            let name=printable(f.filename,false)
+            if !name.is_empty() {files.push(move name)}
+        }
+        if !files.is_empty() {lines.push("Attachments: ${std.text.join(files,", ")}")}
+        lines.push("")
+        if m.blocks.is_empty() {lines.push(printable(m.text,true))}
+        for block in m.blocks {
+            if block.picture.is_some() {continue}
+            let text=printable(text_with_links(block),true)
+            if !block.link.is_empty() && block.link!=text {text="$text [${printable(block.link,false)}]"}
+            lines.push(move text)
+        }
+        sections.push(std.text.join(lines,"\n"))
+    }
+    if sections.is_empty() {return .None}
+    .Some(std.text.join(sections,"\n\n---\n\n"))
+}

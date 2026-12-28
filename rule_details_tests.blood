@@ -1,0 +1,47 @@
+namespace bloodmail
+
+test "the batch reader distinguishes no match, missing data and a mismatched thread" {
+    let key=ReaderKey {owner:"a",thread:"t",message:"m"}
+    let .Some(empty)=read_records(r#"{"rulesMap":{"other":[]}}"#,key)? else {assert false;return}
+    assert empty.is_empty()
+    assert (read_records("{}",key) ?? .None).is_none()
+    let wrong=r#"{"rulesMap":{"m":[{"messageId":"m","threadId":"other","status":"APPLIED","actionItems":[]}]}}"#
+    assert read_records(wrong,key)?.is_none()
+    let other=r#"{"rulesMap":{"m":[{"messageId":"n","threadId":"t","status":"APPLIED","actionItems":[]}]}}"#
+    assert read_records(other,key)?.is_none()
+}
+
+test "failed and skipped actions never claim success even on an applied rule" {
+    let item=RuleRecord {messageId:"1",threadId:"2",status:"APPLIED",actionItems:[RuleAction {type:"LABEL",label:.Some("Travel"),executionStatus:.Some("SUCCEEDED")}],reason:.Some("For &lt;b&gt;travel&lt;/b&gt;")}
+    let first=rule_detail(item,false)
+    assert first.reason=="For travel" && first.name=="Deleted rule"
+    assert first.actions[0]=="Label as 'Travel'" && action_heading(first)=="Actions applied"
+    item.reason=.Some("Approval pending\nAction failures: INTEGRATION:INTEGRATION_CALL_FAILED, MOVE_FOLDER:UNKNOWN")
+    item.actionItems.push(RuleAction {type:"INTEGRATION",executionStatus:.Some("FAILED")})
+    item.actionItems.push(RuleAction {type:"DRAFT_EMAIL",executionStatus:.Some("SKIPPED")})
+    let second=rule_detail(item,true)
+    assert second.actions[0]=="Categorize as 'Travel'" && second.reason=="Approval pending"
+    assert second.issues.len()==3 && action_heading(second)=="Rule actions"
+    assert second.issues[0]=="The integration action could not be completed."
+}
+
+test "late rule results cannot overwrite another focus, account or closed panel" {
+    let mail=split_fixture()
+    mail.owner="a"
+    let s=State {server:Server {account:"a"},mail:mail.clone(),visible:select_threads(mail.items,"inbox","",[]),selected:.Some(0)}
+    let key=reader_key(s,0) ?? {assert false;return}
+    let result=ReasonResult {key:key.clone(),items:.Some([])}
+    s.panel=.Reasons(ReasonPanel {key:key.clone(),phase:.Waiting})
+    s.focus=1
+    assert !accept_reasons(mut s,result.clone())
+    s.focus=0
+    s.server.account="b"
+    assert !accept_reasons(mut s,result.clone())
+    s.server.account="a"
+    assert accept_reasons(mut s,result.clone())
+    assert !accept_reasons(mut s,result.clone())
+    show_reason(mut s,0)
+    assert !accept_reasons(mut s,result.clone())
+    s.panel=.Mail
+    assert !accept_reasons(mut s,move result)
+}

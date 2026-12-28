@@ -1,0 +1,121 @@
+namespace bloodmail
+
+// A draft row in Drafts contains no received messages. Resolve its provider
+// conversation independently of which folder supplied the visible row.
+fn draft_parent(items:[Message], draft_id:str, to:str)->Option<u64> {
+    let thread=""
+    for m in items {
+        if !m.removed && m.id==draft_id && m.roles.contains("draft") {
+            thread=m.thread.clone()
+            break
+        }
+    }
+    if thread.is_empty() {return .None}
+    let senders=Vec.new<str>()
+    for value in recipients(to) {senders.push(fold(address(value)))}
+    let parent:Option<u64> = .None
+    for i in 0..items.len {
+        let m=items[i]
+        if m.removed || m.thread!=thread || m.roles.contains("draft") || m.roles.contains("sent") || m.roles.contains("trash") || m.roles.contains("spam") {continue}
+        let from=fold(address(m.sender))
+        if from.is_empty() || !senders.contains(from) {continue}
+        if parent.is_some() {return .None}
+        parent=.Some(i)
+    }
+    parent
+}
+
+enum HeaderTarget { Absent, Exact(str), Conflict }
+struct ParentOption { id:str, name:str, preview:str, time:u64 }
+struct ParentPicker { account:str, thread:str, draft:Draft, rows:Vec<ParentOption>, cursor:u64=0 }
+
+fn header_target(data:str,draft:str,thread:str)->HeaderTarget {
+    read_reply_headers(data,draft,thread) ?? .Conflict
+}
+
+fn read_reply_headers(data:str,draft:str,thread:str)->HeaderTarget fails {std.json.Bad} {
+    let detail=std.json.Cursor.new(data).field("thread")?
+    if detail.str_or("id","")?!=thread {return .Conflict}
+    let messages=detail.field("messages")?
+    let wanted:Option<str> = .None
+    let ids=Map.new<str,str>()
+    loop {
+        let .Some(m)=messages.next_elem()? else {break}
+        let id=m.str_or("id","")?
+        if id.is_empty() || m.str_or("threadId",thread)?!=thread {return .Conflict}
+        let headers=m.field("headers")?
+        if id==draft {
+            if wanted.is_some() {return .Conflict}
+            wanted=.Some(headers.str_or("in-reply-to","")?.trim().clone())
+        } else {
+            let key=headers.str_or("message-id","")?.trim().clone()
+            if key.is_empty() {continue}
+            let unique=ids.lookup(key).is_none()
+            ids.insert(move key,if unique {id.clone()}else{""})
+        }
+    }
+    let .Some(key)=wanted else {return .Conflict}
+    if key.is_empty() {return .Absent}
+    let id=ids.lookup(key) ?? return .Conflict
+    if id.is_empty() {return .Conflict}
+    .Exact(id.clone())
+}
+
+fn edit_saved(mut s:State,move d:Draft) {
+    s.extra=!d.cc.is_empty() || !d.bcc.is_empty()
+    s.panel=.Mail
+    s.draft=move d
+    s.writing=true
+}
+
+fn eligible_parent(m:Message,thread:str)->bool {
+    !m.removed && m.thread==thread && !m.roles.contains("draft") && !m.roles.contains("spam") && !m.roles.contains("trash")
+}
+
+fn choose_parent(mut s:State,p:ParentPicker,n:u64) {
+    if n>=p.rows.len() || s.writing || s.minimized.is_some() || p.account!=s.server.account || p.account!=s.mail.owner {return}
+    let id=p.rows[n].id
+    let found=false
+    let current=false
+    for m in s.mail.items {
+        if m.id==id && eligible_parent(m,p.thread) { found=true }
+        if m.id==p.draft.messageId && m.thread==p.thread && !m.removed && m.roles.contains("draft") {current=true}
+    }
+    if !found || !current {
+        s.panel=.Mail
+        s.server.error="Conversation changed. Reopen the draft."
+        return
+    }
+    let d=p.draft.clone()
+    d.replyPreview=short(p.rows[n].preview,88)
+    d.replyId=.Some(id.clone())
+    d.threadId=.Some(p.thread.clone())
+    edit_saved(mut s,move d)
+}
+
+fn resolve_draft(mut s:State,move d:Draft,thread:str) needs {http.Client} {
+    let rows=Vec.new<ParentOption>()
+    for m in s.mail.items {
+        if eligible_parent(m,thread) {
+            rows.push(ParentOption {id:m.id.clone(),name:name_of(m),preview:short(m.preview,100),time:m.time})
+        }
+    }
+    if rows.is_empty() || thread.is_empty() { edit_saved(mut s,move d);return }
+    let p=ParentPicker {account:s.server.account.clone(),thread:thread.clone(),draft:move d,rows:move rows}
+    let target=if p.rows.len()>1 {
+        let server=s.server.clone()
+        let detail=request(mut server,"/api/threads/${url_part(thread)}?includeDrafts=true&complete=true","GET","")
+        header_target(detail,p.draft.messageId,thread)
+    }else{HeaderTarget.Absent}
+    let fallback:Option<u64> = if target is .Absent {draft_parent(s.mail.items,p.draft.messageId,p.draft.to)}else{.None}
+    for n in 0..p.rows.len() {
+        let exact=if target is .Exact(id) {p.rows[n].id==id}else{false}
+        let inferred=if fallback is .Some(idx) {p.rows[n].id==s.mail.items[idx].id}else{false}
+        if exact || inferred {
+            choose_parent(mut s,p,n)
+            return
+        }
+    }
+    s.panel=.Parents(move p)
+}
+

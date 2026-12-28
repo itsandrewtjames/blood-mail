@@ -1,0 +1,84 @@
+namespace bloodmail
+
+@derive(Copy,std.Json)
+struct RemovalReceipt { deleted:bool }
+
+fn removal_block(s:State,id:str)->str needs {std.sys.Env,std.sys.Fs} {
+    if s.offline || id.is_empty() || s.accounts.len()<2 {return "Refresh connected accounts first"}
+    if id==s.server.account && (s.writing || s.minimized.is_some() || !s.mail.edits.is_empty() || pending_delivery(s.sending)) {
+        return "Resolve drafts and pending changes first"
+    }
+    saved_work(s.server,id)
+}
+
+fn saved_work(server:Server,id:str)->str needs {std.sys.Env,std.sys.Fs} {
+    let target=server.clone()
+    target.account=id.clone()
+    let .Some(ctx)=cache_context(target) else {return "Cannot check saved work"}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let exists=std.sys.Fs.exists(cache_path(ctx,"mail/$id")) ?? return "Cannot check saved work"
+    if exists {
+        let .Some(snapshot)=load_cache(target) else {return "Cannot check saved work"}
+        if !snapshot.drafts.is_empty() || !snapshot.mail.edits.is_empty() || pending_delivery(snapshot.sending) {
+            return "Resolve drafts and pending changes first"
+        }
+    }
+    ""
+}
+
+fn pending_delivery(send:PendingSend)->bool {
+    send.status=="prepared" || send.status=="accepted" || send.status=="uncertain"
+}
+
+fn review_removal(mut s:State,id:str) needs {std.sys.Env,std.sys.Fs} {
+    for a in s.accounts {
+        if a.id!=id {continue}
+        s.notice=removal_block(s,id)
+        if s.notice.is_empty() {s.panel=.Remove(a.clone())}
+        return
+    }
+    s.notice="Refresh connected accounts first"
+}
+
+fn clear_removed_cache(server:Server,id:str,order:Vec<str>)->bool needs {std.sys.Env,std.sys.Fs,std.sys.Random} {
+    let .Some(ctx)=cache_context(server) else {return false}
+    defer std.mem.volatile_zero(mut ctx.key)
+    let ok=cache_put(ctx,"account-order",std.json.encode(order))
+    for slot in ["mail","search","pane"] {
+        let path=cache_path(ctx,"$slot/$id")
+        for file in [path.clone(),"$path.new"] {
+            if std.sys.Fs.exists(file) ?? true {
+                std.sys.Fs.remove(file) catch {std.sys.IoError {..}=>{ok=false}}
+            }
+        }
+    }
+    ok
+}
+
+fn confirm_removal(mut s:State) needs {std.sys.Env,std.sys.Fs,std.sys.Random,http.Client} {
+    let .Remove(account)=s.panel else {return}
+    let id=account.id.clone()
+    let email=account.email.clone()
+    s.panel=.Mail
+    s.notice=removal_block(s,id)
+    if !s.notice.is_empty() {return}
+    let remaining=for a in s.accounts {
+        if a.id!=id && a.account.disconnectedAt.is_none() {break a.id.clone()}
+    } else {s.notice="Reconnect another mailbox first";return}
+    // Prepare a usable destination before asking the backend to delete the open account.
+    let fallback=State {server:s.server.clone(),accounts:s.accounts.clone(),zone:s.zone.clone(),now:s.now}
+    if s.server.account==id {
+        switch_account(mut fallback,remaining)
+        if fallback.server.account!=remaining {s.notice="Cannot open another mailbox";return}
+    }
+    let data=request(mut s.server,"/api/user/email-accounts/${url_part(id)}","DELETE","{}")
+    let receipt=std.json.decode<RemovalReceipt>(data) ?? RemovalReceipt {deleted:false}
+    if !receipt.deleted {s.notice="Removal unconfirmed. Refresh mail.";return}
+    if s.server.account==id {s=move fallback}
+    s.accounts.retain {a=>a.id!=id}
+    s.account_order.retain {key=>key!=id}
+    s.combined=Combined {}
+    persist(mut s)
+    let cleared=clear_removed_cache(s.server,id,s.account_order)
+    s.notice=if cleared && s.cached {"Removed ${short(email,24)}"}else{"Removed. Check local storage."}
+}

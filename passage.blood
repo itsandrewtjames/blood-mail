@@ -1,0 +1,186 @@
+namespace bloodmail
+
+struct Passage {
+    owner:str
+    message:str
+    block:u64
+    text:str
+    bands:Vec<ui.Rect>
+}
+
+struct ReaderPart { position:u64,block:u64,bands:Vec<ui.Rect> = [] }
+
+fn reader_part(s:State,item:Message,n:u64,block:u64)->ReaderPart {
+    let part=ReaderPart {position:n,block}
+    if s.passage is .Some(p) && p.owner==s.mail.owner && p.message==item.id && p.block==block {
+        part.bands=p.bands.clone()
+    }
+    move part
+}
+
+fn reader_text(mut v:ui.View<Msg>,key:str,text:str,style:ui.StyleId,part:Option<ReaderPart>) {
+    let .Some(source)=part else {v.text_box(key,text,.Fill,.Hug,style);return}
+    let n=source.position
+    let block=source.block
+    v.stack(key,ui.Box {w:.Fill,h:.Hug}) {mut v =>
+        v.on_click(.ReaderFocus(n))
+        v.on_drag(|ev:ui.DragEvent| -> Option<Msg> {.Some(.SelectPassage(n,block,ev,[]))})
+        draw_selection(mut v,source)
+        v.text_box("content",text,.Fill,.Hug,style)
+    }
+}
+
+fn draw_selection(mut v:ui.View<Msg>,source:ReaderPart) {
+    for i in 0..source.bands.len() {
+        let band=source.bands[i]
+        v.col("highlight$i",ui.Box {pad:ui.Insets {left:band.x,top:band.y}}) {mut v =>
+            v.rect("ink",ui.Box {w:.Fixed(band.w),h:.Fixed(band.h),style:v.style(ui.Style {bg:.Some(ui.Color.from_rgb(0x4089ff,0.44))})})
+        }
+    }
+}
+
+fn formatted_reader_text(mut v:ui.View<Msg>,key:str,b:BodyBlock,width:f32,colors:Palette,part:Option<ReaderPart>) {
+    let d=Draft {body:b.text.clone(),formats:b.formats.clone(),links:b.links.clone()}
+    let cursor=SpanCursor {}
+    let lines=formatted_lines(d,mut v,width,mut cursor,0,d.body.len(),false)
+    v.stack(key,ui.Box {w:.Fill,h:.Hug}) {mut v =>
+        if part is .Some(source) {
+            let n=source.position
+            let block=source.block
+            v.on_click(.ReaderFocus(n))
+            v.on_drag(|ev:ui.DragEvent| -> Option<Msg> {.Some(.SelectPassage(n,block,ev,lines.clone()))})
+            draw_selection(mut v,source)
+        }
+        v.col("body",ui.Box {w:.Fill,h:.Hug}) {mut v =>
+            for line in 0..lines.len() {preview_row(mut v,d,lines[line],"row$line",colors)}
+        }
+    }
+}
+
+fn mark_passage(mut s:State,n:u64,block:u64,ev:ui.DragEvent,host:ui.engine.HostText,styled:Vec<Vec<Fragment>>) needs {ui.WindowHost} {
+    s.passage=.None
+    let .Some(i)=s.selected else {return}
+    if i>=s.visible.threads.len() || n>=s.visible.threads[i].members.len() || ev.kind is .Cancel {return}
+    s.focus=n
+    let item=s.mail.items[reader_member(s.visible.threads[i].members,n)]
+    if s.folded.contains(item.id) || ev.kind is .Start {return}
+    let text=""
+    let font=ui.Font.sized(14.0,0u8)
+    if block==0 {text=item.text.trim().clone()}
+    else {
+        if block>item.blocks.len() {return}
+        let b=item.blocks[block-1]
+        text=b.text.clone()
+        if b.quoted || b.kind is .Code {font=ui.Font.sized(13.0,0u8)}
+        else if b.kind is .Heading {font=ui.Font.sized(23.0,ui.FACE_SEMIBOLD)}
+        else if b.kind is .Subheading {font=ui.Font.sized(17.0,ui.FACE_SEMIBOLD)}
+        else if b.kind is .Strong {font=ui.Font.sized(14.0,ui.FACE_SEMIBOLD)}
+    }
+    if text.is_empty() {return}
+    let bytes:Vec<u8> = std.slice.to_vec(text)
+    if !styled.is_empty() {
+        let a=styled_hit(host,text,bytes,styled,ev.start_x-ev.rect.x,ev.start_y-ev.rect.y)
+        let b=styled_hit(host,text,bytes,styled,ev.x-ev.rect.x,ev.y-ev.rect.y)
+        let lo=std.num.min(a,b)
+        let hi=std.num.max(a,b)
+        if lo>=hi || hi>text.len() {return}
+        let bands=Vec.new<ui.Rect>()
+        for row in 0..styled.len() {
+            let x=0.0f32
+            for span in styled[row] {
+                let left=std.num.max(span.a,lo)
+                let right=std.num.min(span.b,hi)
+                if left<right {
+                    let face=run_font(span.bits)
+                    let start=host.line(face,bytes,span.a.to_u32(),(left-span.a).to_u32()).w
+                    let end=host.line(face,bytes,span.a.to_u32(),(right-span.a).to_u32()).w
+                    bands.push(ui.Rect.new(x+start,row.to_f32()*23.0,end-start,22.0))
+                }
+                x+=span.width
+            }
+        }
+        s.passage=.Some(Passage {owner:s.mail.owner.clone(),message:item.id.clone(),block,text:text[lo..hi].clone(),bands:move bands})
+        return
+    }
+    let rect=ui.Rect.new(0.0,0.0,ev.rect.w,ev.rect.h)
+    let base=ui.engine.text_run(rect,ui.Rect.zero(),0u32,text.len().to_u32(),font.size_pt,font.face,0u8,255u8,255u8,255u8,255u8)
+    let lines=Vec.new<ui.engine.TextRun>()
+    let runs:[ui.engine.TextRun;1]=[base]
+    let clips=Vec.new<ui.engine.ClipRect>()
+    if !ui.engine.expand_single_line_runs(host,runs,bytes.view_of(),clips.view_of(),16384.0,65536,mut lines) {lines.push(base)}
+    let a=passage_hit(host,font,text,bytes,lines,ev.start_x-ev.rect.x,ev.start_y-ev.rect.y)
+    let b=passage_hit(host,font,text,bytes,lines,ev.x-ev.rect.x,ev.y-ev.rect.y)
+    let lo=std.num.min(a,b)
+    let hi=std.num.max(a,b)
+    if lo>=hi || hi>text.len() {return}
+    let bands=Vec.new<ui.Rect>()
+    for line in lines {
+        let rc=std.simd.f32x4.to_array(line.rect)
+        let start=line.byte_off.to_u64()
+        let left=std.num.max(lo,start)
+        let right=std.num.min(hi,start+line.byte_len.to_u64())
+        if left>=right {continue}
+        let x=host.line(font,bytes,line.byte_off,(left-start).to_u32()).w
+        let end=host.line(font,bytes,line.byte_off,(right-start).to_u32()).w
+        bands.push(ui.Rect.new(rc[0]+x,rc[1],end-x,rc[3]))
+    }
+    s.passage=.Some(Passage {owner:s.mail.owner.clone(),message:item.id.clone(),block,text:text[lo..hi].clone(),bands:move bands})
+}
+
+fn passage_hit(host:ui.engine.HostText,font:ui.Font,text:str,bytes:Vec<u8>,lines:Vec<ui.engine.TextRun>,x:f32,y:f32)->u64 needs {ui.WindowHost} {
+    if y<0.0 {return 0}
+    for line in lines {
+        let rc=std.simd.f32x4.to_array(line.rect)
+        if y>=rc[1]+rc[3] {continue}
+        let start=line.byte_off.to_u64()
+        let end=start+line.byte_len.to_u64()
+        return hit_grapheme(host,font,text,bytes,start,end,x-rc[0])
+    }
+    text.len()
+}
+
+fn quote_passage(mut d:Draft,text:str)->u64 {
+    let count=0u64
+    for line in text.trim().split("\n") {
+        d.body.push(line)
+        d.body.push("\n")
+        d.lists.push(QUOTED_LINE)
+        count+=1
+    }
+    d.lists.push(0)
+    count
+}
+
+fn hit_grapheme(host:ui.engine.HostText,font:ui.Font,text:str,bytes:Vec<u8>,start:u64,end:u64,x:f32)->u64 needs {ui.WindowHost} {
+    let stops:Vec<u64> = [start]
+    let pos=start
+    while pos<end {
+        pos=text.next_grapheme(pos)
+        stops.push(pos)
+    }
+    let low=0u64
+    let high=stops.len()-1
+    while low<high {
+        let mid=(low+high)/2
+        let left=host.line(font,bytes,start.to_u32(),(stops[mid]-start).to_u32()).w
+        let right=host.line(font,bytes,start.to_u32(),(stops[mid+1]-start).to_u32()).w
+        if x<(left+right)*0.5 {high=mid}else{low=mid+1}
+    }
+    stops[low]
+}
+
+fn styled_hit(host:ui.engine.HostText,text:str,bytes:Vec<u8>,lines:Vec<Vec<Fragment>>,x:f32,y:f32)->u64 needs {ui.WindowHost} {
+    if y<0.0 {return 0}
+    let row=(y/23.0).to_u64()
+    if row>=lines.len() {return text.len()}
+    let left=0.0f32
+    let end=0u64
+    for span in lines[row] {
+        if x<=left+span.width {
+            return hit_grapheme(host,run_font(span.bits),text,bytes,span.a,span.b,x-left)
+        }
+        left+=span.width
+        end=span.b
+    }
+    end
+}

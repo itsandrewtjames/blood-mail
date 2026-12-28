@@ -1,0 +1,53 @@
+namespace bloodmail
+
+test "calendar replies need confirmation and cannot target a changed account or message" {
+    let mail=split_fixture()
+    mail.owner="a"
+    let s=State {server:action_server(),mail:mail.clone(),visible:select_threads(mail.items,"inbox","",[]),selected:.Some(0)}
+    let key=reader_key(s,0) ?? {assert false;return}
+    let invite=Invitation {version:"v",title:"Studio",organizer:"studio@example.com",start:"2026-12-31T22:15:00.000Z",end:.None,allDay:false,recurring:false,response:.None,calendarSynced:false,location:.None,conferenceUrl:.None}
+    assert local_timestamp(time.TimeZone.fixed(7200,"EET"),invite.start)=="Jan 01, 2027  00:15"
+    s.panel=.Meeting(MeetingPanel {key:key.clone(),phase:.Waiting(false)})
+    s.focus=1
+    assert !accept_meeting(mut s,key,.Ready(invite.clone()))
+    s.focus=0
+    assert accept_meeting(mut s,key,.Ready(invite.clone()))
+    meeting_action(mut s,.Confirm)
+    meeting_action(mut s,.Choose("tentative"))
+    meeting_action(mut s,.Cancel)
+    let .Meeting(panel)=s.panel else {assert false;return}
+    assert panel.phase is .Ready(_)
+    meeting_action(mut s,.Choose("declined"))
+    s.server.account="b"
+    meeting_action(mut s,.Confirm)
+    let .Meeting(review)=s.panel else {assert false;return}
+    assert review.phase is .Review(_,_)
+    s.server.account="a"
+    meeting_action(mut s,.Confirm)
+    meeting_action(mut s,.Confirm)
+    let .Meeting(copy)=s.panel else {assert false;return}
+    assert copy.phase is .Queued(.Respond("v","declined"))
+}
+
+test "an uncertain RSVP is never automatically repeated" {
+    provide {http.Client.Stub(.empty())} {
+        let server=action_server()
+        let key=ReaderKey {owner:"a",thread:"t",message:"m"}
+        http.ClientStubCtrl.on_post("/api/messages/calendar-invitation",503,"{}")
+        assert fetch_meeting(mut server,key,.Respond("v","accepted")) is .Unknown
+        assert http.ClientStubCtrl.request_count()==1
+    }
+}
+
+test "all day invitations preserve calendar dates and exclude the final midnight" {
+    assert meeting_days("2028-02-28",.Some("2028-03-01"))=="2028-02-28  –  2028-02-29"
+    assert meeting_days("2027-12-31",.Some("2028-01-01"))=="2027-12-31"
+}
+
+test "invitation status distinguishes unanswered provider states from a decision" {
+    assert meeting_status(.Some("needsAction"))=="Are you going?"
+    assert meeting_status(.Some("notResponded"))=="Are you going?"
+    assert meeting_status(.Some("accepted"))=="Your response · Yes"
+    assert meeting_status(.Some("declined"))=="Your response · No"
+    assert meeting_status(.Some("tentative"))=="Your response · Maybe"
+}

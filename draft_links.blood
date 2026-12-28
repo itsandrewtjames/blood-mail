@@ -1,0 +1,174 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct DraftLink {start:u64,end:u64,url:str}
+
+// Links and character styles can overlap. Split at either type of boundary.
+@derive(Copy)
+struct SpanCursor {style:u64=0,link:u64=0}
+@derive(Copy)
+struct DraftSpan {end:u64,bits:u64=0,link:Option<u64> = .None}
+
+fn draft_span(d:Draft,mut cursor:SpanCursor,pos:u64)->DraftSpan {
+    let part=DraftSpan {end:d.body.len()}
+    while cursor.style<d.formats.len() && d.formats[cursor.style].end<=pos {cursor.style+=1}
+    while cursor.link<d.links.len() && d.links[cursor.link].end<=pos {cursor.link+=1}
+    if cursor.style<d.formats.len() {
+        let style=d.formats[cursor.style]
+        if style.start>pos {part.end=style.start}
+        else {part.end=style.end;part.bits=style.style}
+    }
+    if cursor.link<d.links.len() {
+        let link=d.links[cursor.link]
+        if link.start>pos {part.end=std.num.min(part.end,link.start)}
+        else {part.end=std.num.min(part.end,link.end);part.link=.Some(cursor.link)}
+    }
+    part.end=std.num.min(part.end,d.body.len())
+    part
+}
+
+// Only typing strictly inside a label inherits its destination. Replacing the
+// entire label drops the link so pasted text cannot point to a hidden URL.
+fn edit_links(mut d:Draft,a:u64,b:u64,size:u64) {
+    if d.links.is_empty() {return}
+    for link in mut d.links {
+        if link.end<=a {continue}
+        if link.start<b && link.end<=d.body.len() && automatic_destination(d.body[link.start..link.end])==link.url {
+            link.end=link.start
+            continue
+        }
+        if link.start>=b {
+            link.start=a+size+(link.start-b)
+            link.end=a+size+(link.end-b)
+        } else if link.start>=a && link.end<=b {
+            link.end=link.start
+        } else if link.start>=a {
+            link.start=a+size
+            link.end=a+size+(link.end-b)
+        } else if link.end<=b {link.end=a}
+        else {link.end=a+size+(link.end-b)}
+    }
+    d.links.retain {link=>link.start<link.end}
+}
+
+fn paste_link(mut s:State,value:str) {
+    if s.body_range.is_some() {s.server.error="Select text within one paragraph for a link";return}
+    let i=s.active_line
+    if !s.writing || s.format_preview || i>=s.lines.len() {return}
+    let line=s.lines[i]
+    let dest=web_link(value.trim())
+    if line.selection.empty() {s.server.error="Select text before pasting a link";return}
+    if dest.is_empty() {s.server.error="Copy an HTTP or HTTPS link first";return}
+    let pos=line_start(s.lines,i)
+    let a=pos+line.selection.start()
+    let b=pos+line.selection.end()
+    if b>s.draft.body.len() {return}
+    if s.draft.links.len()>=256 {s.server.error="Too many links in this draft";return}
+    body_checkpoint(mut s)
+    s.draft.links.retain {link=>link.end<=a || link.start>=b}
+    let at=0u64
+    while at<s.draft.links.len() && s.draft.links[at].end<=a {at+=1}
+    s.draft.links.insert(at,DraftLink {start:a,end:b,url:move dest}) ?? return
+    s.format_preview=true
+    s.server.error=""
+}
+
+fn automatic_destination(label:str)->str {
+    if !label.contains(".") || label.len()>2048 {return ""}
+    let lower=fold(label)
+    let explicit=lower.starts_with("https://") || lower.starts_with("http://")
+    let url=if explicit {label.clone()}else{"https://$label"}
+    let parsed=std.url.parse(url) ?? return ""
+    if !https_origin("https://${fold(parsed.host)}") {return ""}
+    web_link(url)
+}
+
+// Only rescan tokens completed by this edit, so clearing a link elsewhere
+// survives later typing and the cost stays local to the pasted range.
+fn complete_urls(mut d:Draft,from:u64,to:u64,paste:bool) {
+    if to<=from || to>d.body.len() || d.links.len()>=256 {return}
+    if !paste && !d.body[from..to].contains(" ") && !d.body[from..to].contains("\n") {return}
+    let pos=from
+    while pos>0 && d.body.byte(pos-1)>32 && from-pos<2049 {pos-=1}
+    let at=0u64
+    while pos<to && d.links.len()<256 {
+        while pos<to && d.body.byte(pos)<=32 {pos+=1}
+        let a=pos
+        while pos<to && d.body.byte(pos)>32 {pos+=1}
+        if pos==to && (!paste || (to<d.body.len() && d.body.byte(to)>32)) {break}
+        if pos-a>2048 || a==pos {continue}
+        let b=pos
+        while b>a && d.body.byte(b-1)<128 && ".!?,;:".contains(d.body[b-1..b]) {b-=1}
+        for pair in ["()","[]","<>","''","\"\""] {
+            if b>a+1 && d.body.byte(a)==pair.byte(0) && d.body.byte(b-1)==pair.byte(1) {a+=1;b-=1}
+        }
+        if a>=b {continue}
+        while at<d.links.len() && d.links[at].end<=a {at+=1}
+        let extending=false
+        if at<d.links.len() && d.links[at].start<b {
+            let prev=d.links[at]
+            if prev.start!=a || prev.end>=b || (at+1<d.links.len() && d.links[at+1].start<b) {continue}
+            if automatic_destination(d.body[a..prev.end])!=prev.url {continue}
+            extending=true
+        }
+        let url=automatic_destination(d.body[a..b])
+        if url.is_empty() {continue}
+        if extending {
+            d.links[at].end=b
+            d.links[at].url=move url
+        } else {d.links.insert(at,DraftLink {start:a,end:b,url:move url}) ?? return}
+        at+=1
+    }
+}
+
+// At a shared boundary prefer the next label. At the end of an isolated
+// link the caret still belongs to that link, as after typing a URL.
+fn selected_links(s:State)->Option<(u64,u64)> {
+    let i=s.active_line
+    if !s.writing || s.format_preview || s.draft.table.is_some() || s.draft.links.is_empty() || i>=s.lines.len() {return .None}
+    let pos=line_start(s.lines,i)
+    let a=pos+s.lines[i].selection.start()
+    let b=pos+s.lines[i].selection.end()
+    if s.body_range is .Some(range) {a=range.start();b=range.end()}
+    let first=s.draft.links.len()
+    let last=0u64
+    for n in 0..s.draft.links.len() {
+        let link=s.draft.links[n]
+        if link.start>b {break}
+        if a==b {
+            if a<link.end {return .Some((n,n))}
+            if link.end==a {first=n;last=n}
+        } else if link.start<b && link.end>a {
+            first=std.num.min(first,n)
+            last=n
+        }
+    }
+    if first>last {return .None}
+    .Some((first,last))
+}
+
+fn remove_links(mut s:State) {
+    let .Some((first,last))=selected_links(s) else {return}
+    let a=s.draft.links[first].start
+    let b=s.draft.links[last].end
+    body_checkpoint(mut s)
+    s.draft.links.retain {link=>link.end<=a || link.start>=b}
+    s.requested_focus=.Some(s.active_line)
+}
+
+// A caret move can be a paint-only event in Blood UI. The link controls
+// need the current byte offset even when the field emits no edit.
+fn link_caret(s:State,scene:ui.Scene<Msg>)->Option<Msg> {
+    if s.draft.links.is_empty() || s.body_range.is_some() || scene.eph.selection.is_some() {return .None}
+    let .Some(caret)=scene.eph.caret else {return .None}
+    if caret.field!=scene.focused() {return .None}
+    let at=caret.at.to_u64()
+    for i in 0..s.lines.len() {
+        if line_key(s.draft,i)!=caret.field {continue}
+        let line=s.lines[i]
+        if !line.marked_line.is_empty() || at>line.value.len() {return .None}
+        if s.active_line==i && line.selection.empty() && line.selection.caret==at {return .None}
+        return .Some(.Line(i,ui.FieldChange {operation:.Select,basis:.Some(line.rev),selection:ui.FieldSelection {anchor:at,caret:at}}))
+    }
+    .None
+}

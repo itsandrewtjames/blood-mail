@@ -1,0 +1,48 @@
+namespace bloodmail
+
+test "removal refuses pending work in the current and other mailbox and refuses unreadable snapshots" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"a"}
+        let s=State {server:server.clone(),accounts:[Account {id:"a",email:"a@example.org"},Account {id:"b",email:"b@example.org"}]}
+        s.sending.status="uncertain"
+        assert !removal_block(s,"a").is_empty()
+        s.sending.status="confirmed"
+        s.minimized=.Some(Draft {subject:"unsent"})
+        assert !removal_block(s,"a").is_empty()
+        assert removal_block(s,"b").is_empty()
+        server.account="b"
+        assert save_fixture(server,"pending")
+        review_removal(mut s,"b")
+        assert s.panel is .Mail && !s.notice.is_empty()
+        let .Some(ctx)=cache_context(server) else {assert false;return}
+        assert cache_put(ctx,"mail/b","invalid")
+        assert removal_block(s,"b")=="Cannot check saved work"
+        review_removal(mut s,"unknown")
+        assert s.panel is .Mail
+    }
+}
+
+test "removal cleans only the specified mailbox and excludes the final account" {
+    provide {std.sys.Env.Fixed(cache_fixture()),std.sys.MemFs,std.sys.Random.Live} {
+        std.sys.Fs.make_dir_all("/synthetic")?
+        let server=Server {url:"http://localhost:3210",cookie:"session=a",account:"b"}
+        let a=Account {id:"a",email:"a@example.org"}
+        let b=Account {id:"b",email:"b@example.org"}
+        assert save_cache(server,[b.clone(),a.clone()],Mailbox {owner:"b"},[],[],[],PendingSend {})
+        assert store_pane(server,ReadingPane {light:true})
+        assert save_queries(server,["private"])
+        server.account="a"
+        assert save_fixture(server,"retained")
+        let s=State {server:server.clone(),accounts:[a.clone(),b.clone()]}
+        review_removal(mut s,"b")
+        assert s.panel is .Remove(_)
+        assert clear_removed_cache(server,"b",["a"])
+        assert load_cache(server).is_some()
+        server.account="b"
+        assert load_cache(server).is_none() && recent_queries(server).is_empty() && !load_pane(server).light
+        s.accounts=[a.clone()]
+        assert !removal_block(s,"a").is_empty()
+        assert command_menu(s,"remove account").choices.is_empty()
+    }
+}

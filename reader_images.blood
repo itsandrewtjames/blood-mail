@@ -1,0 +1,108 @@
+namespace bloodmail
+
+struct ReaderImage {message:str,block:u64,id:ui.ImageId,w:f32,h:f32}
+struct ReaderTexture {source:str,id:ui.ImageId,w:f32=0.0,h:f32=0.0}
+
+fn reader_texture(src:str,mut window:ui.Window)->ReaderTexture needs {ui.WindowHost} {
+    let texture=ReaderTexture {source:src.clone(),id:ui.ImageId.none()}
+    if embedded_image(src) is .Some(img) {
+        texture.id=window.upload_image(img.pixels,img.w.to_u64(),img.h.to_u64())
+        texture.w=img.w.to_f32()
+        texture.h=img.h.to_f32()
+    }
+    move texture
+}
+
+fn release_reader_images(mut cache:Vec<ReaderTexture>,mut window:ui.Window) needs {ui.WindowHost} {
+    for texture in cache {if !texture.id.is_none() {window.release_image(texture.id)}}
+    cache.clear()
+}
+
+// Only expanded messages own textures. Reuse them when focus moves within the thread.
+fn prepare_reader_images(mut s:State,mut cache:Vec<ReaderTexture>,mut window:ui.Window) needs {ui.WindowHost} {
+    s.reader_images.clear()
+    let old=std.mem.replace(mut cache,[])
+    defer {release_reader_images(mut old,mut window)}
+    let .Some(index)=s.selected else {return}
+    if index>=s.visible.threads.len() {return}
+    for n in s.visible.threads[index].members {
+        let item=s.mail.items[n]
+        if s.folded.contains(item.id) {continue}
+        for i in 0..item.blocks.len() {
+            if cache.len()>=4 {return}
+            let block=item.blocks[i]
+            let .Some(pic)=block.picture else {continue}
+            if block.quoted && !s.revealed.contains(item.id) {continue}
+            if cid_source(pic.src) {continue}
+            let found=for j in 0..old.len() {if old[j].source==pic.src {break Option.Some(j)}}else{Option.None}
+            let texture=if found is .Some(j) {old.remove(j) ?? return}else{reader_texture(pic.src,mut window)}
+            if !texture.id.is_none() {
+                s.reader_images.push(ReaderImage {message:item.id.clone(),block:i,id:texture.id,w:texture.w,h:texture.h})
+            }
+            cache.push(move texture)
+        }
+    }
+}
+
+fn draw_picture(s:State,message:str,index:u64,pic:InlinePicture,block:BodyBlock,mut v:ui.View<Msg>)->bool {
+    for img in s.reader_images {
+        if img.message!=message || img.block!=index {continue}
+        let available=v.width()-rail_width(s)-96.0
+        if split_reader(s,v.width()) {available-=pane_width(pane_space(s,v.width()),s.pane.width)}
+        let width=std.num.max(32.0,std.num.min(640.0,available))
+        let size=picture_size(pic,img.w,img.h,width,360.0)
+        picture_view(mut v,index,block.link,size,img.id)
+        return true
+    }
+    false
+}
+
+fn picture_size(pic:InlinePicture,w:f32,h:f32,max_w:f32,max_h:f32)->ui.Size {
+    let scale=std.num.min(1.0,std.num.min(max_w/w,max_h/h))
+    if pic.width>0 {scale=std.num.min(scale,pic.width.to_f32()/w)}
+    if pic.height>0 {scale=std.num.min(scale,pic.height.to_f32()/h)}
+    ui.Size {w:w*scale,h:h*scale}
+}
+
+fn picture_view(mut v:ui.View<Msg>,index:u64,link:str,size:ui.Size,id:ui.ImageId) {
+    v.row("picture$index",ui.Box {w:.Hug,h:.Hug}) {mut v =>
+        if !link.is_empty() {v.on_click(.ReviewLink(link.clone()))}
+        v.image("image",size,id)
+    }
+}
+
+const INLINE_LIMIT:u64=384*1024-24
+
+fn cid_source(src:str)->bool {
+    src.len()>4 && src.len()<=516 && src.starts_with("cid:")
+}
+
+fn cid_file(item:Message,src:str)->Option<FilePart> {
+    if !cid_source(src) {return .None}
+    let found:Option<FilePart> = .None
+    for file in item.files {
+        let .Some(cid)=file.contentId else {continue}
+        if cid!=src[4..src.len()] {continue}
+        if found.is_some() || file.size>INLINE_LIMIT || file.attachmentId.is_empty() {return .None}
+        if file.mimeType!="image/png" && file.mimeType!="image/jpeg" {return .None}
+        found=.Some(file.clone())
+    }
+    move found
+}
+
+fn load_picture(mut s:State,n:u64,b:u64) needs {http.Client} {
+    let .Some(i)=s.selected else {return}
+    if s.offline || i>=s.visible.threads.len() || s.mail.owner!=s.server.account {return}
+    let members=s.visible.threads[i].members
+    if n>=members.len() {return}
+    let index=reader_member(members,n)
+    let item=s.mail.items[index]
+    if b>=item.blocks.len() {return}
+    let .Some(pic)=item.blocks[b].picture else {return}
+    let .Some(file)=cid_file(item,pic.src) else {return}
+    let bytes=download_attachment(mut s.server,item.id,file.attachmentId,INLINE_LIMIT)
+    if !s.server.error.is_empty() {return}
+    let src="data:${file.mimeType};base64,${std.enc.base64_str(bytes,.Standard)}"
+    if embedded_image(src).is_none() {s.server.error="Unable to display image";return}
+    s.mail.items[index].blocks[b].picture=.Some(InlinePicture {src:move src,width:pic.width,height:pic.height})
+}

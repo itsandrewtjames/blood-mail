@@ -1,0 +1,59 @@
+namespace bloodmail
+
+struct MailWindow {
+    host:ui.Window
+    scene:ui.Scene<Msg>
+}
+
+// Only the active scene can edit. Keep the mailbox scene and its scroll positions intact.
+fn exchange_window(mut active:ui.Window,mut scene:ui.Scene<Msg>,mut other:MailWindow) {
+    std.mem.swap(mut active,mut other.host)
+    std.mem.swap(mut scene,mut other.scene)
+    scene.invalidate()
+    other.scene.invalidate()
+}
+
+fn reference_input(mut s:State,move msg:Msg,move cmds:ui.Cmds<Msg>)->ui.Cmds<Msg> {
+    if !(s.panel is .Mail) || s.after_save.is_some() {return move cmds}
+    match msg {
+        .New | .PopOut => s.pending.push(.PopOut)
+        .Up | .Down | .Open(_) | .PaneOpen(_) | .Back | .Tab(_) | .Search(_) |
+        .Label(_) | .More | .Folder(_) | .BrowseFolder(_) | .Fold(_) | .Quote(_) |
+        .Headers(_) | .LoadPicture(_,_) | .Jump(_,false,_) => s.pending.push(move msg)
+        .Enter => s.pending.push(.Open(s.cursor))
+        _=>{}
+    }
+    move cmds
+}
+
+fn draw_reference(s:State,mut v:ui.View<Msg>) {
+    let colors=palette(s.pane.light)
+    v.stack("window",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+        mailbox_view(s,mut v)
+        v.row("return",ui.Box {w:.Fill,h:.Fill,align:.End,justify:.Center,pad:ui.Insets.all(20.0)}) {mut v =>
+            if s.panel is .Mail {chip(mut v,colors,"dock","Return draft to mailbox",.PopOut)}
+        }
+    }
+    v.key(.Down,ui.Mods {},.Down)
+    v.key(.Up,ui.Mods {},.Up)
+    v.key(.Char(106),ui.Mods {},.Down)
+    v.key(.Char(107),ui.Mods {},.Up)
+    v.key(.Char(99),ui.Mods {},.New)
+    v.key(.Enter,ui.Mods {},.Enter)
+    v.key(.Escape,ui.Mods {},.Back)
+    v.key(.Char(111),ui.Mods {cmd:true,shift:true},.PopOut)
+    v.key(.Char(112),ui.Mods {cmd:true,shift:true},.PopOut)
+}
+
+fn render_reference(mut other:MailWindow,s:State)->bool needs {ui.WindowHost} {
+    let frame=other.scene.step_host_with(s,mut other.host,draw_reference)
+    if !(frame is ui.engine.FrameKind.Idle) {
+        let _=other.host.present(mut other.scene,frame,other.scene.wants_frame())
+        return true
+    }
+    false
+}
+
+fn poll_reference(mut other:MailWindow,mut events:[ui.engine.HostEvent],mut s:State)->bool needs {ui.WindowHost} {
+    other.host.poll_inputs_with(0,mut events,mut other.scene,mut s,ui.OutlineText {advance:8.5},draw_reference,reference_input)
+}

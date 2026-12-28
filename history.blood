@@ -1,0 +1,142 @@
+namespace bloodmail
+
+struct Destination {
+    custom:str="",
+    folder:u64, split:str, label:str, query:str, remote:bool,
+    anchor:ListAnchor, reader:bool, message:str, row_y:f32, pane_y:Option<f32>
+}
+
+struct Navigation {
+    splits:Vec<Destination> = [],
+    past:Vec<Destination> = [], future:Vec<Destination> = []
+}
+
+fn destination(s:State) -> Destination {
+    let message=""
+    if s.selected is .Some(i) && i<s.visible.threads.len() {
+        let members=s.visible.threads[i].members
+        if s.focus<members.len() {message=s.mail.items[reader_member(members,s.focus)].id.clone()}
+    }
+    let label=if s.label is .Some(i) && i<s.labels.len() {s.labels[i].id.clone()}else{""}
+    let split=if s.split<s.splits.len() {s.splits[s.split].id.clone()}else{""}
+    let top=if s.cursor<s.layout.offsets.len() {s.layout.offsets[s.cursor].to_f32()}else{0.0}
+    let offset=match s.layout.viewport {.Live(y) | .Restore(y)=>y}
+    let pane_y:Option<f32>=match s.layout.pane_viewport {
+        .Some(.Live(y)) | .Some(.Restore(y))=>.Some(s.cursor.to_f32()*PANE_STRIDE-y)
+        .None=>.None
+    }
+    Destination {custom:s.custom.clone(),folder:s.folder,split:move split,label:move label,query:s.search.clone(),remote:s.search_phase is .Complete,
+        anchor:list_anchor(s),reader:s.selected.is_some(),message:move message,row_y:top-offset,pane_y}
+}
+
+fn push_page(mut pages:Vec<Destination>,move page:Destination) {
+    if pages.len()>=64 {let _=pages.remove(0) ?? return}
+    pages.push(move page)
+}
+
+fn remember_page(mut s:State,move page:Destination) {
+    if s.writing {return}
+    let same_reader=page.reader==s.selected.is_some() && (!page.reader ||
+        (s.cursor<s.visible.threads.len() && page.anchor.current==s.visible.threads[s.cursor].id))
+    let same_split=if s.split<s.splits.len() {page.split==s.splits[s.split].id}else{page.split.is_empty()}
+    let same_label=if s.label is .Some(i) {i<s.labels.len() && s.labels[i].id==page.label}else{page.label.is_empty()}
+    if same_reader && same_split && same_label && page.folder==s.folder && (s.folder!=CUSTOM_FOLDER || s.custom==page.custom) && page.query==s.search {return}
+    remember_split(mut s.navigation,page)
+    s.navigation.future.clear()
+    push_page(mut s.navigation.past,move page)
+}
+
+fn take_page(mut pages:Vec<Destination>) -> Option<Destination> {
+    if pages.is_empty() {return .None}
+    let last=pages.len()-1
+    .Some(pages.remove(last) ?? return .None)
+}
+
+fn restore_location(mut s:State,page:Destination) -> bool {
+    let split=preferred_split(s.splits)
+    for i in 0..s.splits.len() {if s.splits[i].id==page.split {split=i;break}}
+    let label:Option<u64> = .None
+    for i in 0..s.labels.len() {if s.labels[i].id==page.label {label=.Some(i);break}}
+    if !page.label.is_empty() && label.is_none() {return false}
+    if page.folder==0 && page.query.is_empty() && label.is_none() && !page.split.is_empty() &&
+        (split>=s.splits.len() || s.splits[split].id!=page.split) {return false}
+    if page.folder==CUSTOM_FOLDER {
+        let found=for item in s.mail.folders {if item.id==page.custom {break true}} else {false}
+        if !found {return false}
+        s.custom=page.custom.clone()
+    }
+    s.split=split
+    s.label=label
+    s.folder=page.folder
+    s.search=page.query.clone()
+    s.panel=.Mail
+    filter_mail(mut s)
+    true
+}
+
+fn follow_history(mut s:State,forward:bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ui.desktop.Host, ui.desktop.CredentialHost } {
+    if s.writing || !(s.panel is .Mail) {return}
+    let here=destination(s)
+    loop {
+        let next=if forward {take_page(mut s.navigation.future)}else{take_page(mut s.navigation.past)}
+        let .Some(page)=move next else {return}
+        if !restore_location(mut s,page) {continue}
+        remember_split(mut s.navigation,here)
+        if forward {push_page(mut s.navigation.past,move here)}
+        else {push_page(mut s.navigation.future,move here)}
+        if page.remote && !s.offline {update(mut s,.SearchNow)}
+        restore_position(mut s,page)
+        restore_reader(mut s,page)
+        return
+    }
+}
+
+fn restore_reader(mut s:State,page:Destination) {
+    // A removed conversation can move list focus, but must never open its neighbor.
+    if page.reader && s.cursor<s.visible.threads.len() && s.visible.threads[s.cursor].id==page.anchor.current {
+        let index=s.cursor
+        open_thread(mut s,index)
+        restore_message_focus(mut s,page.message)
+    }
+}
+
+fn restore_message_focus(mut s:State,message:str) {
+    let .Some(index)=s.selected else {return}
+    let members=s.visible.threads[index].members
+    for i in 0..members.len() {
+        if s.mail.items[reader_member(members,i)].id==message {s.focus=i;return}
+    }
+}
+
+fn remember_split(mut navigation:Navigation,page:Destination) {
+    if page.folder!=0 || page.split.is_empty() || !page.label.is_empty() || !page.query.is_empty() {return}
+    navigation.splits.retain {saved=>saved.split!=page.split}
+    push_page(mut navigation.splits,page.clone())
+}
+
+fn change_split(mut s:State,index:u64) {
+    if index>=s.splits.len() {return}
+    let id=s.splits[index].id.clone()
+    let previous:Option<Destination>=if s.folder==0 && s.label.is_none() && s.search.is_empty() && s.split==index {
+        .Some(destination(s))
+    }else{
+        for page in s.navigation.splits {if page.split==id {break .Some(page.clone())}}else{.None}
+    }
+    s.split=index
+    s.label=.None
+    s.folder=0
+    s.search=""
+    filter_mail(mut s)
+    if previous is .Some(page) {restore_position(mut s,page)}
+}
+
+fn restore_position(mut s:State,page:Destination) {
+    reveal_group(mut s,page.anchor.current)
+    restore_anchor(mut s,page.anchor)
+    if s.cursor<s.layout.offsets.len() {
+        s.layout.viewport=.Restore(s.layout.offsets[s.cursor].to_f32()-page.row_y)
+    }
+    if page.pane_y is .Some(y) {
+        s.layout.pane_viewport=.Some(.Restore(s.cursor.to_f32()*PANE_STRIDE-y))
+    }
+}

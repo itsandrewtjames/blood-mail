@@ -1,0 +1,205 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct ProviderInfo { provider:str="", disconnectedAt:Option<str> = .None }
+@derive(std.Json)
+struct Account { id: str, email: str, isPrimary:bool=false, account:ProviderInfo=ProviderInfo {} }
+@derive(std.Json)
+struct Accounts { emailAccounts: Vec<Account> }
+@derive(std.Json)
+struct Cookie { name: str, value: str, domain: str }
+@derive(std.Json)
+struct Session { cookies: Vec<Cookie> }
+struct Server { setup_port:str="", store:SessionStore = .Fixture, graph_origin:str="", url: str = "", cookie: str = "", account: str = "", seq: u64 = 0, deadline_ns:u64=0, error: str = "" }
+
+fn local_url(url: str) -> bool {
+    if !url.starts_with("http://localhost:") { return false }
+    let port = std.num.parse_u64(url[17..url.len()]) ?? 0
+    port > 0 && port < 65536
+}
+
+fn configure() -> Server needs { std.sys.Env, std.sys.Fs } {
+    let url = std.sys.Env.var("BLOOD_MAIL_URL") ?? ""
+    if !local_url(url) { return Server { error: "Start with a local Inbox Zero URL" } }
+    let file = std.sys.Env.var("BLOOD_MAIL_AUTH") ?? ""
+    let data = std.sys.Fs.read_text(file) ?? ""
+    let session = std.json.decode<Session>(data) ?? Session { cookies: [] }
+    for c in session.cookies {
+        if c.domain == "localhost" && c.name == "better-auth.session_token" {
+            return Server { graph_origin:std.sys.Env.var("MICROSOFT_BASE_URL") ?? "", url: url.clone(), cookie: "${c.name}=${c.value}" }
+        }
+    }
+    Server { url:url.clone(), error: "Sign in through the local emulator" }
+}
+
+fn request(mut server: Server, path: str, method: str, body: str) -> str needs { http.Client } {
+    if !server.error.is_empty() { return "" }
+    let url = server.url.clone()
+    url.push(path)
+    let req = if method == "GET" { http.ClientRequest.get(url) }
+        else if method == "PATCH" { http.ClientRequest.patch(url).with_json_body(body) }
+        else if method == "PUT" { http.ClientRequest.put(url).with_json_body(body) }
+        else if method == "DELETE" { http.ClientRequest.delete(url).with_json_body(body) }
+        else { http.ClientRequest.post(url).with_json_body(body) }
+    req = req.with_header("Cookie", server.cookie) ?? return ""
+    if path=="/api/auth/sign-out" {req=req.with_header("Origin",server.url) ?? return ""}
+    if !server.account.is_empty() {
+        req = req.with_header("X-Email-Account-ID", server.account) ?? return ""
+    }
+    req = req.with_header("x-inbox-zero-client", "blood-mail/0.2") ?? return ""
+    if server.deadline_ns!=0 {
+        let now=std.perf.now_ns()
+        if now>=server.deadline_ns {server.error="Request deadline exceeded";return ""}
+        // A zero timeout disables the transport limit, so round the final fraction up.
+        let remaining=(server.deadline_ns-now+999999)/1000000
+        req=req.with_timeout(http.ClientTimeout {total_ms:remaining})
+    }
+    let resp = http.Client.execute(req) catch { e => {
+        server.error = e.describe()
+        return ""
+    } }
+    if resp.status < 200 || resp.status >= 300 {
+        server.error = "HTTP ${resp.status} · $path"
+        return ""
+    }
+    resp.text() ?? ""
+}
+
+fn post(mut server: Server, route: str, fields: str) -> str needs { http.Client } {
+    server.seq += 1
+    let a = server.account.clone()
+    let path = "/api/mail/v1/accounts/$a/$route"
+    let body = "{\"protocolVersion\":1,\"requestId\":\"bm-${server.seq}\",\"session\":{\"accountId\":\"$a\",\"generation\":\"desktop\"},$fields}"
+    request(mut server,path,"POST",body)
+}
+
+test "synthetic sessions are restricted to a loopback port" {
+    assert local_url("http://localhost:3050")
+    assert !local_url("http://localhost:3050@example.com")
+    assert !local_url("https://example.com")
+    let a = std.json.decode<Accounts>(r#"{"emailAccounts":[{"id":"a","email":"test@example.com","ignored":true}]}"#)?
+    assert a.emailAccounts.len() == 1
+}
+
+@derive(std.Json)
+struct Scope { id: str, kind: str, folderId: Option<str> }
+@derive(std.Json)
+struct Position { streamId: str, generation: str, checkpoint: Option<str> }
+@derive(std.Json)
+struct Mailbox { identity:IdentityBook=IdentityBook {}, folders:Vec<FolderPath> = [], reminders_stale:bool=false, reminders:Vec<Reminder> = [], grouping:Grouping=Grouping {}, edits:Vec<LocalEdit> = [], owner: str = "", items: Vec<Message> = [], positions: Vec<Position> = [] }
+
+fn merge_page(mut mail: Mailbox, mut indices: Map<str,u64>, page: std.json.Cursor, account: str) fails { std.json.Bad } {
+    let changes = page.field("changes")?
+    loop {
+        let .Some(c) = changes.next_elem()? else { break }
+        let kind = c.str_or("kind","")?
+        if kind != "message_patch" && kind != "message_deleted" && kind != "removed_from_scope" { continue }
+        let key = c.field("key")?
+        if key.str_or("accountId","")? != account { continue }
+        let id = key.field("messageId")?.as_str()?
+        let idx = indices.lookup(id) ?? mail.items.len()
+        if kind != "message_patch" {
+            if idx < mail.items.len() && (kind == "message_deleted" || mail.items[idx].scope == c.str_or("scopeId","")?) {
+                mail.items[idx].removed = true
+            }
+            continue
+        }
+        let f = c.field("fields")?
+        let ref = c.field("reference")?
+        let tid = ref.field("conversationId")?.as_str()?
+        let roles = f.field("roles")?.decode<Vec<str>>()?
+        let message = Message {
+            id: id.clone(), thread: move tid, roles: move roles,
+            external_url: if f.get_field("externalUrl")? is .Some(url) {url.decode<Option<str>>()?}else{.None},
+            sender: f.str_or("from","")?, preview: f.str_or("preview","")?,
+            subject: f.str_or("subject","")?, time: f.u64_or("receivedAtMs",0)?,
+            starred: f.bool_or("starred",false)?, read: f.bool_or("read",false)?,
+            to: f.field("to")?.decode<Vec<str>>()?, cc: f.field("cc")?.decode<Vec<str>>()?,
+            reply_to: if f.get_field("replyTo")? is .Some(reply) {reply.decode<Vec<str>>()?}else{[]},
+            bcc: if f.get_field("bcc")? is .Some(bcc) {bcc.decode<Vec<str>>()?}else{[]},
+            scope: f.str_or("folderId","")?, section: f.str_or("inboxSection","")?,
+            labels: f.field("labelIds")?.decode<Vec<str>>()?,
+            categories: f.field("categoryIds")?.decode<Vec<str>>()?,
+            has_files: f.bool_or("hasAttachments",false)?
+        }
+        if idx == mail.items.len() {
+            indices.insert(id.clone(),idx)
+            mail.items.push(move message)
+        } else {
+            if !message.roles.contains("draft") { message.hydrated=mail.items[idx].hydrated; message.text = mail.items[idx].text.clone(); message.blocks=mail.items[idx].blocks.clone(); message.invitation=mail.items[idx].invitation; message.files=mail.items[idx].files.clone() }
+            mail.items[idx] = move message
+        }
+    }
+    apply_bodies(mut mail,indices,page)?
+}
+
+fn apply_bodies(mut mail: Mailbox, indices: Map<str,u64>, page: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(bodies) = page.get_field("bodies")? else { return }
+    loop {
+        let .Some(b) = bodies.next_elem()? else { break }
+        let key=b.field("key")?
+        if !mail.owner.is_empty() && key.str_or("accountId",mail.owner)?!=mail.owner {continue}
+        let id = key.field("messageId")?.as_str()?
+        let .Some(idx) = indices.lookup(id) else { continue }
+        mail.items[idx].hydrated=true
+        mail.items[idx].invitation=b.bool_or("isMeetingInvitation",false)?
+        let plain=b.str_or("text","")?
+        load_content(mut mail.items[idx],plain,b.str_or("html","")?)
+        mail.items[idx].files=if b.get_field("attachments")? is .Some(files) {files.decode<Vec<FilePart>>()?}else{[]}
+    }
+}
+
+fn enumerate(mut server: Server) -> Mailbox needs { http.Client } fails { std.json.Bad } {
+    let mail = Mailbox { owner: server.account.clone() }
+    let indices = Map.new<str,u64>()
+    let page = "null"
+    loop {
+        let data = post(mut server,"scopes","\"page\":$page")
+        let scope_page = std.json.Cursor.new(data)
+        let scopes = scope_page.field("scopes")?.decode<Vec<Scope>>()?
+        for scope in scopes {
+            let raw = std.json.encode(scope)
+            let size: u64 = if scope.kind == "account" { 50 } else { 20 }
+            let boot = post(mut server,"bootstrap","\"scope\":$raw,\"afterMs\":null")
+            let token = std.json.Cursor.new(boot).field("enumerationToken")?.as_str()?
+            let key = std.json.Cursor.new(boot).field("bootstrapId")?.as_str()?
+            loop {
+                let params = "\"page\":${std.json.encode(token)},\"bootstrapId\":${std.json.encode(key)},\"pageSize\":$size"
+                let content = post(mut server,"enumeration",params)
+                let batch = std.json.Cursor.new(content)
+                merge_page(mut mail,mut indices,batch,server.account)?
+                let next = batch.field("nextPage")?.decode<Option<str>>()?
+                let .Some(next_token) = next else {
+                    let pos = batch.field("catchUpFrom")?.decode<Option<Position>>()?
+                    if pos is .Some(p) { mail.positions.push(p.clone()) }
+                    break
+                }
+                token = next_token.clone()
+            }
+        }
+        let next = scope_page.field("nextPage")?.decode<Option<str>>()?
+        if next.is_none() { break }
+        page = std.json.encode(next)
+    }
+    sort_messages(mut mail.items)
+    move mail
+}
+
+fn hydrate(mut server: Server, mut mail: Mailbox, thread: Thread) needs { http.Client } fails { std.json.Bad } {
+    let keys = Vec.new<str>()
+    let indices = Map.new<str,u64>()
+    for i in thread.members {
+        let m = mail.items[i]
+        if body_ready(m) { continue }
+        indices.insert(m.id.clone(),i)
+        keys.push("{\"accountId\":\"${server.account}\",\"messageId\":${std.json.encode(m.id)}}")
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let end = std.num.min(i+10, keys.len())
+        let ids = std.text.join(keys.slice(i,end),",")
+        let data = post(mut server,"hydration","\"keys\":[$ids],\"purpose\":\"body\"")
+        apply_bodies(mut mail,indices,std.json.Cursor.new(data))?
+        i = end
+    }
+}

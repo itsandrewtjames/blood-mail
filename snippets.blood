@@ -1,0 +1,168 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct Snippet {shortcut:str,content:str}
+@derive(std.Json)
+struct SavedSnippets {snippets:Vec<Snippet>}
+@derive(std.Json)
+struct CreatedSnippet {snippet:Snippet}
+enum SnippetAction { Insert(str), Name, Write(str), Save(Snippet) }
+
+fn snippet_recipient(to:str)->Option<Contact> {
+    let quoted=false
+    let escaped=false
+    let end=to.len()
+    for i in 0..to.len() {
+        let ch=to.byte(i)
+        if escaped {escaped=false;continue}
+        if quoted && ch==92 {escaped=true;continue}
+        if ch==34 {quoted=!quoted}
+        if !quoted && (ch==44 || ch==59) {end=i;break}
+    }
+    let list=Vec.new<Contact>()
+    let seen=Set.new<str>()
+    add_contact(mut list,mut seen,to[0..end].trim())
+    if list.is_empty() {return .None}
+    .Some(list[0].clone())
+}
+
+fn expand_snippet(content:str,to:str)->str {
+    let .Some(person)=snippet_recipient(to) else {return content.clone()}
+    let first=if person.name.is_empty() {person.email.split("@")[0].clone()}else{std.text.split_whitespace(person.name)[0].clone()}
+    let out=""
+    let start=0u64
+    let i=0u64
+    while i<content.len() {
+        if content.byte(i)!=123 {i+=1;continue}
+        let j=i+1
+        while j<content.len() && j-i<=11 && content.byte(j)!=125 {j+=1}
+        if j>=content.len() || content.byte(j)!=125 {i+=1;continue}
+        let value=match fold(content[i+1..j]) {
+            "email"=>person.email
+            "name"=>person.name
+            "first_name"=>first
+            _=>""
+        }
+        if value.is_empty() {i+=1;continue}
+        out.push(content[start..i])
+        out.push(value)
+        i=j+1
+        start=i
+    }
+    out.push(content[start..content.len()])
+    move out
+}
+
+fn slash_position(s:State)->Option<u64> {
+    if !s.writing || s.format_preview || s.active_line>=s.lines.len() || s.draft.table.is_some() {return .None}
+    let line=s.lines[s.active_line]
+    let at=line.selection.caret
+    if !line.selection.empty() || at==0 || at>line.value.len() || line.value.byte(at-1)!=47 {return .None}
+    if at>1 && line.value.byte(at-2)>32 {return .None}
+    .Some(at-1)
+}
+
+fn snippet_menu(s:State,q:str)->Menu {
+    let menu=Menu {kind:.Snippets,query:q.clone()}
+    let query=fold(q.trim())
+    while query.starts_with("/") {query=query[1..query.len()].clone()}
+    if s.mail.identity.owner==s.server.account && s.mail.owner==s.server.account {
+        for rank in 0..3 {
+            for item in s.mail.identity.snippets {
+                let score=if item.shortcut==query {0}else if item.shortcut.starts_with(query) {1}else{2}
+                if rank!=score || (score==2 && !item.shortcut.contains(query) && !fold(item.content).contains(query)) {continue}
+                let preview=short(std.text.join(std.text.split_whitespace(item.content)," "),38)
+                menu.choices.push(Choice {title:"/${item.shortcut}",hint:preview,action:.Snippet(.Insert(item.shortcut.clone()))})
+            }
+        }
+    }
+    if !s.offline && !sender_pending(s) && s.snippet_save is .Idle {menu.choices.push(Choice {title:"Turn into snippet",hint:"Save for this account",action:.Snippet(.Name)})}
+    move menu
+}
+
+fn save_snippet_menu(s:State,kind:MenuKind,q:str,shortcut:str="")->Menu {
+    let menu=Menu {shortcut:shortcut.clone(),kind,query:q.clone()}
+    let at=slash_position(s) ?? return move menu
+    let name=fold(q.trim())
+    if kind is .WriteSnippet {
+        if !q.trim().is_empty() {
+            menu.choices.push(Choice {title:"Save /${shortcut}",hint:"Insert into draft",action:.Snippet(.Save(Snippet {shortcut:shortcut.clone(),content:q.trim().clone()}))})
+        }
+        return move menu
+    }
+    if name.is_empty() || name.len()>40 {return move menu}
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if c>=97 && c<=122 {continue}
+        if i==0 || (c!=45 && (c<48 || c>57)) {return move menu}
+    }
+    let pos=line_start(s.lines,s.active_line)+at
+    let body=s.draft.body
+    let text="${body[0..pos]}${body[pos+1..body.len()]}".trim().clone()
+    if text.is_empty() {
+        menu.choices.push(Choice {title:"Write /$name",hint:"Next",action:.Snippet(.Write(name.clone()))})
+    } else {
+        menu.choices.push(Choice {title:"Save /$name",hint:short(std.text.join(std.text.split_whitespace(text)," "),38),action:.Snippet(.Save(Snippet {shortcut:name.clone(),content:text.clone()}))})
+    }
+    move menu
+}
+
+fn apply_snippet(mut s:State,action:SnippetAction) {
+    let at=slash_position(s) ?? return
+    if s.mail.owner!=s.server.account || s.server.account.is_empty() {return}
+    let text=""
+    match action {
+        .Name=>{s.panel=.Commands(save_snippet_menu(s,.NameSnippet,""));return}
+        .Write(name)=>{s.panel=.Commands(save_snippet_menu(s,.WriteSnippet,"",name));return}
+        .Insert(shortcut)=>{
+            if s.mail.identity.owner!=s.server.account {return}
+            let item=for entry in s.mail.identity.snippets {if entry.shortcut==shortcut {break entry.clone()}}else{return}
+            text=expand_snippet(item.content,s.draft.to)
+        }
+        .Save(item)=>{
+            if s.offline || sender_pending(s) || s.mail.identity.owner!=s.server.account {return}
+            if !(s.snippet_save is .Idle) {return}
+            if s.draft.body.trim()=="/" {text=expand_snippet(item.content,s.draft.to)}
+            s.snippet_save=.Queued(s.server.account.clone(),item.clone())
+            s.notice="Saving snippet…"
+        }
+    }
+    let start=at
+    if text.is_empty() && at>0 && s.lines[s.active_line].value.byte(at-1)==32 {start-=1}
+    edit_field(mut s,s.active_line,ui.FieldChange {operation:if text.is_empty() {.Backspace}else{.Paste},selection:ui.FieldSelection {anchor:start,caret:at+1},text:move text})
+    s.requested_focus=.Some(s.active_line)
+    s.draft.sync=transition_save(s.draft.sync,.Edit(s.now))
+}
+
+enum SnippetSave { Idle, Queued(str,Snippet), Saving(str) }
+enum SnippetResult { Saved(Snippet), Duplicate, Unconfirmed }
+
+fn post_snippet(move service:Server,item:Snippet)->SnippetResult needs {http.Client} {
+    service.error=""
+    service.deadline_ns=std.perf.now_ns()+10000000000
+    let response=request(mut service,"/api/user/snippets","POST",std.json.encode(item))
+    if service.error.contains("HTTP 409") {return .Duplicate}
+    let created=std.json.decode<CreatedSnippet>(response) ?? return .Unconfirmed
+    if created.snippet.shortcut!=item.shortcut {return .Unconfirmed}
+    .Saved(move created.snippet)
+}
+
+// A save receipt only updates the originating account's snippet cache.
+// The draft may have been edited, discarded or sent in the meantime.
+fn finish_snippet(mut s:State,owner:str,move result:SnippetResult)->bool {
+    let .Saving(active)=s.snippet_save else {return false}
+    if active!=owner {return false}
+    s.snippet_save=.Idle
+    if owner!=s.server.account || owner!=s.mail.owner || owner!=s.mail.identity.owner {return false}
+    match result {
+        .Saved(item)=>{
+            s.mail.identity.snippets.retain {old=>old.shortcut!=item.shortcut}
+            s.notice="Saved /${item.shortcut}"
+            s.mail.identity.snippets.push(move item)
+        }
+        .Duplicate=>s.notice="That snippet shortcut is already taken"
+        .Unconfirmed=>s.notice="Could not confirm snippet save"
+    }
+    if s.panel is .Commands(menu) && menu.kind is .Snippets {s.panel=.Commands(snippet_menu(s,menu.query))}
+    true
+}

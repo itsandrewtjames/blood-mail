@@ -1,0 +1,30 @@
+namespace bloodmail
+
+test "provider shortcut uses the newest non-draft message and the active mailbox only" {
+    let s=State {server:Server {account:"a"},selected:.Some(0)}
+    s.accounts=[Account {email:"me+tag@example.org",id:"a",account:ProviderInfo {provider:"google"}}]
+    s.mail=split_fixture()
+    s.mail.owner="a"
+    s.mail.items[2].roles=["draft"]
+    s.visible.threads=[Thread {members:[2,1,0],id:"thread1",unread:false,starred:false}]
+    provider_key(mut s,10)
+    provider_key(mut s,1500)
+    assert s.panel is .Mail
+    provider_key(mut s,1650)
+    let .Link(url)=s.panel else {assert false;return}
+    assert url=="https://mail.google.com/mail/u/?authuser=me%2Btag%40example.org#all/m2"
+    s.panel=.Mail
+    s.mail.owner="b"
+    assert provider_link(s).is_none()
+    s.mail.owner="a"
+    s.accounts[0].account.provider="microsoft"
+    assert provider_link(s).is_none()
+    for value in ["https://outlook.office.com.evil.example/x","http://outlook.office.com/mail","https://outlook.office.com@evil.example/mail","https://outlook.office.com/\\bad"] {
+        s.mail.items[1].external_url=.Some(value.clone())
+        assert provider_link(s).is_none()
+    }
+    let outlook="https://outlook.office.com/owa/?ItemID=a%2Bb&viewmodel=ReadMessageItem"
+    s.mail.items[1].external_url=.Some(outlook.clone())
+    let .Some(link)=provider_link(s) else {assert false;return}
+    assert link.url==outlook
+}

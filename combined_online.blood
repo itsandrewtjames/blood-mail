@@ -1,0 +1,128 @@
+namespace bloodmail
+
+struct BodyTarget {owner:str,id:str,row:u64}
+struct ThreadHits {
+    terms:Vec<u64> = [],
+    messages:Map<str,Vec<u64>> = Map.new<str,Vec<u64>>()
+}
+struct BodyScan {
+    plan:MailSearch, targets:Vec<BodyTarget> = [], offset:u64=0,
+    found:Map<u64,ThreadHits> = Map.new<u64,ThreadHits>()
+}
+enum OnlineSearch { Local, Queued(BodyScan), Waiting(BodyScan,u64), Complete(Map<u64,ThreadHits>), Retry }
+struct BodyJob {server:Server,keys:Vec<SyncKey>,terms:Vec<SearchTerm>}
+struct BodyResult {owner:str, hits:Option<Map<str,Vec<u64>>>}
+
+fn search_missing(mut s:State) {
+    let .Commands(menu)=s.panel else {return}
+    if !(menu.kind is .Combined) || s.offline || !s.combined.problem.is_empty() {return}
+    if s.combined.online is .Waiting(_,_) || s.combined.online is .Queued(_) {return}
+    let plan=parse_filters(menu.query,[],true)
+    let metadata=MailSearch {mailbox:plan.mailbox.clone()}
+    for term in plan.terms {
+        if !needs_content(term) {metadata.terms.push(term.clone())}
+    }
+    if metadata.terms.len()==plan.terms.len() {s.combined.online=.Complete(Map.new<u64,ThreadHits>());return}
+    let scan=BodyScan {plan:move plan}
+    for account in s.accounts {
+        for i in 0..s.combined.rows.len() {
+            let row=s.combined.rows[i]
+            if row.owner!=account.id || row.search.missing.is_empty() || !matches_inbox_row(row,metadata,[]) {continue}
+            for id in row.search.missing {
+                scan.targets.push(BodyTarget {owner:row.owner.clone(),id:id.clone(),row:i})
+            }
+        }
+    }
+    s.combined.online=if scan.targets.is_empty() {.Complete(Map.new<u64,ThreadHits>())}else{.Queued(move scan)}
+}
+
+fn start_body_search(mut s:State,jobs:std.sync.Channel<LookupJob>)->bool {
+    if !(s.combined.online is .Queued(_)) {return false}
+    let .Queued(scan)=std.mem.replace(mut s.combined.online,.Local) else {return false}
+    let .Commands(menu)=s.panel else {return false}
+    if !(menu.kind is .Combined) || s.offline {return false}
+    let owner=scan.targets[scan.offset].owner.clone()
+    let keys=Vec.new<SyncKey>()
+    let end=scan.offset
+    while end<scan.targets.len() && keys.len()<20 {
+        let t=scan.targets[end]
+        if t.owner!=owner {break}
+        keys.push(SyncKey {accountId:owner.clone(),messageId:t.id.clone()})
+        end+=1
+    }
+    let server=s.server.clone()
+    server.account=move owner
+    server.error=""
+    server.seq+=scan.offset
+    if jobs.try_send(.Bodies(BodyJob {server:move server,keys:move keys,terms:scan.plan.terms.clone()})) is .Ok(_) {
+        s.combined.online=.Waiting(move scan,end)
+        return true
+    }
+    s.combined.online=.Retry
+    false
+}
+
+// Keep fetched bodies out of the UI and account caches. Return term positions so identical body and filename values remain distinct.
+fn body_hits(mut job:BodyJob)->Option<Map<str,Vec<u64>>> needs {http.Client} fails {std.json.Bad} {
+    let payload=post(mut job.server,"hydration","\"keys\":${std.json.encode(job.keys)},\"purpose\":\"body\"")
+    let page=std.json.Cursor.new(payload)
+    if !check_search_batch(page,job.server,job.keys)? {return .None}
+    let delta=Delta {}
+    if !stage_page(mut delta,Mailbox {},page,job.server.account)? {return .None}
+    let hits=Map.new<str,Vec<u64>>()
+    for m in delta.updates.items {
+        if m.removed {return .None}
+        hits.insert(m.id.clone(),content_matches(m,job.terms))
+    }
+    .Some(move hits)
+}
+
+fn accept_body_search(mut s:State,result:BodyResult)->bool {
+    if !(s.combined.online is .Waiting(_,_)) {return false}
+    let .Waiting(scan,end)=std.mem.replace(mut s.combined.online,.Retry) else {return false}
+    let .Commands(menu)=s.panel else {return false}
+    if !(menu.kind is .Combined) || s.offline {return false}
+    let .Some(hits)=result.hits else {return true}
+    for i in scan.offset..end {
+        let target=scan.targets[i]
+        if target.owner!=result.owner {return true}
+        let .Some(terms)=hits.lookup(target.id) else {return true}
+        if terms.is_empty() {continue}
+        let found=scan.found.lookup(target.row) ?? ThreadHits {}
+        for index in terms {if !found.terms.contains(index) {found.terms.push(index)}}
+        found.messages.insert(target.id.clone(),move terms)
+        scan.found.insert(target.row,move found)
+    }
+    scan.offset=end
+    if end<scan.targets.len() {
+        s.combined.online=.Queued(move scan)
+        return true
+    }
+    let matches=Vec.new<u64>()
+    for i in 0..s.combined.rows.len() {
+        let hits=scan.found.lookup(i) ?? ThreadHits {}
+        if matches_inbox_row(s.combined.rows[i],scan.plan,hits.terms) {matches.push(i)}
+    }
+    let next=menu.clone()
+    next.index=0
+    for i in 0..matches.len() {
+        if menu.index<s.combined.matches.len() && matches[i]==s.combined.matches[menu.index] {next.index=i;break}
+    }
+    s.panel=.Commands(move next)
+    s.combined.matches=move matches
+    s.combined.online=.Complete(move scan.found)
+    true
+}
+
+fn content_matches(m:Message,terms:Vec<SearchTerm>)->Vec<u64> {
+    let body=fold(m.text)
+    let found=Vec.new<u64>()
+    for i in 0..terms.len() {
+        let term=terms[i]
+        if !needs_content(term) {continue}
+        if term.field=="filename" {
+            if matches_filename(m,term.value) {found.push(i)}
+        } else if body.contains(term.value) {found.push(i)}
+    }
+    move found
+}

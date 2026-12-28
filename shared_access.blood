@@ -1,0 +1,90 @@
+namespace bloodmail
+
+@derive(std.Json)
+struct SharedAttachment {filename:str,size:u64=0}
+struct SharedFile {letter:u64,index:u64,name:str,size:u64}
+struct SharedCheck {key:TeamTarget,token:str,member:str,generation:u64,file:Option<SharedFile>}
+enum SharedLease {Inactive, Valid(u64), Download(SharedFile,u64), Checking(u64)}
+enum SharedOutcome {Expired, Renewed, Downloaded(str,Vec<u8>), Unavailable}
+struct SharedReceipt {check:SharedCheck,outcome:SharedOutcome}
+
+fn same_share(mut server:Server,check:SharedCheck,path:str)->bool needs {http.Client} {
+    let .Received(_,id)=check.key else {return false}
+    let info=std.json.decode<TeamShare>(request(mut server,path,"GET","")) ?? return false
+    if info.id!=id || info.generation!=check.generation {return false}
+    for person in info.participants {if person.memberId==check.member {return true}}
+    false
+}
+
+fn check_shared(mut server:Server,check:SharedCheck)->SharedOutcome needs {http.Client} {
+    let .Received(owner,id)=check.key else {return .Expired}
+    if server.account!=owner {return .Expired}
+    server.error=""
+    let path="/api/team-comments/conversations/${url_part(id)}"
+    let query="memberId=${url_part(check.member)}"
+    if !same_share(mut server,check,"$path?$query") {return .Expired}
+    let .Some(file)=check.file else {return .Renewed}
+    let limit=26214400u64
+    if file.size>limit {return .Unavailable}
+    let part="$path/attachments/${file.letter}:${file.index}?$query"
+    let bytes=download_bytes(mut server,part,false,limit)
+    let failed=!server.error.is_empty() || (file.size!=0 && bytes.len()!=file.size)
+    server.error=""
+    if !same_share(mut server,check,"$path?$query") {return .Expired}
+    if failed {return .Unavailable}
+    .Downloaded(safe_file_name(file.name),move bytes)
+}
+
+fn expire_shared(mut s:State,now:u64)->bool {
+    let .Team(p)=s.panel else {return false}
+    if !(p.key is .Received(_,_)) || !(p.phase is .Active(_)) {return false}
+    let expired=match p.lease {
+        .Inactive=>true
+        .Valid(until) | .Download(_,until) | .Checking(until)=>now>=until
+    }
+    if !expired && team_current(s,p) {return false}
+    s.panel=.Team(TeamPanel {key:p.key.clone(),token:p.token.clone(),phase:.Expired})
+    true
+}
+
+fn start_shared_check(mut s:State,now:u64,requests:std.sync.Channel<LookupJob>)->bool {
+    let .Team(panel)=s.panel else {return false}
+    let .Active(d)=panel.phase else {return false}
+    if !team_current(s,panel) {return false}
+    let until=match panel.lease {
+        .Valid(end)=>{if now+10000<end {return false};end}
+        .Download(_,end)=>end
+        _=>return false
+    }
+    if now>=until {return false}
+    let file:Option<SharedFile>=if panel.lease is .Download(item,_) {.Some(item.clone())}else{.None}
+    let check=SharedCheck {key:panel.key.clone(),token:panel.token.clone(),member:d.member.clone(),generation:d.share.generation,file:move file}
+    if requests.try_send(.Access(s.server.clone(),move check)) is .Ok(_) {
+        let p=panel.clone()
+        p.lease=.Checking(until)
+        s.panel=.Team(move p)
+        return true
+    }
+    false
+}
+
+fn shared_matches(panel:TeamPanel,check:SharedCheck,now:u64)->bool {
+    let .Checking(until)=panel.lease else {return false}
+    let .Active(d)=panel.phase else {return false}
+    now<until && panel.key==check.key && panel.token==check.token && d.member==check.member && d.share.generation==check.generation
+}
+
+fn accept_shared(mut s:State,move result:SharedReceipt,now:u64)->bool needs {std.sys.Env,std.sys.Fs,ui.desktop.Host} {
+    let .Team(panel)=s.panel else {return false}
+    if !team_current(s,panel) || !shared_matches(panel,result.check,now) {return false}
+    let p=panel.clone()
+    p.lease=.Valid(now+15000)
+    match result.outcome {
+        .Expired=>{p.lease=.Inactive;p.phase=.Expired}
+        .Renewed=>{}
+        .Unavailable=>s.notice="Shared file unavailable or larger than 25 MiB"
+        .Downloaded(name,bytes)=>s.notice=save_bytes(name,bytes,"shared.bin")
+    }
+    s.panel=.Team(move p)
+    true
+}

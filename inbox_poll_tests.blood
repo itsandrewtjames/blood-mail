@@ -1,0 +1,140 @@
+namespace bloodmail
+
+test "quiet inbox wakes for refresh and active mail keeps the frame cadence" {
+    let s=State {server:action_server()}
+    assert inbox_wait(s,1000,30000,0)==125
+    assert inbox_wait(s,1000,1004,0)==4
+    assert inbox_wait(s,1000,30000,1010)==10
+    assert inbox_wait(s,1000,999,0)==16
+    s.sending.status="accepted"
+    assert inbox_wait(s,1000,30000,0)==16
+    s.sending.status=""
+    s.writing=true
+    assert inbox_wait(s,1000,30000,0)==16
+    s.writing=false
+    s.pending.push(.Down)
+    assert inbox_wait(s,1000,30000,0)==16
+}
+
+test "idle reader sleeps until input or an eligible deadline" {
+    let s=State {server:action_server(),selected:.Some(0)}
+    assert inbox_wait(s,1000,30000,0)==125
+    assert inbox_wait(s,1000,999,0)==125
+    assert inbox_wait(s,1000,999,1012)==12
+    s.pending.push(.Back)
+    assert inbox_wait(s,1000,999,0)==16
+    s.pending=[]
+    s.writing=true
+    assert inbox_wait(s,1000,999,0)==16
+    s.writing=false
+    s.sending.status="uncertain"
+    assert inbox_wait(s,1000,999,0)==16
+}
+
+fn combined_poll_fixture()->State {
+    let s=saved_state()
+    s.offline=false
+    for i in 0..s.mail.items.len() {s.mail.items[i].text="Message body"}
+    s.accounts.push(Account {id:"b",email:"team@example.org"})
+    filter_mail(mut s)
+    open_thread(mut s,0)
+    let other=s.mail.clone()
+    other.owner="b"
+    add_inbox(mut s.combined,s.accounts[1],other,false,[])
+    add_inbox(mut s.combined,s.accounts[0],s.mail,false,[])
+    let menu=combined_menu(mut s.combined,"")
+    menu.index=2
+    s.combined.pane=.Some(move menu)
+    move s
+}
+
+fn combined_arrival(s:State)->PollResult {
+    let next=Combined {}
+    let other=s.mail.clone()
+    other.owner="b"
+    other.items.push(Message {id:"new",thread:"new",time:100, ..other.items[0].clone()})
+    add_inbox(mut next,s.accounts[0],s.mail,false,[])
+    add_inbox(mut next,s.accounts[1],other,false,[])
+    next.rows.sort_by {a,b=>b.time.cmp(a.time)}
+    let menu=combined_menu(mut next,"")
+    next.pane=.Some(move menu)
+    let result=poll_fixture(s)
+    result.combined=.Some(move next)
+    move result
+}
+
+test "combined arrivals anchor the reader to its owner across duplicate thread IDs" {
+    let s=combined_poll_fixture()
+    assert inbox_wait(s,1000,1007,0)==7
+    assert inbox_wait(s,1000,999,0)==16
+    let reply=combined_arrival(s)
+    assert apply_poll(mut s,.Reading,move reply,32)
+    assert pane_count(s)==5 && pane_cursor(s)==1 && s.selected==.Some(0)
+    assert s.combined.rows[s.combined.matches[pane_cursor(s)]].owner=="a"
+    assert s.visible.threads[0].id=="thread1"
+}
+
+test "combined refresh ignores late results after draft edits or scope changes" {
+    let s=combined_poll_fixture()
+    let pending=combined_arrival(s)
+    s.writing=true
+    s.draft.body="Do not replace"
+    assert !periodic_list(s) && !apply_poll(mut s,.Reading,move pending,30)
+    assert s.draft.body=="Do not replace" && pane_count(s)==4
+    s.writing=false
+    assert !apply_poll(mut s,.Discard,combined_arrival(s),30)
+    let stale=combined_arrival(s)
+    s.accounts.clear()
+    assert !apply_poll(mut s,.Reading,move stale,30)
+    let dismissed=combined_arrival(combined_poll_fixture())
+    s.combined=Combined {}
+    s.selected=.None
+    assert !apply_poll(mut s,.Reading,move dismissed,30)
+}
+
+test "a confirmed delivery does not disable combined refresh and active delivery defers it" {
+    let s=combined_poll_fixture()
+    s.sending.status="confirmed"
+    assert combined_ready(s)
+    s.sending.status="accepted"
+    assert !combined_ready(s)
+    s.sending.status="uncertain"
+    assert !combined_ready(s)
+}
+
+test "a removed result cannot open a different mailbox with the same thread ID" {
+    let s=combined_poll_fixture()
+    let pending=combined_arrival(s)
+    let .Some(next)=move pending.combined else {assert false;return}
+    next.matches.retain {i=>next.rows[i].owner=="b"}
+    pending.combined=.Some(move next)
+    assert apply_poll(mut s,.Manual,move pending,30)
+    assert s.selected.is_none() && pane_count(s)==3
+}
+
+test "combined refresh uses completion-time focus and rejects a changed query" {
+    let s=combined_poll_fixture()
+    s.selected=.None
+    let pending=combined_arrival(s)
+    let menu=Menu {kind:.Combined,index:0}
+    s.combined.pane=.Some(menu.clone())
+    assert apply_poll(mut s,.Reading,move pending,32)
+    assert s.combined.rows[s.combined.matches[pane_cursor(s)]].owner=="b"
+    let next=combined_arrival(s)
+    menu.query="account:studio"
+    s.combined.pane=.Some(move menu)
+    assert !apply_poll(mut s,.Reading,move next,33)
+}
+
+test "an unread filter keeps its open conversation after the read is confirmed" {
+    let s=combined_poll_fixture()
+    let pending=combined_arrival(s)
+    let .Some(next)=move pending.combined else {assert false;return}
+    s.combined.pane=.Some(Menu {kind:.Combined,query:"is:unread",index:2})
+    next.pane=.Some(Menu {kind:.Combined,query:"is:unread"})
+    next.matches.retain {i=>next.rows[i].owner=="b"}
+    pending.combined=.Some(move next)
+    assert apply_poll(mut s,.Reading,move pending,32) && s.selected.is_some()
+    let row=s.combined.rows[s.combined.matches[pane_cursor(s)]]
+    assert row.owner=="a" && row.thread=="thread1"
+}
