@@ -4,7 +4,7 @@
 
 Blood Mail connects to an [Inbox Zero](https://getinboxzero.com) backend ([source](https://github.com/elie222/inbox-zero)) to give you a fast, keyboard-first desktop mail client with no embedded browser, Electron, or JavaScript runtime. The entire executable — UI, keyboard commands, HTTP, synchronization, encrypted local storage, and compose — is written in Blood using AppKit, CoreText, and Metal.
 
-> **Alpha for Apple Silicon Macs.** Start with the offline demo. Google and Microsoft have been tested with local emulators. Hosted Inbox Zero sign-in requires compatible server support and has not yet been verified with a real account. Use a disposable mailbox for connected testing.
+> **Alpha for Apple Silicon Macs.** Start with the offline demo. Google and Microsoft have been tested with local emulators. Hosted [Inbox Zero](https://getinboxzero.com) uses `inboxzero://` for its Electron app and does not enable Blood Mail’s loopback callback; see [Self-hosted HTTPS sign-in](#self-hosted-https-sign-in) below if you want to wire it up against a self-hosted Inbox Zero deployment.
 
 ![Blood Mail split reader with sample mail](reader.png)
 
@@ -101,6 +101,8 @@ python3 -B measure/focus_frames.py .build/interactive-seed /path/to/alpha9/Blood
 ```
 
 ## Self-hosted HTTPS sign-in
+
+Upstream/hosted [Inbox Zero](https://github.com/elie222/inbox-zero) only enables the `inboxzero://` desktop callback used by Electron and does not include Blood Mail-specific auth changes. To connect Blood Mail to your own self-hosted Inbox Zero instance, add a `client=blood-mail` loopback return mode (`http://127.0.0.1:<PORT>/auth-callback`) to `/api/mobile-auth/browser-start` (plus the `HEAD` capability check returning `204` and `X-Blood-Mail-Callback`), set `BLOOD_MAIL_AUTH_PORT`, and point Blood Mail at your server origin and port.
 
 From the extracted Blood Mail folder, check a server before signing in. Replace the example origin and port with the deployment’s settings. This requires the connected app from alpha 6 or later.
 
