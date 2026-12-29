@@ -15,6 +15,10 @@ fn profile_folder()->str needs {std.sys.Env} {
     if !guided_launch(std.sys.Env.var("BLOOD_MAIL_MODE") ?? "",std.os.args()) {return ""}
     let home=std.sys.Env.var("HOME") ?? return ""
     if !home.starts_with("/") || home=="/" {return ""}
+    if std.os.target() is .Linux {
+        let data=std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        return std.path.join(if data.starts_with("/") {data.clone()} else {std.path.join(home,".local/share")},"blood-mail")
+    }
     std.path.join(home,"Library/Application Support/Blood Mail")
 }
 

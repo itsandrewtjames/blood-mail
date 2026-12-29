@@ -1,4 +1,30 @@
-# Blood Mail (alpha)
+# Blood Mail for Omarchy
+
+This fork adds an experimental Wayland build of [Blood Mail](https://github.com/elie222/blood-mail). The Linux client uses the BloodCal EGL renderer, GTK file dialogs, Secret Service and desktop notifications. The original macOS instructions follow below.
+
+## Linux build
+
+Use Blood 0.0.23, a C23 compiler with `#embed`, Python 3, pkgconf, GTK 3, libsecret, D-Bus, Wayland, libxkbcommon, libxcb, Mesa EGL/GLES, FreeType, HarfBuzz, fontconfig and ttf-jetbrains-mono-nerd. Run these commands from the repository root with the Blood compiler and its runtime on your path.
+
+```sh
+./build-linux
+mkdir -p ~/.local/lib/blood-mail ~/.local/bin ~/.local/share/applications
+cp -a dist/linux/. ~/.local/lib/blood-mail/
+ln -s ../lib/blood-mail/launcher.py ~/.local/bin/bloodmail
+install -m644 linux/blood-mail.desktop ~/.local/share/applications/
+update-desktop-database ~/.local/share/applications
+```
+
+The desktop file expects `~/.local/bin` on the desktop session PATH. It reuses the bloodmail icon if installed. Run `bloodmail` to check the inbox before choosing `xdg-mime default blood-mail.desktop x-scheme-handler/mailto`. Use `bloodmail --compose` for a blank message. Only one pending link can wait for the current draft to close.
+
+## Account options
+
+- **Direct Gmail** requires a separately installed, authenticated BloodMail Gmail helper with the accounts, resource, search-page and draft commands. Copy the existing `~/.local/lib/bloodmail/gmail/bloodmail-gmail` executable and its license into the new library directory, keeping the helper's original account data in place. The launcher uses its first account. A private session cookie authenticates the app to a temporary loopback service that translates requests to the helper. Mail goes through Google's API. No Inbox Zero deployment is needed.
+- **Inbox Zero** opens guided setup if the helper or account is absent. To select this explicitly, quit first and run `bloodmail --inbox-zero`. See the self-hosted sign-in requirements below.
+
+Direct Gmail loads recent mail and supports search, common mailbox actions and basic text composition. It currently lacks complete folder history, attachment handling, forwarding, multi-account switching, contact suggestions, advanced drafts, scheduled delivery, snoozing, open tracking, shared comments and translation. Some upstream controls are still visible. Keep the client open through the undo interval and delivery confirmation. Pending operations are session-only. If delivery is uncertain, check Sent before retrying. Draft revision checks happen before the provider write and are not atomic.
+
+## Upstream macOS alpha
 
 **Open-source native macOS email client for [Inbox Zero](https://github.com/elie222/inbox-zero), written entirely in [Blood](https://blood-lang.org/).**
 

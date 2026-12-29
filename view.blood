@@ -9,7 +9,61 @@ fn surface(mut v: ui.View<Msg>, rgb: u32, radius: f32) -> ui.StyleId {
 fn font(mut v: ui.View<Msg>, rgb: u32, size: f32, bold: bool) -> ui.StyleId {
     v.style(ui.Style { color:.Some(color(rgb)),font:ui.Font.sized(size,if bold { ui.FACE_SEMIBOLD } else { 0u8 }) })
 }
+fn linux_symbol(name:str) -> str {
+    if name=="tray" { return "" }
+    if name=="star" { return "" }
+    if name=="star.fill" { return "" }
+    if name=="paperplane" { return "" }
+    if name=="doc" { return "" }
+    if name=="archivebox" { return "" }
+    if name=="envelope" { return "" }
+    if name=="exclamationmark.octagon" { return "" }
+    if name=="exclamationmark.triangle" { return "" }
+    if name=="trash" { return "" }
+    if name=="clock" { return "" }
+    if name=="drop.fill" { return "" }
+    if name=="tray.2" { return "" }
+    if name=="sidebar.left" { return "" }
+    if name=="square.and.pencil" { return "" }
+    if name=="arrow.clockwise" { return "" }
+    if name=="chevron.right" { return "" }
+    if name=="chevron.left" { return "" }
+    if name=="chevron.down" { return "" }
+    if name=="square" { return "" }
+    if name=="checkmark.square.fill" { return "" }
+    if name=="plus" { return "" }
+    if name=="minus" { return "" }
+    if name=="sun.max" { return "" }
+    if name=="moon" { return "" }
+    if name=="keyboard" { return "" }
+    if name=="person.crop.circle" { return "" }
+    if name=="person.crop.circle.fill" { return "" }
+    if name=="folder" { return "" }
+    if name=="list.bullet" { return "" }
+    if name=="rectangle.split.2x1" { return "" }
+    if name=="slider.horizontal.3" { return "" }
+    if name=="arrow.left" { return "" }
+    if name=="paperclip" { return "" }
+    if name=="info.circle" { return "" }
+    if name=="arrowshape.turn.up.left" { return "" }
+    if name=="tag" { return "" }
+    if name=="bolt" { return "" }
+    if name=="arrow.up.right" { return "" }
+    if name=="arrow.down.to.line" { return "" }
+    if name=="arrow.uturn.left" { return "" }
+    if name=="doc.on.doc" { return "" }
+    if name=="icloud.slash" { return "" }
+    if name=="arrow.up.left.and.arrow.down.right" { return "" }
+    if name=="chevron.up.chevron.down" { return "" }
+    if name=="chevron.down.chevron.up" { return "" }
+    "•"
+}
 fn symbol(mut v: ui.View<Msg>, key: str, name: str, rgb: u32) {
+    if std.os.target() is .Linux {
+        let style=v.style(ui.Style {color:.Some(color(rgb)),font:ui.Font.sized(14.0,18u8)})
+        v.text_box(key,linux_symbol(name),.Fixed(16.0),.Fixed(16.0),style)
+        return
+    }
     let style=font(mut v,rgb,14.0,false)
     v.icon_styled(key,name,ui.Size {w:16.0,h:16.0},ui.IconSpec {pt_size:14.0},style)
 }
@@ -488,7 +542,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                 v.on_click(.ChooseAccount)
                 symbol(mut v,"user","person.crop.circle",colors.text)
                 v.col("address",ui.Box {gap:3.0}) {mut v =>
-                    v.text("title","Inbox Zero",normal)
+                    v.text("title",if s.server.account=="gmail" && local_url(s.server.url) {"Gmail"}else{"Inbox Zero"},normal)
                     v.text("email",short(s.accounts[0].email,23),muted)
                 }
             }

@@ -40,10 +40,14 @@ test "guided setup binds a saved session to one origin and keeps secrets out of 
     }
 }
 
-test "a Finder launch uses application support and never overrides a configured run" {
+test "a desktop launch uses platform storage and never overrides a configured run" {
     provide {std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME","/Users/test")])?)} {
         assert guided_launch("",[])
-        assert profile_folder()=="/Users/test/Library/Application Support/Blood Mail"
+        if std.os.target() is .Linux {
+            assert profile_folder()=="/Users/test/.local/share/blood-mail"
+        } else {
+            assert profile_folder()=="/Users/test/Library/Application Support/Blood Mail"
+        }
         assert !guided_launch("verify",[])
         assert !guided_launch("",["--https","--keychain"])
         assert !guided_launch("",["--headless-render","out.png"])

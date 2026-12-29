@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p "$HOME/.cache/codex/tmp"
+workdir=$(mktemp -d "$HOME/.cache/codex/tmp/task.XXXXXXXX")
+[[ -d $workdir && $workdir == "$HOME/.cache/codex/tmp/task."???????? ]] || exit 1
+export TMPDIR="$workdir"
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$workdir"' EXIT
+out="$PWD/dist/linux"
+mkdir "$workdir/src"
+cp *.blood package.lock "$workdir/src/"
+(cd "$workdir/src" && blood pkg fetch)
+linux/stage "$workdir/stage"
+(
+    cd "$workdir/stage"
+    blood check
+    blood test -k bloodmail
+    blood build bloodmail.main -o "$workdir/blood-mail"
+)
+python3 -B -m unittest discover -s linux
+mkdir -p "$out"
+install -m755 "$workdir/blood-mail" linux/launcher.py "$out/"
+install -m644 linux/gmail.py LICENSE "$out/"
+install -m644 linux/graphics/LICENSE "$out/LICENSE-graphics"

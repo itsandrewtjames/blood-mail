@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Blood Mail
+Comment=Read and manage mail
+Exec=bloodmail %u
+Icon=bloodmail
+Terminal=false
+Categories=Office;Email;
+MimeType=x-scheme-handler/mailto;
+Keywords=Mail;Email;Inbox;
+Actions=Compose;
+
+[Desktop Action Compose]
+Name=Compose message
+Exec=bloodmail --compose

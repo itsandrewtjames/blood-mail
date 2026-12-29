@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+stage=${1:?staging directory required}
+mkdir "$stage"
+mkdir -p "$stage/app"
+cp *.blood "$stage/app/"
+unlink "$stage/app/package.blood"
+while read -r hash path; do
+    [[ $hash =~ ^[0-9a-f]{64}$ && $path =~ ^pkg/[a-z_]+(/[a-z_]+)?$ ]] || exit 1
+    mkdir -p "$stage/$path"
+    cp -R "${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs/$hash/." "$stage/$path/"
+    chmod -R u+w "$stage/$path"
+done < <(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ { print hash,$2 }' package.lock)
+cp linux/graphics/* "$stage/pkg/ui/linux/"
+cp linux/desktop.c "$stage/pkg/ui/desktop/desktop_linux.c"
+sed -i '/^@target(os: "macos")/d; /if !(std.os.target() is .MacOs) { fail .Unsupported }/d' "$stage/pkg/ui/desktop/cred_darwin.blood"
+find "$stage/pkg" \( -path '*/refusals/*.blood' -o -name package.blood -o -name '*_tests.blood' \) -delete
+cat > "$stage/package.blood" <<'PKG'
+Package {
+    name: "bloodmail"
+    entry: "bloodmail.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+        linux: Link {
+            c_sources: ["pkg/ui/linux/wayland_stubs.c", "pkg/ui/linux/shell_linux.c", "pkg/ui/linux/native.c", "pkg/ui/linux/text_linux.c", "pkg/ui/linux/a11y_linux.c", "pkg/ui/linux/protocols_linux.c", "pkg/ui/desktop/desktop_linux.c"]
+            include_dirs: ["pkg/ui", "pkg/ui/linux", "pkg/ui/linux/third_party", "pkg/ui/mac"]
+            c_flags: ["-std=c23", "-DUI_LINUX_HAS_WGPU=1", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+            libs: ["m", "wayland-client", "xkbcommon", "xcb", "xcb-randr", "EGL", "GLESv2", "wayland-egl", "harfbuzz", "fontconfig", "freetype", "dbus-1", "gtk-3", "gio-2.0", "gobject-2.0", "glib-2.0", "secret-1"]
+        }
+    } }
+}
+PKG
+flags=$(pkg-config --cflags-only-I gtk+-3.0 libsecret-1 | awk '{for(i=1;i<=NF;i++)printf "\"%s\", ", $i}')
+sed -i "s|c_flags: \[|&$flags|" "$stage/package.blood"
+# Linux maps Ctrl to the UI toolkit's Command modifier.
+sed -i -e 's/⌘/Ctrl/g;s/⇧/Shift/g;s/this Mac/this computer/g;s/Allow Keychain access/Unlock your keyring/g' "$stage/app/"*.blood
+italic=$(fc-match -f '%{file}' 'sans:style=Italic')
+bold=$(fc-match -f '%{file}' 'sans:style=Bold Italic')
+sed -i "s|/System/Library/Fonts/Supplemental/Arial Italic.ttf|$italic|;s|/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf|$bold|" "$stage/app/main.blood"

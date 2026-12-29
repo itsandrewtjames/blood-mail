@@ -1129,6 +1129,8 @@ fn load_session(move server:Server,start:SessionStart)->State needs {std.sys.Env
 enum DesktopLaunch { Configured, Guided, Sample }
 
 fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process,std.tasks.Tasks,ui.desktop.CredentialHost,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Net,ui.desktop.Host,http.Client,ui.WindowHost} {
+    let link_path=std.sys.Env.var("BLOOD_MAIL_COMPOSE") ?? ""
+    let next_link=0u64
     let entered=std.perf.now_ns()
     let offline=std.sys.Env.var("BLOOD_MAIL_OFFLINE") ?? ""
     let proof = std.sys.Env.var("BLOOD_MAIL_SCENE") ?? ""
@@ -1160,6 +1162,7 @@ fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process
     let initial_width=if std.os.args().contains("--compact-window") {960.0}else{1240.0}
     let window = ui.Window.open(initial_width,780.0,"Blood Mail",if s.pane.light {.Light}else{.Dark},ui.SurfaceMode.Standard {})
     if !window.is_open() { return 2u8 }
+    if std.os.target() is .Linux { let _=window.font(18u8,"/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",0u8) }
     let scene = ui.Scene.new<Msg>(initial_width,780.0)
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind:0u32, mods:0u32, a:0,b:0,t_ns:0u64 })
     let text = ui.OutlineText { advance: 8.5 }
@@ -1243,6 +1246,7 @@ fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process
                     let child=ui.Window.open(780.0,700.0,"Blood Mail · Compose",if s.pane.light {.Light}else{.Dark},
                         ui.SurfaceMode.Standard {min_w_pt:660.0,min_h_pt:520.0})
                     if child.is_open() {
+                        if std.os.target() is .Linux { let _=child.font(18u8,"/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",0u8) }
                         parked.push(MailWindow {host:move child,scene:ui.Scene.new<Msg>(780.0,700.0)})
                     }else {
                         s.detached=false
@@ -1502,6 +1506,10 @@ fn run_desktop(launch_kind:DesktopLaunch=.Configured)->u8 needs {std.sys.Process
                 scene.invalidate()
             }
             let tick=action_time()
+            if !link_path.is_empty() && tick>=next_link {
+                next_link=tick+400
+                if take_link(mut s,link_path) {scene.invalidate()}
+            }
             if expire_shared(mut s,tick) {scene.invalidate()}
             if local_day(s.zone,tick)!=s.layout.today {
                 s.now=tick
