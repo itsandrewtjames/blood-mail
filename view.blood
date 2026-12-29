@@ -542,7 +542,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
                 v.on_click(.ChooseAccount)
                 symbol(mut v,"user","person.crop.circle",colors.text)
                 v.col("address",ui.Box {gap:3.0}) {mut v =>
-                    v.text("title",if s.server.account=="gmail" && local_url(s.server.url) {"Gmail"}else{"Inbox Zero"},normal)
+                    v.text("title",if direct_gmail(s.server) {"Gmail"}else{"Inbox Zero"},normal)
                     v.text("email",short(s.accounts[0].email,23),muted)
                 }
             }

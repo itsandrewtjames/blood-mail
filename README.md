@@ -4,7 +4,7 @@ This fork adds an experimental Wayland build of [Blood Mail](https://github.com/
 
 ## Linux build
 
-Use Blood 0.0.23, a C23 compiler with `#embed`, Python 3, pkgconf, GTK 3, libsecret, D-Bus, Wayland, libxkbcommon, libxcb, Mesa EGL/GLES, FreeType, HarfBuzz, fontconfig and ttf-jetbrains-mono-nerd. Run these commands from the repository root with the Blood compiler and its runtime on your path.
+Use Blood 0.0.23, a C23 compiler with `#embed`, Python 3.12+, curl, secret-tool, pkgconf, GTK 3, libsecret, D-Bus, Wayland, libxkbcommon, libxcb, Mesa EGL/GLES, FreeType, HarfBuzz, fontconfig and ttf-jetbrains-mono-nerd. Run these commands from the repository root with the Blood compiler and its runtime on your path.
 
 ```sh
 ./build-linux
@@ -17,12 +17,26 @@ update-desktop-database ~/.local/share/applications
 
 The desktop file expects `~/.local/bin` on the desktop session PATH. It reuses the bloodmail icon if installed. Run `bloodmail` to check the inbox before choosing `xdg-mime default blood-mail.desktop x-scheme-handler/mailto`. Use `bloodmail --compose` for a blank message. Only one pending link can wait for the current draft to close.
 
-## Account options
+## Direct Gmail on Linux
 
-- **Direct Gmail** requires a separately installed, authenticated BloodMail Gmail helper with the accounts, resource, search-page and draft commands. Copy the existing `~/.local/lib/bloodmail/gmail/bloodmail-gmail` executable and its license into the new library directory, keeping the helper's original account data in place. The launcher uses its first account. A private session cookie authenticates the app to a temporary loopback service that translates requests to the helper. Mail goes through Google's API. No Inbox Zero deployment is needed.
-- **Inbox Zero** opens guided setup if the helper or account is absent. To select this explicitly, quit first and run `bloodmail --inbox-zero`. See the self-hosted sign-in requirements below.
+The Linux launcher uses the Gmail provider built from `linux/provider`. It needs neither Inbox Zero nor another BloodMail installation. It reuses existing Gmail authorization in Secret Service and the bloodmail-gmail data directory. The provider and text codecs are adapted from the MIT-licensed BloodMail checkout at revision `2776e4266a94939d0d5e6c43312fcadb642c518d`. See [the provider license](linux/provider/LICENSE).
 
-Direct Gmail loads recent mail and supports search, common mailbox actions and basic text composition. It currently lacks complete folder history, attachment handling, forwarding, multi-account switching, contact suggestions, advanced drafts, scheduled delivery, snoozing, open tracking, shared comments and translation. Some upstream controls are still visible. Keep the client open through the undo interval and delivery confirmation. Pending operations are session-only. If delivery is uncertain, check Sent before retrying. Draft revision checks happen before the provider write and are not atomic.
+For a new setup, supply your own Google OAuth desktop client file outside this checkout. Run login again to add another account, then restart the app.
+
+```sh
+~/.local/lib/blood-mail/bloodmail-gmail setup /path/to/client.json
+~/.local/lib/blood-mail/bloodmail-gmail login
+```
+
+A temporary loopback service translates the native UI's existing HTTP protocol to the bundled provider. It binds to 127.0.0.1, uses a random per-session cookie and exits with the app. The provider contacts Google directly. Each signed-in account has separate drafts, search results and operations. Switch with Ctrl+1 through Ctrl+9. Ctrl+0 opens the combined inbox.
+
+- The inbox loads a recent subset of mail. Use search for older messages. Mailbox actions, text composition, replies, simple drafts, verified senders and Gmail signatures are supported.
+- Snoozes hide threads locally and expire on refresh. Gmail labels stay unchanged. Snippets and snooze times persist in a private, unencrypted SQLite file under the XDG data directory at `blood-mail/local.sqlite`.
+- Ordinary attachments can be downloaded, attached, removed and forwarded. The composer supports up to ten files totaling 15 MiB. Use simple filenames with ASCII letters, numbers, underscores, spaces, dots and hyphens. Inline images and complex MIME drafts are limited. Temporary files live in the private session directory.
+- Keep Blood Mail open through the undo period until Gmail confirms delivery. If the result is uncertain, check Sent before retrying. Pending operations are session-only. Draft revision checks happen before the provider write and are not atomic.
+- Scheduled delivery, open tracking, shared comments, automatic translation and Inbox Zero automation are unavailable. Some upstream controls are still visible.
+
+The remaining sections describe the original macOS client and its separate backend requirements.
 
 ## Upstream macOS alpha
 

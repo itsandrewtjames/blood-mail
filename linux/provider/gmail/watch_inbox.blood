@@ -1,0 +1,27 @@
+namespace gmail
+
+fn inbox_watch_limit() -> u64 needs {std.sys.Env} {
+    let value=std.sys.Env.var("BLOODMAIL_WATCH_LIMIT") ?? ""
+    let n=try {std.num.parse_u64(value)?} catch {_=>return 50}
+    if n<10 || n>100 {50} else {n}
+}
+
+fn watch_inbox(store:Store) -> Option<Inbox> needs {std.sys.Process,std.sys.Env} {
+    let limit=inbox_watch_limit()
+    let url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${limit}&labelIds=INBOX&labelIds=UNREAD"
+    let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+    let page=try {std.json.decode<MessagePage>(raw)?} catch {_=>return .None}
+    if page.messages.len()>limit {return .None}
+    let seen=Set.new<str>()
+    let messages=Vec.new<View>()
+    for item in page.messages {
+        if !safe_id(item.id) || !seen.insert(item.id.clone()) {return .None}
+        let url="https://gmail.googleapis.com/gmail/v1/users/me/messages/${item.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date"
+        let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+        let value=try {std.json.decode<Message>(raw)?} catch {_=>return .None}
+        if value.id!=item.id {return .None}
+        let message=view(value)
+        if message.folder=="Inbox" && message.unread && message.labelIds.contains("INBOX") {messages.push(message)}
+    }
+    .Some(Inbox {messages})
+}

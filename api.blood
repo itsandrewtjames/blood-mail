@@ -203,3 +203,7 @@ fn hydrate(mut server: Server, mut mail: Mailbox, thread: Thread) needs { http.C
         i = end
     }
 }
+
+fn direct_gmail(server:Server)->bool {
+    std.os.target() is .Linux && server.account.starts_with("gmail-") && local_url(server.url)
+}

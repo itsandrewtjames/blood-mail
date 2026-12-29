@@ -40,6 +40,7 @@ fn accept_files(mut server:Server,mut draft:Draft,data:str,removed:str,added:boo
         }
         draft.forward=.None
     }
+    if direct_gmail(server) {draft.revision=result.messageId.clone()}
     draft.messageId=move result.messageId
     draft.attachments=move result.attachments
     draft.files_unconfirmed=false

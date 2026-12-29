@@ -426,7 +426,7 @@ fn change_schedule(mut server: Server, id: str, change:ScheduleChange) -> bool n
 }
 
 fn transfer_file(mut server:Server,mut d:Draft,id:str,name:str,mime:str,move data:Vec<u8>,slot:str,inline_image:bool=false) -> bool needs {http.Client,std.sys.Env,std.sys.Fs} {
-    if data.len()>=DIRECT_UPLOAD {return large_file(mut server,mut d,id,name,mime,data,slot)}
+    if data.len()>=DIRECT_UPLOAD && !(direct_gmail(server)) {return large_file(mut server,mut d,id,name,mime,data,slot)}
     let disposition=if inline_image {"inline&contentId=$id%40bloodmail.local"}else{"attachment"}
     let path = "/api/user/drafts/${url_part(d.id)}/attachments?id=$id&filename=${url_part(name)}&mimeType=${url_part(mime)}&size=${data.len()}&disposition=$disposition"
     let req = http.ClientRequest.post("${server.url}$path").with_bytes_body(move data)

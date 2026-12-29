@@ -2,10 +2,12 @@
 """One native Blood Mail process per desktop session."""
 
 import fcntl
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -65,14 +67,44 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 <= n <= 16000000:
                 raise ValueError()
             body = self.rfile.read(n)
-            data = json.loads(body) if n else {}
-            result = self.server.gmail.handle(self.command, self.path, data)
-            payload = json.dumps(result, ensure_ascii=False).encode()
+            data = (
+                body
+                if self.headers.get_content_type() == "application/octet-stream"
+                else (json.loads(body) if n else {})
+            )
+            if (
+                self.command == "GET"
+                and urlsplit(self.path).path == "/api/user/email-accounts"
+            ):
+                result = {
+                    "emailAccounts": [
+                        {
+                            "id": k,
+                            "email": g.address,
+                            "isPrimary": i == 0,
+                            "account": {"provider": "google"},
+                        }
+                        for i, (k, g) in enumerate(self.server.accounts.items())
+                    ]
+                }
+            else:
+                account = self.headers.get("X-Email-Account-ID")
+                result = self.server.accounts[account].handle(
+                    self.command, self.path, data
+                )
+            binary = isinstance(result, bytes)
+            payload = (
+                result if binary else json.dumps(result, ensure_ascii=False).encode()
+            )
+        except sqlite3.IntegrityError:
+            self.send_error(409)
+            return
         except (
             ValueError,
             KeyError,
             TypeError,
             IndexError,
+            sqlite3.Error,
             subprocess.SubprocessError,
             OSError,
         ) as e:
@@ -86,7 +118,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(422)
             return
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header(
+            "Content-Type", "application/octet-stream" if binary else "application/json"
+        )
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -94,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_PUT = do_POST = do_DELETE = do_PATCH = dispatch
 
 
-def run_gmail(binary, provider, address, env, runtime):
+def run_gmail(binary, provider, addresses, env, runtime):
     with (
         tempfile.TemporaryDirectory(dir=runtime) as tmp,
         HTTPServer(("127.0.0.1", 0), Handler) as server,
@@ -102,7 +136,16 @@ def run_gmail(binary, provider, address, env, runtime):
         token = secrets.token_hex(32)
         name = "better-auth.session_token"
         server.cookie = name + "=" + token
-        server.gmail = Gmail(provider, address)
+        state = (
+            Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+            / "blood-mail"
+        )
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        server.accounts = {}
+        for address in addresses:
+            gmail = Gmail(provider, address, state / "local.sqlite", tmp)
+            gmail.account = "gmail-" + hashlib.sha256(address.encode()).hexdigest()[:24]
+            server.accounts[gmail.account] = gmail
         auth = Path(tmp) / "session"
         auth.write_text(
             json.dumps(
@@ -122,6 +165,8 @@ def run_gmail(binary, provider, address, env, runtime):
         finally:
             server.shutdown()
             worker.join()
+            for gmail in server.accounts.values():
+                gmail.store.db.close()
 
 
 def main(args):
@@ -135,7 +180,7 @@ def main(args):
     ):
         raise PermissionError("Unsafe runtime directory")
     link = runtime / "compose.json"
-    if args and args != ["--inbox-zero"]:
+    if args:
         if len(args) != 1:
             raise ValueError("Open one link at a time")
         fields = parse_link(args[0])
@@ -168,13 +213,18 @@ def main(args):
     env["BLOOD_MAIL_COMPOSE"] = str(link)
     provider = ROOT / "bloodmail-gmail"
     binary = ROOT / "blood-mail"
-    if provider.is_file() and args != ["--inbox-zero"]:
-        accounts = json.loads(subprocess.check_output([provider, "accounts"]))[
-            "accounts"
-        ]
-        if accounts:
-            return run_gmail(binary, provider, accounts[0], env, runtime)
-    return subprocess.call([binary], env=env)
+    accounts = json.loads(subprocess.check_output([provider, "accounts"]))["accounts"]
+    if not accounts:
+        subprocess.run(
+            [
+                "notify-send",
+                "Blood Mail",
+                "Connect Gmail with bloodmail-gmail setup and login first.",
+            ],
+            check=False,
+        )
+        return 1
+    return run_gmail(binary, provider, accounts, env, runtime)
 
 
 if __name__ == "__main__":

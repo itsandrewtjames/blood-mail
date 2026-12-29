@@ -70,6 +70,11 @@ fn filter_mail(mut s: State) {
     }
     if s.folder==SNOOZED && s.label.is_none() {snoozed_rows(mut s.visible,s.mail.reminders)}
     if inbox {
+        if direct_gmail(s.server) {
+            let hidden=Set.new<str>()
+            for reminder in s.mail.reminders {if reminder_ms(reminder)>s.now {hidden.insert(reminder.threadId.clone())}}
+            s.visible.threads.retain {t=> !hidden.contains(t.id)}
+        }
         s.counts.clear()
         for i in 0..s.splits.len() { s.counts.push(split_count(s.visible,s.mail,s.splits,i,s.now)) }
         if s.split < s.splits.len() { apply_split(mut s.visible,s.mail,s.splits,s.split,s.checked,s.now) }

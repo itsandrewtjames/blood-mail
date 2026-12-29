@@ -1,11 +1,17 @@
-"""Translate the desktop client's mail protocol to the existing Gmail provider."""
+"""Translate the desktop client's mail protocol to the bundled Gmail provider."""
 
 import json
+import re
+import secrets
 import subprocess
+import tempfile
 import time
 from email.utils import getaddresses
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from local_store import LocalStore
 
 
 class Plain(HTMLParser):
@@ -31,11 +37,11 @@ def addresses(field):
     return [a for _, a in getaddresses([field]) if a]
 
 
-def key(mid):
-    return {"accountId": "gmail", "messageId": mid}
+def key(mid, account):
+    return {"accountId": account, "messageId": mid}
 
 
-def page(rows):
+def page(rows, account):
     changes, bodies = [], []
     for row in rows:
         labels = row["labelIds"]
@@ -63,13 +69,27 @@ def page(rows):
         changes.append(
             {
                 "kind": "message_patch",
-                "key": key(row["id"]),
+                "key": key(row["id"], account),
                 "fields": fields,
                 "reference": {"conversationId": row["thread"] or row["id"]},
             }
         )
         bodies.append(
-            {"key": key(row["id"]), "text": row["body"], "html": row.get("html", "")}
+            {
+                "key": key(row["id"], account),
+                "attachments": [
+                    {
+                        "attachmentId": f["id"],
+                        "filename": f["filename"],
+                        "mimeType": f["mimeType"],
+                        "size": max(0, f["size"]),
+                        "contentId": f.get("contentId") or None,
+                    }
+                    for f in row.get("attachments", [])
+                ],
+                "text": row["body"],
+                "html": row.get("html", ""),
+            }
         )
     return {
         "changes": changes,
@@ -81,9 +101,13 @@ def page(rows):
 
 
 class Gmail:
-    def __init__(self, provider, address):
+    def __init__(self, provider, address, db=":memory:", runtime=None):
+        self.store = LocalStore(db, address)
+        self.runtime = runtime
+        self.files = {}
         self.command = [str(provider), "--account", address]
         self.address = address
+        self.account = "gmail-local"
         self.rows = {}
         self.saved = {}
         self.operations = {}
@@ -124,7 +148,7 @@ class Gmail:
                 messages[item["id"]] = item
         self.rows = messages
         rows = list(messages.values())
-        self.snapshot = page(rows)
+        self.snapshot = page(rows, self.account)
         self.history = history
         return self.snapshot
 
@@ -146,23 +170,105 @@ class Gmail:
             "list", query=" ".join(parts), pageSize=50, pageToken=req.get("page") or ""
         )
         return {
-            "matches": [key(m["id"]) for m in result.get("messages", [])],
+            "matches": [key(m["id"], self.account) for m in result.get("messages", [])],
             "nextPage": result.get("nextPageToken"),
             "semantics": "candidates_require_local_filter",
         }
 
-    def check_revision(self, did, revision):
-        # The helper only accepts draftRevision alongside attachment snapshots.
-        # For text drafts check the Gmail message ID before replacing or sending.
-        if not revision or self.call("draft-get", did)["id"] != revision:
-            raise ValueError("Draft changed in Gmail")
+    def download(self, mid, aid):
+        with tempfile.TemporaryDirectory(dir=self.runtime) as folder:
+            path = Path(folder) / "part"
+            subprocess.run(
+                [*self.command, "download", mid, aid, str(path)], timeout=60, check=True
+            )
+            return path.read_bytes()
+
+    def stage_file(self, files, added, name, mime, data):
+        # Keep filenames compatible with the provider's safe draft replacement checks.
+        if (
+            not added
+            or added in files
+            or len(files) >= 10
+            or sum(v["size"] for v in files.values()) + len(data) > 15 * 1024 * 1024
+            or not re.fullmatch(r"[a-zA-Z0-9_ .-]+", name)
+            or len(name) > 120
+            or name.strip(" .-") != name
+        ):
+            raise ValueError("Unsupported attachment size or filename")
+        path = Path(tempfile.mkdtemp(dir=self.runtime)) / name
+        path.write_bytes(data)
+        files[added] = {
+            "id": added,
+            "filename": name,
+            "mimeType": mime,
+            "size": len(data),
+            "disposition": "attachment",
+            "path": str(path),
+        }
+
+    def copy_files(self, row):
+        files = {}
+        for part in row["attachments"]:
+            if part.get("contentId") or part["size"] > 15 * 1024 * 1024:
+                raise ValueError("Unsupported inline or large attachment")
+            data = self.download(row["id"], part["id"])
+            if len(data) != part["size"]:
+                raise ValueError("Incomplete attachment")
+            self.stage_file(
+                files, secrets.token_hex(16), part["filename"], part["mimeType"], data
+            )
+        if not files:
+            raise ValueError("No attachments found")
+        return files
+
+    def attachments(self, verb, did, remove, query, data):
+        form = self.saved[did]
+        files = self.files.get(did, {}).copy()
+        added = None
+        if verb == "POST":
+            name = query["filename"][0]
+            added = query["id"][0]
+            if (
+                not isinstance(data, bytes)
+                or len(data) != int(query["size"][0])
+                or query["disposition"] != ["attachment"]
+            ):
+                raise ValueError("Unsupported attachment")
+            self.stage_file(files, added, name, query["mimeType"][0], data)
+        elif verb == "DELETE":
+            del files[remove]
+        elif verb != "GET":
+            raise ValueError("Unsupported attachment request")
+        if verb != "GET":
+            paths = [item["path"] for item in files.values()]
+            update = {**form, "draftId": did, "attachments": paths}
+            receipt = self.call("draft", data=update)
+            if receipt["id"] != did:
+                raise ValueError("Draft ID changed")
+            form = {
+                **form,
+                "attachments": paths,
+                "draftOriginalFiles": paths,
+                "draftRevision": receipt["draftRevision"],
+            }
+            self.saved[did] = form
+            self.files[did] = files
+            self.history = None
+        return {
+            "messageId": form["draftRevision"],
+            "attachmentId": added,
+            "attachments": [
+                {k: v for k, v in f.items() if k != "path"} for f in files.values()
+            ],
+        }
 
     def draft(self, req):
         c = req["content"]
-        if req.get("expectedAttachmentIds") or "forwardedMessageId" in c.get(
-            "replyToEmail", {}
-        ):
-            raise ValueError("Unsupported attachment or forward")
+        source = c.get("replyToEmail", {}).get("forwardedMessageId")
+        files = {}
+        sender = addresses(c.get("from", ""))
+        if c.get("from") and len(sender) != 1:
+            raise ValueError("Invalid sender")
         html = c["messageHtml"]
         form = {
             "recipient": c["to"],
@@ -171,18 +277,38 @@ class Gmail:
             "subject": c["subject"],
             "body": "".join(Plain(html).parts),
             "htmlBody": html,
-            "fromAddress": c.get("from", ""),
+            "fromAddress": sender[0] if sender else "",
         }
-        if "replyToEmail" in c:
+        if source:
+            files = self.copy_files(self.rows[source])
+            form["attachments"] = [f["path"] for f in files.values()]
+        elif "replyToEmail" in c:
             reply = self.call("reply-info", c["replyToEmail"]["messageId"])
             for field in ("threadId", "inReplyTo", "references"):
                 form[field] = reply[field]
         if "draftId" in req:
-            self.check_revision(req["draftId"], req["expectedRevision"])
+            files = self.files.get(req["draftId"], {})
+            if (
+                list(files) != req.get("expectedAttachmentIds", [])
+                or not req["expectedRevision"]
+            ):
+                raise ValueError("Draft attachments changed")
+            paths = [f["path"] for f in files.values()]
+            form.update(
+                attachments=paths,
+                draftOriginalFiles=paths,
+                draftRevision=req["expectedRevision"],
+            )
             form["draftId"] = req["draftId"]
-        receipt = self.call("draft", data=form)
+            previous = self.saved.get(req["draftId"], {})
+            for field in ("threadId", "inReplyTo", "references"):
+                if field in previous:
+                    form.setdefault(field, previous[field])
+        receipt = self.call("draft", data=form.copy())
         did, rev = receipt["id"], receipt["draftRevision"]
         form.pop("draftId", None)
+        self.files[did] = files
+        form["draftOriginalFiles"] = form.get("attachments", [])
         form["draftRevision"] = rev
         self.saved[did] = form
         self.history = None
@@ -199,7 +325,6 @@ class Gmail:
                 # Never retry a delivery with an ambiguous outcome.
                 self.operations[oid] = {"status": "uncertain"}
                 form = record["form"].copy()
-                self.check_revision(record["id"], form.pop("draftRevision"))
                 self.call("draft-send", record["id"], data=form)
                 self.saved.pop(record["id"], None)
                 self.history = None
@@ -243,7 +368,12 @@ class Gmail:
             "set_spam": "spam" if change.get("spam") else "unspam",
         }
         self.history = None
+        if change["kind"] == "snooze":
+            threads = {self.rows[t["messageId"]]["thread"] for t in intent["targets"]}
+            self.store.snooze(threads, change["untilMs"] / 1000)
         for target in intent["targets"]:
+            if change["kind"] == "snooze":
+                continue
             mid = target["messageId"]
             if change["kind"] == "set_membership":
                 self.call(
@@ -261,35 +391,69 @@ class Gmail:
 
     def handle(self, verb, url, data):
         path = urlsplit(url).path
+        query = parse_qs(urlsplit(url).query)
+        if path == "/api/user/snoozed-threads":
+            return self.store.wake(verb, data)
+        if path == "/api/user/snippets":
+            return self.store.snippets(verb, data)
+        if path.startswith("/api/user/drafts/"):
+            parts = path.split("/")
+            if len(parts) in (6, 7) and parts[5] == "attachments":
+                return self.attachments(
+                    verb,
+                    unquote(parts[4]),
+                    unquote(parts[6]) if len(parts) == 7 else "",
+                    query,
+                    data,
+                )
+        if (
+            verb == "GET"
+            and path == f"/api/mail/v1/accounts/{self.account}/attachment-content"
+        ):
+            return self.download(query["messageId"][0], query["attachmentId"][0])
         if verb == "GET":
             if path == "/api/user/drafts":
                 mid = parse_qs(urlsplit(url).query)["messageId"][0]
                 row = self.rows[mid]
-                if (
-                    not row.get("draftId")
-                    or row.get("draftUnsafe")
-                    or row.get("draftNeedsFiles")
+                if not row.get("draftId") or (
+                    row.get("draftUnsafe") and not row.get("draftRichCandidate")
                 ):
                     raise ValueError("Draft contains unsupported content")
+                did = row["draftId"]
+                files = self.copy_files(row) if row.get("draftNeedsFiles") else {}
+                paths = [f["path"] for f in files.values()]
+                self.files[did] = files
+                self.saved[did] = {
+                    "recipient": row["recipient"],
+                    "cc": row["cc"],
+                    "bcc": row.get("bcc", ""),
+                    "subject": row["subject"],
+                    "body": row["body"],
+                    "htmlBody": row.get("html", ""),
+                    "fromAddress": row.get("fromAddress", ""),
+                    "draftRevision": mid,
+                    "attachments": paths,
+                    "draftOriginalFiles": paths,
+                }
+                if row.get("inReplyTo"):
+                    self.saved[did].update(
+                        threadId=row["thread"],
+                        inReplyTo=row["inReplyTo"],
+                        references=row["references"],
+                    )
                 return {
+                    "attachments": self.attachments("GET", did, "", {}, None)[
+                        "attachments"
+                    ],
                     "draftId": row["draftId"],
                     "revision": mid,
+                    "html": row.get("html", ""),
+                    "from": row.get("fromAddress", ""),
                     "text": row["body"],
                     "subject": row["subject"],
                     "to": row["recipient"],
                     "cc": row["cc"],
                     "bcc": row.get("bcc", ""),
-                }
-            if path == "/api/user/email-accounts":
-                return {
-                    "emailAccounts": [
-                        {
-                            "id": "gmail",
-                            "email": self.address,
-                            "isPrimary": True,
-                            "account": {"provider": "google"},
-                        }
-                    ]
                 }
             if path == "/api/mail/settings":
                 return {"splits": [], "defaultSplitId": None}
@@ -302,14 +466,22 @@ class Gmail:
                     ]
                 }
             if path == "/api/user/send-as":
+                senders = self.resource("sendAs").get("sendAs", [])
                 return {
-                    "addresses": [{"email": self.address, "isDefault": True}],
+                    "addresses": [
+                        {
+                            "email": a["sendAsEmail"],
+                            "name": a.get("displayName"),
+                            "signature": a.get("signature"),
+                            "isDefault": a.get("isDefault", False),
+                        }
+                        for a in senders
+                        if a.get("isPrimary")
+                        or a.get("verificationStatus") == "accepted"
+                    ]
+                    or [{"email": self.address, "isDefault": True}],
                     "sentMessageOpenTrackingEnabled": False,
                 }
-            if path == "/api/user/snoozed-threads":
-                return {"threads": []}
-            if path == "/api/user/snippets":
-                return {"snippets": []}
             if path == "/api/user/signature":
                 return {}
             if path == "/api/user/contacts":
@@ -318,7 +490,7 @@ class Gmail:
                 return {"strategy": "account"}
         if path == "/api/user/drafts" and verb == "POST":
             return self.draft(data)
-        prefix = "/api/mail/v1/accounts/gmail/"
+        prefix = f"/api/mail/v1/accounts/{self.account}/"
         if not path.startswith(prefix):
             raise KeyError(path)
         route = path[len(prefix) :]
@@ -332,12 +504,14 @@ class Gmail:
                 "nextPage": None,
             }
         if route == "bootstrap":
-            return {"bootstrapId": "gmail", "enumerationToken": "first"}
+            return {"bootstrapId": self.account, "enumerationToken": "first"}
         if route == "enumeration":
             return self.recent()
         common = {"protocolVersion": 1, "requestId": data["requestId"]}
         if route == "hydration":
-            return common | page(self.messages([k["messageId"] for k in data["keys"]]))
+            return common | page(
+                self.messages([k["messageId"] for k in data["keys"]]), self.account
+            )
         if route == "search":
             return common | self.search(data)
         raise KeyError(route)

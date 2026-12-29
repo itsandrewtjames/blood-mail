@@ -1,0 +1,2287 @@
+namespace gmail
+
+@derive(std.Json)
+struct ClientFile { installed: Client }
+
+@derive(std.Json)
+struct Client { client_id: str, client_secret: str = "" }
+
+@derive(std.Json)
+struct Store {
+    client_id: str = "", client_secret: str = "", access_token: str = "",
+    refresh_token: str = "", expires_at: i64 = 0, email: str = "", keyring: bool = false, contacts: bool = false, disabled: bool = false
+}
+
+@derive(std.Json)
+struct Token {
+    access_token: str, expires_in: i64, refresh_token: Option<str> = .None, scope: str = ""
+}
+
+@derive(std.Json)
+struct Header { name: str, value: str }
+
+@derive(std.Json)
+struct PartBody { data: Option<str> = .None, attachmentId: str = "", size: Option<i64> = .None }
+
+@derive(std.Json)
+struct Part {
+    partId: str = "", mimeType: str = "", filename: str = "", headers: Vec<Header> = [], body: Option<PartBody> = .None,
+    parts: Vec<Part> = []
+}
+
+@derive(std.Json)
+struct Message {
+    id: str, threadId: str = "", labelIds: Vec<str> = [],
+    internalDate: str = "", snippet: str = "", payload: Option<Part> = .None
+}
+
+@derive(std.Json)
+struct MessageRef { id: str, threadId: str = "" }
+
+@derive(std.Json)
+struct MessagePage { messages: Vec<MessageRef> = [], nextPageToken: str = "", resultSizeEstimate:u64=0 }
+
+@derive(std.Json)
+struct DraftRef { id: str, message: MessageRef }
+
+@derive(std.Json)
+struct DraftPage { drafts: Vec<DraftRef> = [], nextPageToken: str = "" }
+
+@derive(std.Json)
+struct Draft { id: str, message: Message }
+
+@derive(std.Json)
+struct GmailDraftSaved { id: str, draftRevision: str }
+
+@derive(std.Json)
+struct View {
+    labelIds: Vec<str> = []
+    id: str, sender: str, subject: str, body: str, date: str,
+    unread: bool, starred: bool, folder: str, thread: str,
+    recipient: str, cc: str, replyTo: str, messageId: str, references: str,
+    bcc: str = "", html: str = "", draftId: str = "", draftUnsafe: bool = false, draftNeedsFiles: bool = false, draftRichCandidate:bool=false, inReplyTo: str = "",
+    listUnsubscribe: str = "", listUnsubscribePost: str = "", fromAddress: str = "",
+    hasAttachments: bool = false
+    attachments: Vec<Attachment> = []
+    pictureParts: Vec<PicturePart> = []
+}
+
+@derive(std.Json)
+struct Inbox { messages: Vec<View>, warning: str="" }
+
+@derive(std.Json)
+struct SearchPageRequest {query:str, pageToken:str="", pageSize:u64=25}
+
+@derive(std.Json)
+struct SearchPage {messages:Vec<View>, nextPageToken:str, estimate:u64, warning:str=""}
+
+fn search_page_request_valid(req:SearchPageRequest) -> bool {
+    if req.query.trim().is_empty() || req.query.len()>8192 || req.pageSize<1 || req.pageSize>100 ||
+       (!req.pageToken.is_empty() && !safe_token(req.pageToken)) {return false}
+    for i in 0..req.query.len() {if req.query.byte(i)<32 || req.query.byte(i)==127 {return false}}
+    true
+}
+
+fn search_page(store:Store,req:SearchPageRequest) -> Option<SearchPage> needs {std.sys.Process} {
+    if !search_page_request_valid(req) {return .None}
+    let url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${req.pageSize}&q=${escape(req.query.trim())}"
+    if !req.pageToken.is_empty() {url.push("&pageToken=${escape(req.pageToken)}")}
+    let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+    let page=try {std.json.decode<MessagePage>(raw)?} catch {_=>return .None}
+    if page.messages.len()>req.pageSize || (!page.nextPageToken.is_empty() &&
+       (!safe_token(page.nextPageToken) || page.nextPageToken==req.pageToken)) {return .None}
+    let seen=Set.new<str>()
+    let messages=Vec.new<View>()
+    let warning=""
+    for ref in page.messages {
+        if !safe_id(ref.id) || !seen.insert(ref.id.clone()) {return .None}
+        let .Some(message)=get_message(store,ref.id) else {warning="partial";continue}
+        messages.push(message)
+    }
+    let inbox=if draft_ids(store,Inbox {messages:messages.clone()}) is .Some(resolved) {resolved} else {
+        warning="partial"; incomplete_draft_ids(messages)
+    }
+    .Some(SearchPage {messages:inbox.messages,nextPageToken:page.nextPageToken,estimate:page.resultSizeEstimate,warning})
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+fn escape(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            out.push(s[i..i+1])
+        } else {
+            out.push("%")
+            let hi = c.to_u64() / 16
+            let lo = c.to_u64() % 16
+            out.push(digits[hi..hi+1])
+            out.push(digits[lo..lo+1])
+        }
+    }
+    out
+}
+
+fn unescape(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return .None }
+            let .Some(a) = hex(s.byte(i+1)) else { return .None }
+            let .Some(b) = hex(s.byte(i+2)) else { return .None }
+            out.push_byte(a * 16 + b)
+            i += 3
+        } else { out.push_byte(s.byte(i)); i += 1 }
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+fn base64_value(c: u8) -> Option<u8> {
+    if c >= 65 && c <= 90 { return .Some(c - 65) }
+    if c >= 97 && c <= 122 { return .Some(c - 71) }
+    if c >= 48 && c <= 57 { return .Some(c + 4) }
+    if c == 45 || c == 43 { return .Some(62) }
+    if c == 95 || c == 47 { return .Some(63) }
+    .None
+}
+
+fn decode64_bytes(s: str) -> Option<Vec<u8>> {
+    let out = Vec.new<u8>()
+    let buffer = 0u64
+    let bits = 0u64
+    let padding = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 61 { padding = true; continue }
+        if padding { return .None }
+        let .Some(v) = base64_value(c) else { return .None }
+        buffer = buffer * 64 + v.to_u64()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            let divisor = if bits == 0 { 1u64 } else if bits == 2 { 4u64 } else if bits == 4 { 16u64 } else { 64u64 }
+            out.push((buffer / divisor).to_u8())
+            buffer = buffer % divisor
+        }
+    }
+    if bits == 6 || buffer != 0 { return .None }
+    .Some(out)
+}
+
+fn decode64(s: str) -> Option<str> {
+    let .Some(bytes) = decode64_bytes(s) else { return .None }
+    try { .Some(std.bytes.to_str(bytes.view_of())?) } catch { _ => .None }
+}
+
+fn encode64(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let a = bytes[i].to_u64()
+        let b = if i + 1 < bytes.len() { bytes[i+1].to_u64() } else { 0 }
+        let c = if i + 2 < bytes.len() { bytes[i+2].to_u64() } else { 0 }
+        let x = a / 4
+        let y = (a % 4) * 16 + b / 16
+        let z = (b % 16) * 4 + c / 64
+        let w = c % 64
+        out.push(alphabet[x..x+1])
+        out.push(alphabet[y..y+1])
+        if i + 1 < bytes.len() { out.push(alphabet[z..z+1]) }
+        if i + 2 < bytes.len() { out.push(alphabet[w..w+1]) }
+        i += 3
+    }
+    out
+}
+
+fn safe_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192 { return false }
+    for i in 0..s.len() { if s.byte(i) < 33 || s.byte(i) > 126 { return false } }
+    true
+}
+
+fn safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+fn custom_label_id(id: str) -> bool {
+    id.starts_with("Label_") && id.len() > 6 && safe_id(id)
+}
+
+fn move_label(store: Store, id: str, target: str, source: str) -> bool needs { std.sys.Process } {
+    if !safe_id(id) || !custom_label_id(target) || (!source.is_empty() && !custom_label_id(source)) || target == source {
+        return false
+    }
+    let labels = LabelChange { addLabelIds: [target.clone()], removeLabelIds: ["INBOX"] }
+    if !source.is_empty() { labels.removeLabelIds.push(source.clone()) }
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/modify"
+    http("POST", url, store.access_token, std.json.encode(labels), false).is_some()
+}
+
+fn header(p: Part, name: str) -> str {
+    for h in p.headers { if lower(h.name) == name { return h.value.clone() } }
+    ""
+}
+
+fn word_position(s: str, needle: str, start: u64) -> u64 {
+    try { s.find_from(needle, start)? } catch { _ => s.len() }
+}
+
+fn part_charset(p:Part) -> str {
+    for item in header(p,"content-type").split(";") {
+        let pair=item.split("=")
+        if pair.len()==2 && lower(pair[0].trim())=="charset" {return lower(pair[1].trim()).replace("\"","")}
+    }
+    ""
+}
+
+fn gmail_text(bytes:[u8],charset:str) -> Option<str> {
+    if mail_text.legacy(bytes,charset) is .Some(text) {return .Some(text.clone())}
+    try {.Some(std.bytes.to_str(bytes)?)} catch {_=>.None}
+}
+
+fn quoted_word(s: str,charset:str) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 61 {
+            if i + 2 >= s.len() { return .None }
+            let .Some(a) = hex(s.byte(i+1)) else { return .None }
+            let .Some(b) = hex(s.byte(i+2)) else { return .None }
+            bytes.push_byte(a * 16 + b)
+            i += 3
+        } else {
+            bytes.push_byte(if c == 95 { 32 } else { c })
+            i += 1
+        }
+    }
+    gmail_text(bytes.view_of(),charset)
+}
+
+fn decoded_subject(s: str) -> str {
+    let result = ""
+    let at = 0u64
+    let previous = false
+    while at < s.len() {
+        let start = word_position(s, "=?", at)
+        if start == s.len() { result.push(s[at..]); break }
+        let q1 = word_position(s, "?", start+2)
+        if q1 == s.len() { result.push(s[at..]); break }
+        let q2 = word_position(s, "?", q1+1)
+        if q2 == s.len() { result.push(s[at..]); break }
+        let end = word_position(s, "?=", q2+1)
+        if end == s.len() { result.push(s[at..]); break }
+        let charset = lower(s[(start+2)..q1].clone())
+        let encoding = lower(s[(q1+1)..q2].clone())
+        let encoded = s[(q2+1)..end].clone()
+        let decoded:Option<str>=if encoding=="b" {
+            if decode64_bytes(encoded) is .Some(bytes) {gmail_text(bytes,charset)} else {.None}
+        } else if encoding=="q" {quoted_word(encoded,charset)} else {.None}
+        if decoded is .Some(word) {
+            let prefix = s[at..start]
+            if !previous || !prefix.trim().is_empty() { result.push(prefix) }
+            result.push(word)
+            at = end + 2
+            previous = true
+        } else {
+            result.push(s[at..(start+2)])
+            at = start + 2
+            previous = false
+        }
+    }
+    result
+}
+
+fn plain_body(p: Part, depth: u64) -> Option<str> {
+    if depth > 32 || !p.filename.is_empty() || lower(header(p, "content-disposition")).starts_with("attachment") { return .None }
+    if lower(p.mimeType) == "text/plain" {
+        if p.body is .Some(b) {
+            let .Some(bytes)=decode64_bytes(b.data ?? "") else {return .None}
+            return gmail_text(bytes,part_charset(p))
+        }
+    }
+    for child in p.parts {
+        if plain_body(child, depth+1) is .Some(body) { return .Some(body) }
+    }
+    .None
+}
+
+fn html_body(p: Part, depth: u64) -> Option<str> {
+    if depth > 32 || !p.filename.is_empty() || lower(header(p, "content-disposition")).starts_with("attachment") { return .None }
+    if lower(p.mimeType) == "text/html" {
+        if p.body is .Some(b) {
+            let size = b.size ?? -1
+            let data = b.data ?? ""
+            if size < 0 || size > 8388608 || data.len() > 11184812 { return .None }
+            let .Some(bytes)=decode64_bytes(data) else {return .None}
+            if size!=bytes.len().to_i64() {return .None}
+            return gmail_text(bytes,part_charset(p))
+        }
+        return .None
+    }
+    for child in p.parts {
+        if html_body(child, depth+1) is .Some(body) { return .Some(body) }
+    }
+    .None
+}
+
+fn editable_draft(p: Part) -> bool {
+    if lower(p.mimeType) != "text/plain" || !p.filename.is_empty() || !p.parts.is_empty() ||
+       lower(header(p, "content-disposition")).starts_with("attachment") { return false }
+    let .Some(body) = p.body else { return false }
+    let size = body.size ?? -1
+    let data = (body.data ?? "").clone()
+    if !body.attachmentId.is_empty() || size < 0 || size > 8388608 || data.len() > 11184812 { return false }
+    let .Some(decoded) = decode64(data) else { return false }
+    size == decoded.len().to_i64()
+}
+
+fn draft_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 120 || name.starts_with(".") || name.starts_with("-") ||
+        name.starts_with(" ") || name.ends_with(".") || name.ends_with("-") || name.ends_with(" ") { return false }
+    let i=0u64
+    while i<name.len() {
+        let c=name.byte(i)
+        if c<128 {
+            if !((c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==46 || c==95 || c==32 || c==45) {return false}
+            i+=1
+            continue
+        }
+        let width=if c>=240 {4u64} else if c>=224 {3u64} else {2u64}
+        if i+width>name.len() {return false}
+        let scalar=if width==4 {(c-240).to_u64()} else if width==3 {(c-224).to_u64()} else {(c-192).to_u64()}
+        for j in 1..width {
+            let next=name.byte(i+j)
+            if next<128 || next>191 {return false}
+            scalar=scalar*64+(next-128).to_u64()
+        }
+        if !((scalar>=0xc0 && scalar<=0x2af && scalar!=0xd7 && scalar!=0xf7) ||
+            (scalar>=0x370 && scalar<=0x52f) || (scalar>=0x5d0 && scalar<=0x5ea) ||
+            (scalar>=0x620 && scalar<=0x6d3) || (scalar>=0x660 && scalar<=0x669) ||
+            (scalar>=0x900 && scalar<=0x1fff) || (scalar>=0x3040 && scalar<=0x30ff) ||
+            (scalar>=0x3400 && scalar<=0x9fff) || (scalar>=0xac00 && scalar<=0xd7af) ||
+            (scalar>=0x20000 && scalar<=0x2fa1f)) {return false}
+        i+=width
+    }
+    true
+}
+
+fn draft_file_metadata(part:Part) -> bool {
+    if !draft_filename(part.filename) || !part.parts.is_empty() {return false}
+    let mime=lower(part.mimeType)
+    let fields=mime.split("/")
+    if fields.len()!=2 || fields[0].is_empty() || fields[1].is_empty() || mime.len()>128 ||
+        fields[0]=="multipart" || fields[0]=="message" {return false}
+    // Outgoing files are typed by filename. Do not rewrite a different
+    // declared type as though its metadata had been preserved.
+    if mime!="application/octet-stream" && mime!=(std.mime.from_path(part.filename) ?? "application/octet-stream") {return false}
+    for i in 0..mime.len() {
+        let c=mime.byte(i)
+        if !((c>=97 && c<=122) || (c>=48 && c<=57) || c==47 || c==45 || c==43 || c==46 || c==95) {return false}
+    }
+    let seen=Set.new<str>()
+    for h in part.headers {
+        let key=lower(h.name)
+        if key=="content-id" || key=="content-location" || key=="content-base" {return false}
+        if key=="content-disposition" || key=="content-type" {
+            if !seen.insert(key) {return false}
+            for i in 0..h.value.len() {
+                let c=h.value.byte(i)
+                if c<32 || c==127 {return false}
+            }
+        }
+    }
+    lower(header(part,"content-disposition")).split(";")[0].trim()=="attachment"
+}
+
+fn draft_with_files(p: Part) -> bool {
+    if lower(p.mimeType)!="multipart/mixed" || !p.filename.is_empty() || !header(p,"content-disposition").is_empty() ||
+        p.parts.len()<2 || p.parts.len()>33 ||
+        (!editable_draft(p.parts[0]) && !draft_rich_candidate(p.parts[0])) { return false }
+    let total=0u64
+    let ids=Set.new<str>()
+    for i in 1..p.parts.len() {
+        let part=p.parts[i]
+        if !draft_file_metadata(part) {return false}
+        let .Some(body)=part.body else { return false }
+        let size=body.size ?? -1
+        if size<0 || size>20971520 {return false}
+        let locator=if !body.attachmentId.is_empty() {
+            if !safe_id(body.attachmentId) || (body.data ?? "")!="" {return false}
+            "attachment~${body.attachmentId}"
+        } else {
+            if !gmail_inline_part_id(part.partId) {return false}
+            let .Some(data)=decode64_bytes(body.data ?? "") else {return false}
+            if data.len().to_i64()!=size {return false}
+            "file~${part.partId}"
+        }
+        if !ids.insert(locator) {return false}
+        total+=size.to_u64()
+        if total>20971520 { return false }
+    }
+    true
+}
+
+fn unfolded_header(p: Part, name: str) -> str {
+    let result = ""
+    for h in p.headers {
+        if lower(h.name) != name { continue }
+        let raw = h.value.replace("\r\n", "\n")
+        if raw.len() > 8192 { return "" }
+        let value = ""
+        for line in raw.split("\n") {
+            if !value.is_empty() && !line.starts_with(" ") && !line.starts_with("\t") { return "" }
+            for i in 0..line.len() {
+                let c = line.byte(i)
+                if (c < 32 && c != 9) || c == 127 { return "" }
+            }
+            if !value.is_empty() { value.push(" ") }
+            value.push(line.trim())
+        }
+        if value.is_empty() { continue }
+        if !result.is_empty() { result.push(", ") }
+        result.push(value)
+        if result.len() > 8192 { return "" }
+    }
+    result
+}
+
+fn views_json(raw: str) -> str {
+    raw.replace(",\"pictureParts\":[]","").replace(",\"hasAttachments\":false","")
+        .replace(",\"draftRichCandidate\":false","")
+        .replace(",\"listUnsubscribe\":\"\"","").replace(",\"listUnsubscribePost\":\"\"","")
+        .replace("\"listUnsubscribe\":\"\",","").replace("\"listUnsubscribePost\":\"\",","")
+        .replace(",\"fromAddress\":\"\"","").replace("\"fromAddress\":\"\",","")
+}
+
+fn sender_address(raw: str) -> str {
+    let text = raw.trim()
+    let parts = std.text.split(text, "<")
+    let address = if parts.len() == 1 { text.clone() }
+        else if parts.len() == 2 && parts[1].ends_with(">") { parts[1][0..parts[1].len()-1].trim().clone() }
+        else { "" }
+    if safe_email(address) { address } else { "" }
+}
+
+fn cid_in_html(cid: str, html: str) -> bool {
+    if cid.is_empty() { return false }
+    let needle = "cid:${cid}"
+    let at = 0u64
+    for _ in 0..64 {
+        let found = word_position(html, needle, at)
+        if found == html.len() { return false }
+        let end = found + needle.len()
+        if end == html.len() { return true }
+        let c = html.byte(end)
+        if c <= 32 || c == 34 || c == 39 || c == 41 || c == 62 || c == 93 { return true }
+        at = end
+    }
+    false
+}
+
+fn payload_has_attachments(p: Part, html: str, depth: u64) -> bool {
+    if depth > 32 { return false }
+    if !p.parts.is_empty() {
+        for child in p.parts {
+            if payload_has_attachments(child, html, depth+1) { return true }
+        }
+        return false
+    }
+    let disposition = lower(header(p, "content-disposition").split(";")[0].trim())
+    if disposition == "attachment" { return true }
+    let cid = lower(header(p, "content-id").trim()).replace("<", "").replace(">", "")
+    let embedded = lower(p.mimeType).starts_with("image/") && (disposition == "inline" || !cid.is_empty())
+    if embedded && cid_in_html(cid, html) { return false }
+    embedded || !p.filename.is_empty()
+}
+
+@derive(std.Json)
+struct PicturePart { part:str, name:str, contentType:str, size:u64, contentId:str }
+
+fn picture_hint(mime:str,name:str) -> bool {
+    if lower(mime).starts_with("image/") {return true}
+    let filename=lower(name)
+    for suffix in [".png",".jpg",".jpeg",".webp",".bmp",".gif"] {
+        if filename.ends_with(suffix) {return true}
+    }
+    false
+}
+
+fn gmail_pictures(payload: Part) -> Vec<PicturePart> {
+    let files=Vec.new<Attachment>()
+    collect_attachments(payload,mut files,0)
+    let pictures=Vec.new<PicturePart>()
+    for file in files {
+        if pictures.len()>=32 {break}
+        if !picture_hint(file.mimeType,file.filename) || file.size<0 || file.filename.len()>1024 ||
+            file.mimeType.len()>256 || file.id.len()>1024 || file.contentId.len()>255 {continue}
+        pictures.push(PicturePart {part:file.id.clone(),name:file.filename.clone(),contentType:file.mimeType.clone(),
+            size:file.size.to_u64(),contentId:file.contentId.clone()})
+    }
+    pictures
+}
+
+fn view(m: Message) -> View {
+    let p = m.payload ?? Part {}
+    let html = html_body(p, 0) ?? ""
+    let files=Vec.new<Attachment>()
+    collect_attachments(p,mut files,0)
+    View {
+        attachments:move files,
+        id: m.id.clone(), sender: header(p, "from"),
+        fromAddress: if m.labelIds.contains("DRAFT") { sender_address(header(p, "from")) } else { "" },
+        recipient:unfolded_header(p,"to"),cc:unfolded_header(p,"cc"),bcc:unfolded_header(p,"bcc"),replyTo:unfolded_header(p,"reply-to"),
+        inReplyTo:unfolded_header(p,"in-reply-to"),
+        listUnsubscribe:unfolded_header(p,"list-unsubscribe"),listUnsubscribePost:unfolded_header(p,"list-unsubscribe-post"),
+        html: html, pictureParts:gmail_pictures(p), hasAttachments: payload_has_attachments(p, lower(html).replace("%40", "@"), 0),
+        labelIds:m.labelIds.clone(),draftUnsafe: m.labelIds.contains("DRAFT") && !editable_draft(p) && !draft_with_files(p),
+        draftNeedsFiles: m.labelIds.contains("DRAFT") && draft_with_files(p),
+        draftRichCandidate: m.labelIds.contains("DRAFT") && draft_has_rich(p),
+        messageId:unfolded_header(p,"message-id"),references:unfolded_header(p,"references"),subject: decoded_subject(header(p, "subject")),
+        body: plain_body(p, 0) ?? m.snippet, date: if m.internalDate.is_empty() { header(p, "date") } else { m.internalDate.clone() },
+        unread: m.labelIds.contains("UNREAD"), starred: m.labelIds.contains("STARRED"),
+        folder: if m.labelIds.contains("TRASH") { "Trash" }
+                else if m.labelIds.contains("SPAM") { "Spam" }
+                else if m.labelIds.contains("DRAFT") { "Drafts" }
+                else if m.labelIds.contains("INBOX") { "Inbox" }
+                else if m.labelIds.contains("SENT") { "Sent" }
+                else { "Archive" }, thread: m.threadId.clone()
+    }
+}
+
+fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000000 }
+
+fn state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODMAIL_GMAIL_DIR") is .Some(path) {
+        if path.starts_with("/") && path != "/" { return .Some(path) }
+        return .None
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(path) {
+        if path.starts_with("/") { return .Some(std.path.join(path, "bloodmail-gmail")) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.starts_with("/") { return .Some(std.path.join(home, ".local/share/bloodmail-gmail")) }
+    }
+    .None
+}
+
+fn private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let created = try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = try { std.path.parent(dir)? } catch { NotFound {} => return false }
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        true
+    } catch { _ => false }
+    let _ = created
+    try {
+        let st = std.sys.Fs.lstat(dir)?
+        st.mode / 4096 == 4 && st.mode % 64 == 0
+    } catch { _ => false }
+}
+
+fn store_path(dir: str) -> str { std.path.join(dir, "account.json") }
+
+fn account_path(dir: str, email: str) -> str { std.path.join(dir, "account-${lower(email)}.json") }
+
+fn read_store(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+    if !private_dir(dir) { return .None }
+    let private_file = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.mode / 4096 == 8 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_file { return .None }
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()?
+        .Some(std.json.decode<Store>(raw)?)
+    } catch { _ => .None }
+}
+
+fn load_file(dir: str, path: str) -> Option<Store> needs { std.sys.Fs } {
+    let .Some(store) = read_store(dir, path) else { return .None }
+    if store.disabled { .None } else { .Some(store) }
+}
+
+fn load(dir: str) -> Option<Store> needs { std.sys.Fs } { load_file(dir, store_path(dir)) }
+
+fn keyring_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .None { return false }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in std.text.split(path, ":") {
+        if !dir.is_empty() && (try { std.sys.Fs.exists(std.path.join(dir, "secret-tool"))? } catch { _ => false }) { return true }
+    }
+    false
+}
+
+fn keyring_read(path: str) -> Option<Store> needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["lookup", "application", "bloodmail", "gmail-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    if result.timed_out || !(result.status is .Code { code: 0 }) || result.stdout.len() > 65536 { return .None }
+    try { .Some(std.json.decode<Store>(result.stdout.trim())?) } catch { _ => .None }
+}
+
+fn keyring_write(path: str, store: Store) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["store", "--label=BloodMail Gmail", "application", "bloodmail", "gmail-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(std.json.encode(store)))?; true } catch { _ => false }
+    child.close_stdin()
+    let result = try { child.close()? } catch { _ => return false }
+    wrote && !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn unlock(path: str, store: Store) -> Option<Store> needs { std.sys.Process } {
+    if store.keyring { keyring_read(path) } else { .Some(store.clone()) }
+}
+
+fn unlock_signin(path: str, store: Store) -> Option<Store> needs { std.sys.Process, std.sys.Stdio } {
+    let result=unlock(path,store)
+    if store.keyring && result is .None { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE") }
+    result
+}
+
+fn private_file_mode(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    for arg in ["600", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn save_file(dir: str, path: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !keyring_available() { std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE"); return false }
+    if !private_dir(dir) { return false }
+    if !keyring_write(path, Store { keyring: true, ..store.clone() }) {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        return false
+    }
+    let disk = Store { client_secret: "", access_token: "", refresh_token: "", keyring: true, ..store.clone() }
+    let raw = std.json.encode(disk)
+    let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?; true } catch { _ => false }
+    if !written { return false }
+    private_file_mode(path)
+}
+
+fn save(dir: str, store: Store) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env , std.sys.Stdio } { save_file(dir, store_path(dir), store) }
+
+fn lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !private_dir(dir) { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "account.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return .None }
+    let ok = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !ok { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+fn http(method: str, url: str, bearer: str, body: str, form: bool) -> Option<str> needs { std.sys.Process } {
+    if !url.starts_with("https://gmail.googleapis.com/gmail/v1/") &&
+        !url.starts_with("https://people.googleapis.com/v1/people/me/connections?") &&
+        !url.starts_with("https://people.googleapis.com/v1/otherContacts?") &&
+        url != "https://oauth2.googleapis.com/token" && url != "https://oauth2.googleapis.com/revoke" { return .None }
+    if !bearer.is_empty() && !safe_token(bearer) { return .None }
+    if !body.is_empty() && body.byte(0) == 64 { return .None }
+    let config = "url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nmax-time = 30\nmax-filesize = 67108864\nwrite-out = \"\\n%{http_code}\"\n"
+    if !bearer.is_empty() { config.push("header = ${std.json.encode("Authorization: Bearer ${bearer}")}\n") }
+    if !body.is_empty() {
+        config.push("header = ${std.json.encode(if form { "Content-Type: application/x-www-form-urlencoded" } else { "Content-Type: application/json" })}\n")
+        config.push("data-binary = ${std.json.encode(body)}\n")
+    }
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--proto", "=https", "--config", "-"] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 35000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return .None }
+    let wrote = try { child.write_all(std.bytes.of_str(config))?; true } catch { _ => false }
+    child.close_stdin()
+    let result = try { child.close()? } catch { _ => return .None }
+    if !wrote || result.timed_out || !(result.status is .Code { code: 0 }) { return .None }
+    let raw = result.stdout
+    if raw.len() < 4 { return .None }
+    let end = raw.len() - 4
+    if raw.byte(end) != 10 || raw.byte(end+1) != 50 || end > 67108864 { return .None }
+    .Some(raw[0..end].clone())
+}
+
+@derive(std.Json)
+struct SendAsEntry {
+    sendAsEmail: str = "", displayName: str = "", isPrimary: bool = false,
+    isDefault: bool = false, verificationStatus: str = "", replyToAddress: str = ""
+}
+
+@derive(std.Json)
+struct SendAsResponse { sendAs: Vec<SendAsEntry> = [] }
+
+@derive(std.Json)
+struct Alias {
+    email: str, displayName: str, isPrimary: bool, isDefault: bool, replyToAddress: str
+}
+
+fn send_as(store: Store) -> Option<Vec<Alias>> needs { std.sys.Process } {
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs", store.access_token, "", false) else { return .None }
+    let response = try { std.json.decode<SendAsResponse>(raw)? } catch { _ => return .None }
+    let aliases = Vec.new<Alias>()
+    let seen = Set.new<str>()
+    for entry in response.sendAs {
+        let email = entry.sendAsEmail.trim().clone()
+        let primary = lower(email) == lower(store.email)
+        if safe_email(email) && (primary || lower(entry.verificationStatus) == "accepted") && seen.insert(lower(email)) {
+            let name = entry.displayName.trim().clone()
+            aliases.push(Alias { email, displayName: if name.len() <= 256 && header_safe(name) { name } else { "" },
+                isPrimary: primary, isDefault: entry.isDefault, replyToAddress: if safe_email(entry.replyToAddress) { entry.replyToAddress.clone() } else { "" } })
+        }
+    }
+    .Some(aliases)
+}
+
+// A calendar reply must use exactly one currently verified invited identity.
+fn verified_rsvp_sender(store:Store,c:Compose) -> Option<Alias> needs {std.sys.Process} {
+    if !safe_email(c.fromAddress) || !safe_email(c.rsvpOrganizer) || lower(c.recipient)!=lower(c.rsvpOrganizer) ||
+        c.rsvpAttendees.is_empty() || c.rsvpAttendees.len()>200 {
+        return .None
+    }
+    let .Some(aliases)=send_as(store) else {return .None}
+    let primary=false
+    let verified=Set.new<str>()
+    for alias in aliases {
+        verified.insert(lower(alias.email))
+        if lower(alias.email)==lower(store.email) {primary=true}
+    }
+    if !primary || verified.contains(lower(c.rsvpOrganizer)) {return .None}
+    let seen=Set.new<str>()
+    let chosen=""
+    for address in c.rsvpAttendees {
+        if !safe_email(address) || !seen.insert(lower(address)) {return .None}
+        if verified.contains(lower(address)) {
+            if !chosen.is_empty() {return .None}
+            chosen=lower(address)
+        }
+    }
+    if chosen.is_empty() || chosen!=lower(c.fromAddress) {return .None}
+    for alias in aliases {if lower(alias.email)==chosen {return .Some(alias.clone())}}
+    .None
+}
+
+fn selected_sender(store: Store, requested: str) -> Option<Alias> needs { std.sys.Process } {
+    if requested.is_empty() || lower(requested) == lower(store.email) {
+        return .Some(Alias { email: store.email.clone(), displayName: "", isPrimary: true, isDefault: false, replyToAddress: "" })
+    }
+    if !safe_email(requested) { return .None }
+    let .Some(aliases) = send_as(store) else { return .None }
+    for alias in aliases {
+        if lower(alias.email) == lower(requested) { return .Some(alias.clone()) }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct LabelInfo { id: str, name: str }
+
+@derive(std.Json)
+struct LabelList { labels: Vec<LabelInfo> = [] }
+
+@derive(std.Json)
+struct LabelCreate { name: str, labelListVisibility: str = "labelShow", messageListVisibility: str = "show" }
+
+fn label_parent_name(name: str) -> str {
+    let parts = name.split("/")
+    if parts.len() <= 1 { return "" }
+    let parent = parts[0].clone()
+    for i in 1..parts.len()-1 { parent.push("/"); parent.push(parts[i]) }
+    parent
+}
+
+fn label_path_safe(name: str) -> bool {
+    if name.is_empty() || name.len() > 225 || !header_safe(name) { return false }
+    let parts = name.split("/")
+    if parts.len() > 32 { return false }
+    for part in parts {
+        if part.is_empty() || part.trim() != part { return false }
+    }
+    true
+}
+
+fn create_label(store: Store, name: str) -> Option<LabelInfo> needs { std.sys.Process } {
+    if !label_path_safe(name) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/labels", store.access_token, "", false) else { return .None }
+    let list = try { std.json.decode<LabelList>(raw)? } catch { _ => return .None }
+    let parent = label_parent_name(name)
+    let parent_exists = parent.is_empty()
+    for label in list.labels {
+        if lower(label.name) == lower(name) { return .None }
+        if !parent.is_empty() && lower(label.name) == lower(parent) && label.id.starts_with("Label_") { parent_exists = true }
+    }
+    if !parent_exists { return .None }
+    let body = std.json.encode(LabelCreate { name: name.clone() })
+    let .Some(response) = http("POST", "https://gmail.googleapis.com/gmail/v1/users/me/labels", store.access_token, body, false) else { return .None }
+    let created = try { std.json.decode<LabelInfo>(response)? } catch { _ => return .None }
+    if !safe_id(created.id) || !created.id.starts_with("Label_") || created.name != name { return .None }
+    .Some(created)
+}
+
+fn token_request(body: str) -> Option<Token> needs { std.sys.Process } {
+    let .Some(raw) = http("POST", "https://oauth2.googleapis.com/token", "", body, true) else { return .None }
+    try { .Some(std.json.decode<Token>(raw)?) } catch { _ => .None }
+}
+
+fn active_store(dir: str, email: str) -> Option<Store> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env , std.sys.Stdio } {
+    if !email.is_empty() && !safe_email(email) { return .None }
+    let selected = if email.is_empty() {
+        let .Some(default) = load(dir) else { return .None }
+        default.email
+    } else { email.clone() }
+    if !safe_email(selected) { return .None }
+    let path = account_path(dir, selected)
+    let .Some(disk) = load_file(dir, path) else { return .None }
+    let .Some(store) = unlock(path, disk) else { return .None }
+    if lower(store.email) != lower(selected) { return .None }
+    if store.expires_at > now() + 60 && safe_token(store.access_token) { return .Some(store) }
+    if !keyring_available() { return .None }
+    if !safe_token(store.client_id) || (!store.client_secret.is_empty() && !safe_token(store.client_secret)) || !safe_token(store.refresh_token) { return .None }
+    let secret=if store.client_secret.is_empty() {""} else {"&client_secret=${escape(store.client_secret)}"}
+    let body = "client_id=${escape(store.client_id)}${secret}&refresh_token=${escape(store.refresh_token)}&grant_type=refresh_token"
+    let .Some(token) = token_request(body) else { return .None }
+    if !safe_token(token.access_token) || token.expires_in <= 0 || token.expires_in > 86400 { return .None }
+    let updated = Store {
+        access_token: token.access_token.clone(), refresh_token: token.refresh_token ?? store.refresh_token.clone(),
+        expires_at: now() + token.expires_in, ..store
+    }
+    if !save_file(dir, path, updated) { return .None }
+    .Some(updated)
+}
+
+struct BodyBudget { bytes: u64 = 0, count: u64 = 0 }
+
+fn hydrate_body(store: Store, id: str, p: Part, depth: u64, mut budget: BodyBudget) -> Option<Part> needs { std.sys.Process } {
+    if depth>32 {return .None}
+    if !p.filename.is_empty() || lower(header(p,"content-disposition")).starts_with("attachment") {return .Some(p.clone())}
+    let kind=lower(p.mimeType)
+    if kind=="text/plain" || kind=="text/html" {
+        let .Some(body)=p.body else {return .Some(p.clone())}
+        if body.attachmentId.is_empty() {return .Some(p.clone())}
+        let size=body.size ?? -1
+        if size<0 || size>8388608 {return .None}
+        if !safe_id(body.attachmentId) || !(body.data ?? "").is_empty() || budget.count>=16 ||
+            budget.bytes+size.to_u64()>8388608 {return .None}
+        budget.count+=1
+        budget.bytes+=size.to_u64()
+        let .Some(raw)=http("GET","https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/attachments/${body.attachmentId}",store.access_token,"",false) else {return .None}
+        let fetched=try {std.json.decode<PartBody>(raw)?} catch { _ => return .None }
+        if !fetched.attachmentId.is_empty() || (fetched.size ?? -1)!=size || (fetched.data ?? "").len()>11184812 {return .None}
+        let .Some(data)=decode64_bytes(fetched.data ?? "") else {return .None}
+        if data.len().to_i64()!=size {return .None}
+        return .Some(Part {body:.Some(fetched),..p.clone()})
+    }
+    if !kind.starts_with("multipart/") {return .Some(p.clone())}
+    let children=Vec.new<Part>()
+    for child in p.parts {
+        let .Some(hydrated)=hydrate_body(store,id,child,depth+1,mut budget) else {return .None}
+        children.push(hydrated)
+    }
+    .Some(Part {parts:children,..p.clone()})
+}
+
+fn get_message(store: Store, id: str) -> Option<View> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return .None }
+    let m = try { std.json.decode<Message>(raw)? } catch { _ => return .None }
+    if m.id != id { return .None }
+    let .Some(payload)=m.payload else {return .None}
+    let budget=BodyBudget {}
+    let .Some(full)=hydrate_body(store,id,payload,0,mut budget) else {return .None}
+    .Some(view(Message {payload:.Some(full),..m.clone()}))
+}
+
+fn draft_refs(store: Store) -> Option<Vec<DraftRef>> needs { std.sys.Process } {
+    let refs = Vec.new<DraftRef>()
+    let page = ""
+    for _ in 0..100 {
+        let url = "https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=100"
+        if !page.is_empty() { url.push("&pageToken=${escape(page)}") }
+        let .Some(raw) = http("GET", url, store.access_token, "", false) else { return .None }
+        let result = try { std.json.decode<DraftPage>(raw)? } catch { _ => return .None }
+        for draft in result.drafts {
+            if !safe_id(draft.id) || !safe_id(draft.message.id) { return .None }
+            refs.push(draft.clone())
+        }
+        if result.nextPageToken.is_empty() { return .Some(refs) }
+        if page == result.nextPageToken { return .None }
+        page = result.nextPageToken.clone()
+    }
+    .None
+}
+
+fn get_draft(store: Store, id: str) -> Option<View> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/${id}?format=full", store.access_token, "", false) else { return .None }
+    let draft = try { std.json.decode<Draft>(raw)? } catch { _ => return .None }
+    if draft.id != id || !safe_id(draft.message.id) { return .None }
+    let p = draft.message.payload ?? Part {}
+    .Some(View { draftId: id.clone(), folder: "Drafts", draftUnsafe: !editable_draft(p) && !draft_with_files(p),
+        draftNeedsFiles: draft_with_files(p), ..view(draft.message) })
+}
+
+fn attach_draft_id(message: View, refs: Vec<DraftRef>) -> View {
+    let id = ""
+    for draft in refs {
+        if draft.message.id == message.id { id = draft.id.clone(); break }
+    }
+    View { draftId: id.clone(), draftUnsafe: message.draftUnsafe || id.is_empty(), ..message.clone() }
+}
+
+fn draft_ids(store: Store, inbox: Inbox) -> Option<Inbox> needs { std.sys.Process } {
+    let has_draft = false
+    for message in inbox.messages { if message.folder == "Drafts" { has_draft = true } }
+    if !has_draft { return .Some(inbox.clone()) }
+    let .Some(refs) = draft_refs(store) else { return .None }
+    let messages = Vec.new<View>()
+    for message in inbox.messages {
+        messages.push(if message.folder == "Drafts" { attach_draft_id(message, refs) } else { message.clone() })
+    }
+    .Some(Inbox { messages: messages, warning:inbox.warning.clone() })
+}
+
+fn incomplete_draft_ids(messages:Vec<View>) -> Inbox {
+    let rows=Vec.new<View>()
+    for message in messages {
+        rows.push(if message.folder=="Drafts" {
+            View {draftUnsafe:true,draftId:"",..message.clone()}
+        } else {message.clone()})
+    }
+    Inbox {messages:rows,warning:"partial"}
+}
+
+test "Incomplete draft lookup preserves messages and blocks unsafe draft edits" {
+    let draft=View {id:"d1",sender:"",subject:"",body:"",date:"",unread:false,starred:false,
+        folder:"Drafts",thread:"",recipient:"",cc:"",replyTo:"",messageId:"",references:"",draftId:"draft1"}
+    let inbox=View {id:"m1",folder:"Inbox",..draft.clone()}
+    let partial=incomplete_draft_ids([draft,inbox])
+    assert partial.warning=="partial" && partial.messages.len()==2
+    assert partial.messages[0].draftUnsafe && partial.messages[0].draftId.is_empty()
+    assert !partial.messages[1].draftUnsafe
+}
+
+fn sync_drafts(store: Store) -> Option<Inbox> needs { std.sys.Process } {
+    let .Some(refs) = draft_refs(store) else { return .None }
+    let messages = Vec.new<View>()
+    let warning=""
+    for draft in refs {
+        let .Some(message) = get_draft(store, draft.id) else { warning="partial";continue }
+        if message.id != draft.message.id { warning="partial";continue }
+        messages.push(message)
+    }
+    .Some(Inbox { messages: messages,warning })
+}
+
+fn folder_label(folder: str) -> Option<str> {
+    if folder.starts_with("Label_") && folder.len()>6 && safe_id(folder) {return .Some(folder.clone())}
+    if folder == "inbox" { return .Some("INBOX") }
+    if folder == "sent" { return .Some("SENT") }
+    if folder == "drafts" { return .Some("DRAFT") }
+    if folder == "trash" { return .Some("TRASH") }
+    if folder == "spam" { return .Some("SPAM") }
+    if folder == "starred" { return .Some("STARRED") }
+    if folder == "all" || folder == "archive" { return .Some("") }
+    .None
+}
+
+fn sync(store: Store, folder: str, search: str) -> Option<Inbox> needs { std.sys.Process } {
+    if folder == "drafts" { return sync_drafts(store) }
+    let .Some(label) = folder_label(folder) else { return .None }
+    let messages = Vec.new<View>()
+    let warning=""
+    let page = ""
+    let cursors = Set.new<str>()
+    let ids = Set.new<str>()
+    for _ in 0..100 {
+        let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100"
+        if !label.is_empty() { url.push("&labelIds=${label}") }
+        if folder == "trash" || folder == "spam" { url.push("&includeSpamTrash=true") }
+        if !search.is_empty() { url.push("&q=${escape(search)}") }
+        if folder == "archive" { url.push("&q=${escape("-in:inbox -in:trash -in:spam -in:drafts -in:sent")}") }
+        if !page.is_empty() { url.push("&pageToken=${escape(page)}") }
+        let .Some(raw) = http("GET", url, store.access_token, "", false) else { return .None }
+        let root=std.json.Cursor.new(std.bytes.of_str(raw))
+        let has_messages=try {let field=root.field("messages")?; (field.kind()? == .Array)} catch {_=>false}
+        let has_count=try {let field=root.field("resultSizeEstimate")?; let _=field.as_u64()?; true} catch {_=>false}
+        if !has_messages && !has_count {return .None}
+        let result = try { std.json.decode<MessagePage>(raw)? } catch { _ => return .None }
+        for ref in result.messages {
+            if !safe_id(ref.id) || !ids.insert(ref.id.clone()) {return .None}
+            let .Some(message) = get_message(store, ref.id) else { warning="partial";continue }
+            messages.push(message)
+        }
+        if result.nextPageToken.is_empty() {
+            let inbox=Inbox {messages:messages.clone(),warning}
+            if draft_ids(store,inbox) is .Some(resolved) {return .Some(resolved)}
+            return .Some(incomplete_draft_ids(messages))
+        }
+        if !safe_token(result.nextPageToken) || !cursors.insert(result.nextPageToken.clone()) { return .None }
+        page = result.nextPageToken.clone()
+    }
+    .None
+}
+
+@derive(std.Json)
+struct CalendarReplyPart {method:str="",text:str=""}
+
+@derive(std.Json)
+struct Compose {
+    recipient: str = "", subject: str = "", body: str = "", htmlBody: str = "", cc: str = "", bcc: str = "",
+    threadId: str = "", inReplyTo: str = "", references: str = "", attachments: Vec<str> = [], draftId: str = "",
+    fromAddress: str = "", replyTo: str = "", inlineImages: Vec<InlineImage> = [],
+    draftRevision: str = "", draftOriginalFiles: Vec<str> = []
+    calendar:Option<CalendarReplyPart>=.None,rsvpAttendees:Vec<str>=[],rsvpOrganizer:str=""
+}
+
+@derive(std.Json)
+struct RawMessage { raw: str }
+
+@derive(std.Json)
+struct LabelChange { addLabelIds: Vec<str> = [], removeLabelIds: Vec<str> = [] }
+
+fn header_safe(s: str) -> bool {
+    if s.len() > 8192 { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+fn mime64(s: str) -> str {
+    let out = encode64(std.bytes.of_str(s)).replace("-", "+").replace("_", "/")
+    while out.len() % 4 != 0 { out.push("=") }
+    out
+}
+
+fn safe_email(s: str) -> bool {
+    if s.is_empty() || s.len() > 254 { return false }
+    let ats = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 64 { ats += 1 }
+        else if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95 || c == 43) { return false }
+    }
+    ats == 1 && !s.starts_with("@") && !s.ends_with("@")
+}
+
+fn subject_header(s: str) -> str {
+    let out = "Subject: "
+    let start = 0u64
+    while start < s.len() {
+        let end = if start + 42 < s.len() { s.floor_char_boundary(start + 42) } else { s.len() }
+        if start != 0 { out.push("\r\n ") }
+        out.push("=?UTF-8?B?${mime64(s[start..end])}?=")
+        start = end
+    }
+    out.push("\r\n")
+    out
+}
+
+struct OutgoingFile { name: str, data: Vec<u8> }
+
+fn read_attachments(paths: Vec<str>, body_size: u64) -> Option<Vec<OutgoingFile>> needs { std.sys.Fs } {
+    if paths.len() > 32 || body_size > 8388608 { return .None }
+    let files = Vec.new<OutgoingFile>()
+    let total = 0u64
+    for path in paths {
+        if !path.starts_with("/") || path.len() > 4096 || !header_safe(path) || path.ends_with("/") { return .None }
+        let parts = std.text.split(path, "/")
+        if parts.is_empty() { return .None }
+        let name = parts[parts.len() - 1]
+        if name.is_empty() || name == "." || name == ".." || name.len() > 255 { return .None }
+        let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 20971520-total)? } catch { _ => return .None }
+        total += data.len()
+        if total > 20971520 { return .None }
+        files.push(OutgoingFile { name: name.clone(), data: std.bytes.Bytes.into_vec(move data) })
+    }
+    .Some(files)
+}
+
+fn folded64(bytes: [u8]) -> str {
+    let encoded = encode64(bytes).replace("-", "+").replace("_", "/")
+    while encoded.len() % 4 != 0 { encoded.push("=") }
+    let out = ""
+    let i = 0u64
+    while i < encoded.len() {
+        let end = if i + 76 < encoded.len() { i + 76 } else { encoded.len() }
+        out.push(encoded[i..end])
+        out.push("\r\n")
+        i = end
+    }
+    out
+}
+
+fn compose_body(c: Compose, images: Vec<InlinePart>) -> str {
+    let body = ""
+    let calendar=c.calendar.clone()
+    if !c.htmlBody.is_empty() || calendar.is_some() {
+        body.push("Content-Type: multipart/alternative; boundary=bloodmail-alternative-1\r\n\r\n")
+        body.push("--bloodmail-alternative-1\r\n")
+    }
+    body.push("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    body.push(folded64(std.bytes.of_str(c.body)))
+    if c.body.is_empty() { body.push("\r\n") }
+    if !c.htmlBody.is_empty() {
+        body.push("--bloodmail-alternative-1\r\n")
+        if !images.is_empty() {
+            body.push("Content-Type: multipart/related; boundary=bloodmail-related-1\r\n\r\n--bloodmail-related-1\r\n")
+        }
+        body.push("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(folded64(std.bytes.of_str(c.htmlBody)))
+        for image in images {
+            body.push("--bloodmail-related-1\r\nContent-Type: ${image.mime}\r\nContent-ID: <${image.cid}>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            body.push(folded64(image.bytes.view_of()))
+        }
+        if !c.inlineImages.is_empty() { body.push("--bloodmail-related-1--\r\n") }
+    }
+    if calendar is .Some(part) {
+        body.push("--bloodmail-alternative-1\r\nContent-Type: text/calendar; charset=UTF-8; method=REPLY\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+        body.push(folded64(std.bytes.of_str(part.text)))
+    }
+    if !c.htmlBody.is_empty() || calendar.is_some() {body.push("--bloodmail-alternative-1--\r\n")}
+    body
+}
+
+fn calendar_reply_safe(c:Compose) -> bool {
+    let .Some(part)=c.calendar.clone() else {return true}
+    part.method=="REPLY" && part.text.len()<=131072 && part.text.starts_with("BEGIN:VCALENDAR\r\n") &&
+        part.text.ends_with("END:VCALENDAR\r\n") && part.text.contains("\r\nMETHOD:REPLY\r\n") &&
+        safe_email(c.recipient) && c.cc.is_empty() && c.bcc.is_empty() && c.replyTo.is_empty() &&
+        c.htmlBody.is_empty() && c.attachments.is_empty() && c.inlineImages.is_empty()
+}
+
+fn reply_addresses_safe(s: str) -> bool {
+    if s.is_empty() { return true }
+    if !header_safe(s) { return false }
+    for address in s.split(",") {
+        if !safe_email(address.trim()) { return false }
+    }
+    true
+}
+
+fn compose_raw(c: Compose, sender: str, display_name: str, files: Vec<OutgoingFile>) -> Option<str> {
+    let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return .None }
+    if !calendar_reply_safe(c) || !safe_email(sender) || !reply_addresses_safe(c.replyTo) || !header_safe(c.inReplyTo) || !header_safe(c.references) || (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
+       !header_safe(c.recipient) || !header_safe(c.cc) ||
+       !header_safe(c.bcc) || !header_safe(c.subject) || c.body.len() + c.htmlBody.len() > 8388608 { return .None }
+    let raw = "From: "
+    if !display_name.is_empty() && display_name.len() <= 256 && header_safe(display_name) {
+        raw.push("=?UTF-8?B?${mime64(display_name)}?= <${sender}>\r\n")
+    } else { raw.push("${sender}\r\n") }
+    if !c.replyTo.is_empty() { raw.push("Reply-To: ${c.replyTo}\r\n") }
+    if !c.recipient.is_empty() { raw.push("To: ${c.recipient}\r\n") }
+    if !c.cc.is_empty() { raw.push("Cc: ${c.cc}\r\n") }
+    if !c.bcc.is_empty() { raw.push("Bcc: ${c.bcc}\r\n") }
+    if !c.inReplyTo.is_empty() { raw.push("In-Reply-To: ${c.inReplyTo}\r\n") }
+    if !c.references.is_empty() { raw.push("References: ${c.references}\r\n") }
+    raw.push(subject_header(c.subject))
+    raw.push("MIME-Version: 1.0\r\n")
+    if files.is_empty() {
+        raw.push(compose_body(c, images))
+    } else {
+        raw.push("Content-Type: multipart/mixed; boundary=bloodmail-mixed-1\r\n\r\n")
+        raw.push("--bloodmail-mixed-1\r\n")
+        raw.push(compose_body(c, images))
+        for file in files {
+            let mime=std.mime.from_path(file.name) ?? "application/octet-stream"
+            raw.push("--bloodmail-mixed-1\r\nContent-Type: ${mime}\r\nContent-Disposition: attachment; filename*=UTF-8''${escape(file.name)}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            raw.push(folded64(file.data.view_of()))
+        }
+        raw.push("--bloodmail-mixed-1--\r\n")
+    }
+    .Some(encode64(std.bytes.of_str(raw)))
+}
+
+@derive(std.Json)
+struct ThreadRaw { raw: str, threadId: str }
+
+@derive(std.Json)
+struct DraftRaw { message: RawMessage }
+
+@derive(std.Json)
+struct ThreadDraft { message: ThreadRaw }
+
+@derive(std.Json)
+struct DraftSend { id: str, message: RawMessage }
+
+@derive(std.Json)
+struct ThreadDraftSend { id: str, message: ThreadRaw }
+
+fn draft_file_match(store: Store, message_id: str, part: Part, files: Vec<OutgoingFile>, matched: Set<u64>) -> Option<u64>
+    needs { std.sys.Process } {
+    if !draft_file_metadata(part) {return .None}
+    let .Some(body) = part.body else { return .None }
+    let size = body.size ?? -1
+    if size < 0 || size > 20971520 { return .None }
+    let data = (body.data ?? "").clone()
+    if !body.attachmentId.is_empty() {
+        if !safe_id(body.attachmentId) || !data.is_empty() { return .None }
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${message_id}/attachments/${body.attachmentId}", store.access_token, "", false) else { return .None }
+        let attachment = try { std.json.decode<PartBody>(raw)? } catch { _ => return .None }
+        if !attachment.attachmentId.is_empty() || (attachment.size ?? -1) != size { return .None }
+        data = (attachment.data ?? "").clone()
+    }
+    if data.len() > 27962028 { return .None }
+    let .Some(bytes) = decode64_bytes(data) else { return .None }
+    if bytes.len().to_i64() != size { return .None }
+    for i in 0..files.len() {
+        if matched.contains(i) || files[i].name != part.filename || files[i].data.len() != bytes.len() { continue }
+        let equal = true
+        for j in 0..bytes.len() { if bytes[j] != files[i].data[j] { equal = false; break } }
+        if equal { return .Some(i) }
+    }
+    .None
+}
+
+fn draft_body_replaceable(part: Part, has_html: bool) -> bool {
+    if editable_draft(part) { return true }
+    if !has_html || lower(part.mimeType) != "multipart/alternative" || !part.filename.is_empty() ||
+        !header(part, "content-disposition").is_empty() || part.parts.len() != 2 ||
+        !editable_draft(part.parts[0]) { return false }
+    let html = part.parts[1]
+    if lower(html.mimeType) != "text/html" || !header(html, "content-disposition").is_empty() ||
+        !header(html, "content-id").is_empty() { return false }
+    editable_draft(Part { mimeType: "text/plain", ..html.clone() })
+}
+
+fn draft_rich_candidate(part:Part) -> bool {
+    if lower(part.mimeType)!="multipart/alternative" || part.parts.len()!=2 ||
+        !header(part,"content-id").is_empty() || !draft_body_replaceable(part,true) {return false}
+    for child in part.parts {
+        if !header(child,"content-disposition").is_empty() || !header(child,"content-id").is_empty() {return false}
+    }
+    true
+}
+
+fn draft_has_rich(part:Part) -> bool {
+    if draft_rich_candidate(part) {return true}
+    draft_with_files(part) && draft_rich_candidate(part.parts[0])
+}
+
+fn draft_inline_match(store: Store, message_id: str, part: Part, images: Vec<InlinePart>, matched: Set<u64>) -> Option<u64>
+    needs { std.sys.Process } {
+    if !part.filename.is_empty() || !part.parts.is_empty() ||
+        lower(header(part, "content-disposition")).split(";")[0].trim() != "inline" { return .None }
+    let cid = header(part, "content-id").trim()
+    let .Some(body) = part.body else { return .None }
+    let size = body.size ?? -1
+    if size < 0 || size > 524288 { return .None }
+    let data = (body.data ?? "").clone()
+    if !body.attachmentId.is_empty() {
+        if !safe_id(body.attachmentId) || !data.is_empty() { return .None }
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${message_id}/attachments/${body.attachmentId}", store.access_token, "", false) else { return .None }
+        let attachment = try { std.json.decode<PartBody>(raw)? } catch { _ => return .None }
+        if !attachment.attachmentId.is_empty() || (attachment.size ?? -1) != size { return .None }
+        data = (attachment.data ?? "").clone()
+    }
+    if data.len() > 699052 { return .None }
+    let .Some(bytes) = decode64_bytes(data) else { return .None }
+    if bytes.len().to_i64() != size { return .None }
+    for i in 0..images.len() {
+        if matched.contains(i) || cid != "<${images[i].cid}>" || lower(part.mimeType) != images[i].mime || bytes.len() != images[i].bytes.len() { continue }
+        let equal = true
+        for j in 0..bytes.len() { if bytes[j] != images[i].bytes[j] { equal = false; break } }
+        if equal { return .Some(i) }
+    }
+    .None
+}
+
+fn draft_body_with_inline(store: Store, message_id: str, part: Part, has_html: bool, images: Vec<InlinePart>) -> bool
+    needs { std.sys.Process } {
+    if draft_body_replaceable(part, has_html) { return true }
+    if !has_html || images.is_empty() || lower(part.mimeType) != "multipart/alternative" || !part.filename.is_empty() ||
+        !header(part, "content-disposition").is_empty() || part.parts.len() != 2 || !editable_draft(part.parts[0]) { return false }
+    let related = part.parts[1]
+    if lower(related.mimeType) != "multipart/related" || !related.filename.is_empty() ||
+        !header(related, "content-disposition").is_empty() || related.parts.len() != images.len()+1 { return false }
+    let html = related.parts[0]
+    if lower(html.mimeType) != "text/html" || !header(html, "content-disposition").is_empty() ||
+        !header(html, "content-id").is_empty() || !editable_draft(Part {mimeType:"text/plain",..html.clone()}) { return false }
+    let matched = Set.new<u64>()
+    for i in 1..related.parts.len() {
+        let .Some(index) = draft_inline_match(store, message_id, related.parts[i], images, matched) else { return false }
+        let _ = matched.insert(index)
+    }
+    true
+}
+
+fn draft_revision_matches(expected: str, actual: str) -> bool {
+    expected.is_empty() || (safe_id(expected) && expected==actual)
+}
+
+fn draft_can_replace(store: Store, id: str, files: Vec<OutgoingFile>, has_html: bool, images: Vec<InlinePart>, revision: str) -> bool needs { std.sys.Process } {
+    if !safe_id(id) { return false }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/${id}?format=full", store.access_token, "", false) else { return false }
+    let draft = try { std.json.decode<Draft>(raw)? } catch { _ => return false }
+    if draft.id != id || !safe_id(draft.message.id) || !draft_revision_matches(revision,draft.message.id) { return false }
+    let is_draft = false
+    for label in draft.message.labelIds { if label == "DRAFT" { is_draft = true } }
+    if !is_draft { return false }
+    let .Some(payload) = draft.message.payload else { return false }
+    if draft_body_with_inline(store, draft.message.id, payload, has_html, images) { return true }
+    if lower(payload.mimeType) != "multipart/mixed" || !payload.filename.is_empty() ||
+        !header(payload, "content-disposition").is_empty() || payload.parts.len() != files.len() + 1 ||
+        files.is_empty() || !draft_body_with_inline(store, draft.message.id, payload.parts[0], has_html, images) { return false }
+    let matched = Set.new<u64>()
+    for i in 1..payload.parts.len() {
+        let .Some(index) = draft_file_match(store, draft.message.id, payload.parts[i], files, matched) else { return false }
+        let _ = matched.insert(index)
+    }
+    true
+}
+
+fn send_draft(store: Store, id: str, raw: str, thread: str) -> Option<str> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let body = if thread.is_empty() {
+        std.json.encode(DraftSend { id: id.clone(), message: RawMessage { raw: raw.clone() } })
+    } else {
+        std.json.encode(ThreadDraftSend { id: id.clone(), message: ThreadRaw { raw: raw.clone(), threadId: thread.clone() } })
+    }
+    http("POST", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/send", store.access_token, body, false)
+}
+
+fn update_draft(store: Store, id: str, raw: str, thread: str) -> Option<str> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let body = if thread.is_empty() {
+        std.json.encode(DraftRaw { message: RawMessage { raw: raw.clone() } })
+    } else {
+        std.json.encode(ThreadDraft { message: ThreadRaw { raw: raw.clone(), threadId: thread.clone() } })
+    }
+    http("PUT", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/${id}", store.access_token, body, false)
+}
+
+fn send_message(store: Store, raw: str, thread: str, draft: bool) -> Option<str> needs { std.sys.Process } {
+    let body = if thread.is_empty() {
+        if draft { std.json.encode(DraftRaw { message: RawMessage { raw: raw.clone() } }) }
+        else { std.json.encode(RawMessage { raw: raw.clone() }) }
+    } else {
+        if draft { std.json.encode(ThreadDraft { message: ThreadRaw { raw: raw.clone(), threadId: thread.clone() } }) }
+        else { std.json.encode(ThreadRaw { raw: raw.clone(), threadId: thread.clone() }) }
+    }
+    let url = if draft { "https://gmail.googleapis.com/gmail/v1/users/me/drafts" } else { "https://gmail.googleapis.com/gmail/v1/users/me/messages/send" }
+    http("POST", url, store.access_token, body, false)
+}
+
+fn change(store: Store, action: str, id: str) -> bool needs { std.sys.Process } {
+    if !safe_id(id) { return false }
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}"
+    if action == "trash" || action == "restore" {
+        url.push(if action == "trash" { "/trash" } else { "/untrash" })
+        return http("POST", url, store.access_token, "{}", false).is_some()
+    }
+    let labels = LabelChange {}
+    if action == "archive" { labels.removeLabelIds.push("INBOX") }
+    else if action=="spam" {labels.removeLabelIds.push("INBOX");labels.addLabelIds.push("SPAM")}
+    else if action=="unspam" {labels.removeLabelIds.push("SPAM");labels.addLabelIds.push("INBOX")}
+    else if action == "unarchive" { labels.addLabelIds.push("INBOX") }
+    else if action == "read" { labels.removeLabelIds.push("UNREAD") }
+    else if action == "unread" { labels.addLabelIds.push("UNREAD") }
+    else if action == "star" { labels.addLabelIds.push("STARRED") }
+    else if action == "unstar" { labels.removeLabelIds.push("STARRED") }
+    else { return false }
+    url.push("/modify")
+    http("POST", url, store.access_token, std.json.encode(labels), false).is_some()
+}
+
+extern service MailSocket {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, addr: i64, len: i64) -> i32 = "accept"
+    fn recv(fd: i32, mut data: [u8], flags: i32) -> i64 = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+struct MailListener { fd: i32, port: u64 }
+
+fn mail_listener_at(port:u64) -> Option<MailListener> needs {MailSocket} {
+    let address=std.bytes.Bytes.new()
+    for b in [2u8,0u8,(port/256).to_u8(),(port%256).to_u8(),127u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8] {
+        address.push_byte(b)
+    }
+    let fd=MailSocket.socket(2,2049,0)
+    if fd<0 {return .None}
+    if MailSocket.bind(fd,address.view_of())==0 && MailSocket.listen(fd,4)==0 {
+        return .Some(MailListener {fd,port})
+    }
+    let _=MailSocket.close(fd)
+    .None
+}
+
+fn mail_listener() -> Option<MailListener> needs {MailSocket,std.sys.Random,std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    let .Some(configured)=configured_oauth_port() else {
+        std.sys.Stdio.eprintln("The saved sign-in port is invalid. Check sign-in settings.")
+        return .None
+    }
+    if configured!=0 {
+        let .Some(listener)=mail_listener_at(configured.to_u64()) else {
+            std.sys.Stdio.eprintln("Could not listen on the configured sign-in port. Close the other listener or change the port in Preferences.")
+            return .None
+        }
+        return .Some(listener)
+    }
+    for _ in 0..32 {
+        let port=try {std.rand.below(40000)?} catch {_=>return .None}
+        if mail_listener_at(port+20000) is .Some(listener) {return .Some(listener)}
+    }
+    .None
+}
+
+fn mail_callback(fd: i32, state: str) -> Option<str> needs { MailSocket, std.sys.Clock } {
+    for _ in 0..3000 {
+        let client = MailSocket.accept(fd, 0, 0)
+        if client < 0 {
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+            continue
+        }
+        let buf = [0u8; 4096]
+        let n = -1i64
+        for _ in 0..50 {
+            n = MailSocket.recv(client, mut buf, 64)
+            if n >= 0 { break }
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+        }
+        let code: Option<str> = .None
+        if n > 0 {
+            let request = try { std.bytes.to_str(buf[0..n.to_u64()])? } catch { _ => "" }
+            let line = std.text.split(request, "\r\n")
+            if !line.is_empty() {
+                let fields = std.text.split(line[0], " ")
+                if fields.len() == 3 && fields[0] == "GET" && fields[1].starts_with("/?") &&
+                   (query(fields[1], "state") ?? "") == state {
+                    code = query(fields[1], "code")
+                    if code.is_none() && query(fields[1], "error").is_some() { code = .Some("") }
+                }
+            }
+        }
+        let response = if code.is_some() {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<p>BloodMail authorization received. You may close this tab.</p>"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid authorization response."
+        }
+        let _ = MailSocket.send(client, std.bytes.of_str(response), 16384)
+        let _ = MailSocket.close(client)
+        if code.is_some() { return code }
+    }
+    .None
+}
+
+
+fn query(url: str, key: str) -> Option<str> {
+    let parts = std.text.split(url, "?")
+    if parts.len() != 2 { return .None }
+    for item in std.text.split(parts[1], "&") {
+        let pair = std.text.split(item, "=")
+        if pair.len() == 2 && pair[0] == key { return unescape(pair[1]) }
+    }
+    .None
+}
+
+fn google_client_id_valid(id:str) -> bool {
+    let suffix=".apps.googleusercontent.com"
+    if !safe_token(id) || !id.ends_with(suffix) || id.len()<=suffix.len()+2 {return false}
+    let prefix=id[0..(id.len()-suffix.len())].clone()
+    let parts=prefix.split("-")
+    if parts.len()!=2 || parts[0].is_empty() || parts[1].is_empty() {return false}
+    for i in 0..parts[0].len() {if parts[0].byte(i)<48 || parts[0].byte(i)>57 {return false}}
+    for i in 0..parts[1].len() {
+        let c=parts[1].byte(i)
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==95) {return false}
+    }
+    true
+}
+
+fn read_client(path:str) -> Option<Client> needs {std.sys.Fs} {
+    let private_file = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.mode / 4096 == 8 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_file { return .None }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()? } catch { _ => return .None }
+    let file = try { std.json.decode<ClientFile>(raw)? } catch { _ => return .None }
+    if !google_client_id_valid(file.installed.client_id) ||
+        (!file.installed.client_secret.is_empty() && !safe_token(file.installed.client_secret)) { return .None }
+    .Some(file.installed)
+}
+
+fn setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env ,std.sys.Stdio} {
+    let .Some(client)=read_client(path) else {return false}
+    let store = Store {}
+    if (try { std.sys.Fs.exists(store_path(dir))? } catch { _ => true }) {
+        let .Some(disk) = load(dir) else { return false }
+        let .Some(existing) = unlock_signin(store_path(dir), disk) else { return false }
+        if !existing.refresh_token.is_empty() && (existing.client_id != client.client_id || existing.client_secret != client.client_secret) { return false }
+        store = existing
+    }
+    save(dir, Store { client_id: client.client_id, client_secret: client.client_secret, ..store })
+}
+
+@derive(std.Json)
+struct Profile { emailAddress: str }
+
+fn authorize(store: Store, expected: str, contacts: bool) -> Option<Store> needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if !safe_token(store.client_id) || (!store.client_secret.is_empty() && !safe_token(store.client_secret)) { return .None }
+    let a = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let b = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let c = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let d = try { std.rand.below(10000000000000000000u64)? } catch { _ => return .None }
+    let verifier = encode64(std.crypto.sha256(std.bytes.of_str("${a}-${b}-${c}-${d}")))
+    let challenge = encode64(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let state = "${a}-${b}"
+    let code = ""
+    let redirect = ""
+    {
+        let .Some(listener) = mail_listener() else { return .None }
+        defer MailSocket.close(listener.fd)
+        redirect = "http://127.0.0.1:${listener.port}/"
+        let scope = if contacts {
+            "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/contacts.readonly https://www.googleapis.com/auth/contacts.other.readonly"
+        } else {"https://www.googleapis.com/auth/gmail.modify"}
+        let hint = if expected.is_empty() {""} else {"&login_hint=${escape(expected)}"}
+        let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=${escape(store.client_id)}&redirect_uri=${escape(redirect)}&response_type=code&scope=${escape(scope)}&access_type=offline&prompt=consent&state=${state}&code_challenge=${challenge}&code_challenge_method=S256${hint}"
+        std.sys.Stdio.eprintln("Open this URL to connect Gmail.\n${url}")
+        let cmd = std.sys.command("xdg-open")
+        std.sys.arg(mut cmd, url)
+        std.sys.timeout(mut cmd, 5000000000)
+        let _ = try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+        let .Some(received) = mail_callback(listener.fd, state) else { return .None }
+        if received.is_empty() { return .None }
+        code = received
+    }
+    let secret=if store.client_secret.is_empty() {""} else {"&client_secret=${escape(store.client_secret)}"}
+    let body = "client_id=${escape(store.client_id)}${secret}&code=${escape(code)}&redirect_uri=${escape(redirect)}&grant_type=authorization_code&code_verifier=${escape(verifier)}"
+    let .Some(token) = token_request(body) else { return .None }
+    let .Some(refresh) = token.refresh_token else { return .None }
+    if !safe_token(token.access_token) || !safe_token(refresh) || token.expires_in <= 0 || token.expires_in > 86400 { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", token.access_token, "", false) else { return .None }
+    let profile = try { std.json.decode<Profile>(raw)? } catch { _ => return .None }
+    if !safe_email(profile.emailAddress) { return .None }
+    if !expected.is_empty() && lower(profile.emailAddress)!=lower(expected) {return .None}
+    if contacts && (!scope_has(token.scope,"https://www.googleapis.com/auth/gmail.modify") ||
+        !scope_has(token.scope,"https://www.googleapis.com/auth/contacts.readonly") ||
+        !scope_has(token.scope,"https://www.googleapis.com/auth/contacts.other.readonly")) {return .None}
+    .Some(Store { access_token: token.access_token, refresh_token: refresh, expires_at: now() + token.expires_in,
+        email: profile.emailAddress.clone(), contacts, ..store.clone() })
+}
+
+fn scope_has(scopes: str, scope: str) -> bool {
+    for item in scopes.split(" ") {if item==scope {return true}}
+    false
+}
+
+fn login(dir: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    let .Some(disk)=load(dir) else {return false}
+    let .Some(store)=unlock_signin(store_path(dir),disk) else {return false}
+    let .Some(updated)=authorize(store,"",false) else {return false}
+    if !save_file(dir,account_path(dir,updated.email),updated) {return false}
+    save(dir,updated)
+}
+
+fn replace_client(dir:str,path:str) -> bool needs {MailSocket,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Random,std.sys.Env} {
+    let .Some(client)=read_client(path) else {return false}
+    let previous:Option<Store> = if try {std.sys.Fs.exists(store_path(dir))?} catch {_=>true} {
+        let .Some(disk)=load(dir) else {return false}
+        let .Some(current)=unlock_signin(store_path(dir),disk) else {return false}
+        .Some(current)
+    } else {.None}
+    let candidate=Store {client_id:client.client_id,client_secret:client.client_secret}
+    // Authorization and profile verification finish before any existing store changes.
+    let .Some(updated)=authorize(candidate,"",false) else {return false}
+    if previous is .Some(old) && !old.email.is_empty() && safe_email(old.email) && !old.refresh_token.is_empty() {
+        let old_path=account_path(dir,old.email)
+        if !(try {std.sys.Fs.exists(old_path)?} catch {_=>true}) && !save_file(dir,old_path,old) {return false}
+    }
+    let target=account_path(dir,updated.email)
+    let prior:Option<Store> = if try {std.sys.Fs.exists(target)?} catch {_=>true} {
+        let .Some(disk)=read_store(dir,target) else {return false}
+        let .Some(value)=unlock_signin(target,disk) else {return false}
+        .Some(value)
+    } else {.None}
+    if !save_file(dir,target,updated) {
+        if prior is .Some(old) {let _=save_file(dir,target,old)}
+        return false
+    }
+    if !save(dir,updated) {
+        if previous is .Some(old) {let _=save(dir,old)}
+        if prior is .Some(old) {let _=save_file(dir,target,old)}
+        return false
+    }
+    true
+}
+
+fn contacts_permitted(email: str, nonce: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !safe_email(email) || !safe_id(nonce) {return false}
+    let .Some(root)=std.sys.Env.var("BLOODMAIL_ROOT") else {return false}
+    let cmd=std.sys.command("${root}/contacts/google")
+    for arg in ["validate",email.clone(),nonce.clone()] {std.sys.arg(mut cmd,arg.clone())}
+    std.sys.timeout(mut cmd,3000000000u64)
+    try {let out=std.sys.Process.run(cmd)?; !out.timed_out && (out.status is .Code {code:0})} catch { _ => false }
+}
+
+fn contacts_login(dir: str, email: str, nonce: str) -> bool needs { MailSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    if !contacts_permitted(email,nonce) {return false}
+    let path=account_path(dir,email)
+    let store={
+        let .Some(fd)=lock(dir) else {return false}
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(disk)=load_file(dir,path) else {return false}
+        let .Some(value)=unlock(path,disk) else {return false}
+        if lower(value.email)!=lower(email) {return false}
+        value
+    }
+    let .Some(updated)=authorize(store,email,true) else {return false}
+    let .Some(fd)=lock(dir) else {return false}
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(disk)=load_file(dir,path) else {return false}
+    let .Some(current)=unlock(path,disk) else {return false}
+    if current.client_id!=updated.client_id || current.refresh_token!=store.refresh_token ||
+        !contacts_permitted(email,nonce) {return false}
+    save_file(dir,path,updated)
+}
+
+@derive(std.Json)
+struct PeopleName { displayName: str = "" }
+
+@derive(std.Json)
+struct PeopleEmail { value: str = "" }
+
+@derive(std.Json)
+struct PeoplePerson { names: Vec<PeopleName> = [], emailAddresses: Vec<PeopleEmail> = [] }
+
+@derive(std.Json)
+struct PeoplePage { connections: Vec<PeoplePerson> = [], otherContacts: Vec<PeoplePerson> = [], nextPageToken: str = "" }
+
+@derive(std.Json)
+struct GoogleContact { name: str, email: str }
+
+@derive(std.Json)
+struct GoogleContacts { contacts: Vec<GoogleContact> = [] }
+
+fn people_contacts(store: Store, nonce: str) -> Option<GoogleContacts> needs { std.sys.Process, std.sys.Env } {
+    if !store.contacts {return .None}
+    let result=GoogleContacts {}
+    let seen=Set.new<str>()
+    let total=0u64
+    for kind in ["connections","otherContacts"] {
+        let page=""
+        let pages=Set.new<str>()
+        let finished=false
+        for _ in 0..50u64 {
+            if !contacts_permitted(store.email,nonce) {return .None}
+            let base=if kind=="connections" {
+                "https://people.googleapis.com/v1/people/me/connections?personFields=names%2CemailAddresses&pageSize=1000"
+            } else {"https://people.googleapis.com/v1/otherContacts?readMask=names%2CemailAddresses&pageSize=1000"}
+            let url=if page.is_empty() {base} else {"${base}&pageToken=${escape(page)}"}
+            let .Some(raw)=http("GET",url,store.access_token,"",false) else {return .None}
+            total+=raw.len()
+            if total>16777216 {return .None}
+            let response=try {std.json.decode<PeoplePage>(raw)?} catch { _ => return .None }
+            let people=if kind=="connections" {response.connections} else {response.otherContacts}
+            for person in people {
+                let name=if person.names.is_empty() {""} else {person.names[0].displayName.clone()}
+                for address in person.emailAddresses {
+                    let email=address.value.trim().clone()
+                    if safe_email(email) && seen.insert(lower(email)) {
+                        if result.contacts.len()>=10000 {return .None}
+                        result.contacts.push(GoogleContact {name:if name.len()<=256 {name.clone()} else {""},email})
+                    }
+                }
+            }
+            if response.nextPageToken.is_empty() {finished=true;break}
+            if !safe_token(response.nextPageToken) || !pages.insert(response.nextPageToken.clone()) {return .None}
+            page=response.nextPageToken.clone()
+        }
+        if !finished {return .None}
+    }
+    .Some(result)
+}
+
+fn print_json(raw: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("${raw}\n"))?; true } catch { _ => false }
+}
+
+@derive(std.Json)
+struct ReplyInfo { threadId: str, inReplyTo: str, references: str, subject: str, recipient: str }
+
+fn reply_info(store: Store, id: str) -> Option<ReplyInfo> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return .None }
+    let m = try { std.json.decode<Message>(raw)? } catch { _ => return .None }
+    let .Some(p) = m.payload else { return .None }
+    let mid = unfolded_header(p, "message-id")
+    let refs = unfolded_header(p, "references")
+    let reply_to = unfolded_header(p, "reply-to")
+    let references = if refs.is_empty() { mid.clone() } else if mid.is_empty() { refs.clone() } else { "${refs} ${mid}" }
+    .Some(ReplyInfo {
+        threadId: m.threadId.clone(), inReplyTo: mid, references: references,
+        subject: decoded_subject(header(p, "subject")), recipient: if reply_to.is_empty() { header(p, "from") } else { reply_to }
+    })
+}
+
+@derive(std.Json)
+struct Attachment { id: str, filename: str, mimeType: str, size: i64, contentId: str = "" }
+
+@derive(std.Json)
+struct Attachments { attachments: Vec<Attachment> }
+
+fn gmail_content_id(p: Part) -> str {
+    if lower(header(p, "content-disposition").split(";")[0].trim()) == "attachment" ||
+        !lower(p.mimeType).starts_with("image/") { return "" }
+    let value = header(p, "content-id").trim().clone()
+    if value.starts_with("<") && value.ends_with(">") && value.len() >= 2 { value = value[1..value.len()-1].clone() }
+    if value.is_empty() || value.len() > 255 { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 { return "" }
+    }
+    value
+}
+
+fn gmail_inline_part_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !((c >= 48 && c <= 57) || c == 46) { return false } }
+    !id.starts_with(".") && !id.ends_with(".") && !id.contains("..")
+}
+
+fn collect_attachments(p: Part, mut result: Vec<Attachment>, depth: u64) {
+    if depth > 32 { return }
+    if p.body is .Some(b) {
+        let cid = gmail_content_id(p)
+        let id = if safe_id(b.attachmentId) { b.attachmentId.clone() }
+            else if !cid.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "inline~${p.partId}" }
+            else if !p.filename.is_empty() && b.data.is_some() && gmail_inline_part_id(p.partId) { "file~${p.partId}" } else { "" }
+        if !id.is_empty() && (!p.filename.is_empty() || !cid.is_empty()) {
+            result.push(Attachment { id, filename: if p.filename.is_empty() { "Inline image" } else { p.filename.clone() },
+                mimeType: p.mimeType.clone(), size: b.size ?? 0, contentId: cid })
+        }
+    }
+    for child in p.parts { collect_attachments(child, mut result, depth + 1) }
+}
+
+fn gmail_inline_bodies(p: Part, wanted: str, file: bool, mut matches: Vec<PartBody>, depth: u64) {
+    if depth > 32 { return }
+    if p.partId == wanted && (if file {!p.filename.is_empty() && p.body.is_some()} else {!gmail_content_id(p).is_empty()}) {
+        if p.body is .Some(body) { if body.data.is_some() { matches.push(body.clone()) } }
+    }
+    for child in p.parts { gmail_inline_bodies(child, wanted, file, mut matches, depth+1) }
+}
+
+fn gmail_download_id(id: str) -> bool {
+    safe_id(id) || (id.starts_with("inline~") && gmail_inline_part_id(id[7..].clone())) ||
+        (id.starts_with("file~") && gmail_inline_part_id(id[5..].clone()))
+}
+
+fn attachments(store: Store, id: str) -> Option<Attachments> needs { std.sys.Process } {
+    if !safe_id(id) { return .None }
+    let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return .None }
+    let m = try { std.json.decode<Message>(raw)? } catch { _ => return .None }
+    let result = Vec.new<Attachment>()
+    if m.payload is .Some(p) { collect_attachments(p, mut result, 0) }
+    .Some(Attachments { attachments: result })
+}
+
+extern service FileOutput {
+    fn open(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "open"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+fn download(store: Store, id: str, attachment: str, dest: str) -> bool needs { std.sys.Process, FileOutput } {
+    if !safe_id(id) || !gmail_download_id(attachment) || dest.is_empty() || dest.len() > 4096 { return false }
+    for i in 0..dest.len() { if dest.byte(i) == 0 { return false } }
+    let body: PartBody = if attachment.starts_with("inline~") || attachment.starts_with("file~") {
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full", store.access_token, "", false) else { return false }
+        let message = try { std.json.decode<Message>(raw)? } catch { _ => return false }
+        let .Some(payload) = message.payload else { return false }
+        let matches = Vec.new<PartBody>()
+        let file=attachment.starts_with("file~")
+        let part=if file {attachment[5..].clone()} else {attachment[7..].clone()}
+        gmail_inline_bodies(payload, part, file, mut matches, 0)
+        if matches.len() != 1 { return false }
+        matches[0].clone()
+    } else {
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/attachments/${attachment}", store.access_token, "", false) else { return false }
+        try { std.json.decode<PartBody>(raw)? } catch { _ => return false }
+    }
+    let .Some(data) = body.data else { return false }
+    if data.len() > 27962028 { return false }
+    let .Some(bytes) = decode64_bytes(data) else { return false }
+    let path = std.bytes.Bytes.new()
+    path.push_str(dest)
+    path.push_byte(0)
+    let fd = FileOutput.open(path.view_of(), 131265, 384)
+    if fd < 0 { return false }
+    let pos = 0u64
+    let ok = true
+    while pos < bytes.len() {
+        let n = FileOutput.write(fd, bytes.view_of()[pos..bytes.len()])
+        if n <= 0 { ok = false; break }
+        pos += n.to_u64()
+    }
+    let closed = FileOutput.close(fd)
+    ok && closed == 0
+}
+
+@derive(std.Json)
+struct Accounts { accounts: Vec<str>, cleanup: Vec<str> = [] }
+
+fn keyring_clear(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["clear", "application", "bloodmail", "gmail-store", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn unlink_store(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("rm")
+    for arg in ["-f", "--", path.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000u64)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn disable_store(path: str, disk: Store) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let disabled = Store { email: disk.email.clone(), keyring: disk.keyring, disabled: true }
+    let written = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(disabled)))?; true } catch { _ => false }
+    written && private_file_mode(path)
+}
+
+@derive(std.Json)
+struct DisconnectResult { disconnected: bool, revoked: bool, keyringCleared: bool }
+
+fn disconnect(dir: str, email: str) -> Option<DisconnectResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileOutput ,std.sys.Stdio} {
+    if !safe_email(email) { return .None }
+    let path = account_path(dir, email)
+    let .Some(disk) = read_store(dir, path) else { return .None }
+    if lower(disk.email) != lower(email) { return .None }
+    let stored: Option<Store> = if disk.disabled { .None } else { unlock(path, disk) }
+    let default_disk = read_store(dir, store_path(dir))
+    let default_matches = if default_disk is .Some(d) { lower(d.email) == lower(email) } else { false }
+    if default_matches {
+        let .Some(d) = default_disk else { return .None }
+        if !disable_store(store_path(dir), d) { return .None }
+    }
+    if !disable_store(path, disk) { return .None }
+    let revoked = false
+    if stored is .Some(store) {
+        if safe_token(store.refresh_token) {
+            revoked = http("POST", "https://oauth2.googleapis.com/revoke", "", "token=${escape(store.refresh_token)}", true).is_some()
+        }
+    }
+    let cleared = !disk.keyring || keyring_clear(path)
+    let default_cleared = true
+    if default_matches {
+        let .Some(d) = default_disk else { return .None }
+        default_cleared = !d.keyring || keyring_clear(store_path(dir))
+        if default_cleared {
+            let restored = false
+            if stored is .Some(store) {
+                if safe_token(store.client_id) && (store.client_secret.is_empty() || safe_token(store.client_secret)) {
+                    restored = save(dir, Store { client_id: store.client_id, client_secret: store.client_secret })
+                }
+            }
+            if !restored { let _ = unlink_store(store_path(dir)) }
+        }
+    }
+    if cleared && default_cleared { let _ = unlink_store(path) }
+    else if cleared { let _ = disable_store(path, Store { keyring: false, ..disk.clone() }) }
+    .Some(DisconnectResult { disconnected: true, revoked, keyringCleared: cleared && default_cleared })
+}
+
+fn accounts(dir: str) -> Accounts needs { std.sys.Fs } {
+    let result = Vec.new<str>()
+    let cleanup = Vec.new<str>()
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Accounts { accounts: result } }
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with("account-") && name.ends_with(".json") && name.len() > 13 {
+            let email = name[8..name.len()-5]
+            if safe_email(email) && read_store(dir, account_path(dir, email)) is .Some(disk) && lower(disk.email) == lower(email) {
+                if disk.disabled { cleanup.push(email.clone()) } else { result.push(email.clone()) }
+            }
+        }
+    }
+    Accounts { accounts: result, cleanup }
+}
+
+fn run(args: Vec<str>, email: str) -> u8 needs { MailSocket, FileOutput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage: bloodmail-gmail setup CLIENT.json | login | sync [inbox|sent|drafts|trash|spam|starred|archive|all] | get ID | draft | draft-get DRAFT_ID | draft-send DRAFT_ID | send | labels | label ID add|remove LABEL | move ID LABEL [SOURCE_LABEL] | archive ID | unarchive ID | spam ID | unspam ID | trash ID | restore ID | read ID | unread ID | star ID | unstar ID")
+        return 2
+    }
+    let action = args[0]
+    if !(((action == "setup" || action=="replace-client") && args.len() == 2) || ((action == "search-page" || action=="resource" || action=="watch-inbox") && args.len()==1) || (action == "search" && args.len() == 2 && args[1].len() <= 8192) ||
+         ((action == "thread-drafts" || action == "attachments" || action == "reply-info" || action == "draft-get" || action == "draft-send") && args.len() == 2 && safe_id(args[1])) ||
+         (action == "create-label" && args.len() == 2 && label_path_safe(args[1])) ||
+         (action == "rename-label" && args.len() == 4 && custom_label_id(args[1]) && label_path_safe(args[2]) && label_path_safe(args[3])) ||
+         (action == "delete-label" && args.len() == 3 && custom_label_id(args[1]) && label_path_safe(args[2])) ||
+         (action == "label-counts" && args.len() == 2 && safe_id(args[1])) ||
+         (action == "download" && args.len() == 4 && safe_id(args[1]) && gmail_download_id(args[2])) || (action == "sync" && args.len() == 2 && folder_label(args[1]).is_some()) ||
+         ((action == "login" || action == "sync" || action == "send" || action == "draft" || action == "labels" || action == "accounts" || action == "send-as") && args.len() == 1) ||
+         (action == "disconnect" && args.len() == 2 && args[1] == "CONFIRM" && safe_email(email)) ||
+         ((action=="contacts-login" || action=="contacts-list") && args.len()==2 && safe_id(args[1]) && safe_email(email)) ||
+         (action == "label" && args.len() == 4 && safe_id(args[1]) && (args[2] == "add" || args[2] == "remove") && safe_id(args[3])) ||
+         (action == "move" && (args.len() == 3 || args.len() == 4) && safe_id(args[1]) && custom_label_id(args[2]) &&
+            (args.len() == 3 || args[3].is_empty() || custom_label_id(args[3]))) ||
+         ((action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && args.len() == 2)) {
+        std.sys.Stdio.eprintln("Invalid Gmail command or arguments.")
+        return 2
+    }
+    if (action == "get" || action == "archive" || action == "unarchive" || action=="spam" || action=="unspam" || action == "trash" || action == "restore" || action == "read" || action == "unread" || action == "star" || action == "unstar") && !safe_id(args[1]) {
+        std.sys.Stdio.eprintln("Invalid message ID.")
+        return 2
+    }
+    if (action == "setup" || action == "replace-client" || action == "login" || action == "contacts-login") && !keyring_available() {
+        std.sys.Stdio.eprintln("BLOODMAIL_GOOGLE_KEYRING_UNAVAILABLE")
+        std.sys.Stdio.eprintln("Secret Service is required to save Gmail credentials. Install secret-tool and unlock your keyring.")
+        return 1
+    }
+    let compose: Option<Compose> = .None
+    let page_request:Option<SearchPageRequest> = .None
+    let files = Vec.new<OutgoingFile>()
+    if action=="search-page" {
+        let bytes=try {std.sys.Stdio.read_all_bytes(65537)?} catch {_=>return 2}
+        if bytes.len()>65536 {return 2}
+        let request=try {std.json.decode<SearchPageRequest>(bytes.to_str()?)?} catch {_=>return 2}
+        if !search_page_request_valid(request) {return 2}
+        page_request=.Some(request)
+    }
+    if action == "send" || action == "draft" || action == "draft-send" {
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { _ => return 1 }
+            if bytes.len() > 16777216 { std.sys.Stdio.eprintln("Message is too large."); return 2 }
+            if n == 0 { break }
+        }
+        let c = try { std.json.decode<Compose>(bytes.to_str()?)? } catch { _ => { std.sys.Stdio.eprintln("Invalid message JSON."); return 2 } }
+        if (action != "draft" && c.recipient.trim().is_empty()) || !reply_addresses_safe(c.replyTo) ||
+           (!c.fromAddress.is_empty() && !safe_email(c.fromAddress)) || !header_safe(c.recipient) || !header_safe(c.cc) ||
+           !header_safe(c.bcc) || !header_safe(c.subject) || !header_safe(c.inReplyTo) || !header_safe(c.references) ||
+           (!c.threadId.is_empty() && !safe_id(c.threadId)) ||
+           (!c.draftId.is_empty() && (action != "draft" || !safe_id(c.draftId))) ||
+           (c.draftRevision.is_empty() && !c.draftOriginalFiles.is_empty()) ||
+           (!c.draftRevision.is_empty() && (!safe_id(c.draftRevision) || (action != "draft-send" && c.draftId.is_empty()))) ||
+           c.body.len() + c.htmlBody.len() > 8388608 ||
+           inline_parts(c.inlineImages.clone(), c.htmlBody.clone()).is_none() {
+            std.sys.Stdio.eprintln("Invalid message headers or body.")
+            return 2
+        }
+        let .Some(loaded) = read_attachments(c.attachments, c.body.len() + c.htmlBody.len()) else {
+            std.sys.Stdio.eprintln("Attachments must be readable regular files with absolute paths, within the size limit.")
+            return 2
+        }
+        files = loaded
+        compose = .Some(c)
+    }
+    let .Some(dir) = state_dir() else { std.sys.Stdio.eprintln("No Gmail state directory."); return 1 }
+    if action=="contacts-login" {
+        if contacts_login(dir,email,args[1]) {return 0}
+        std.sys.Stdio.eprintln("Google Contacts authorization failed or was canceled.")
+        return 1
+    }
+    if action=="contacts-list" {
+        if !contacts_permitted(email,args[1]) {return 1}
+        let store={
+            let .Some(fd)=lock(dir) else {return 1}
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(value)=active_store(dir,email) else {return 1}
+            value
+        }
+        let .Some(result)=people_contacts(store,args[1]) else {return 1}
+        if print_json(std.json.encode(result)) {return 0}
+        return 1
+    }
+    let .Some(fd) = lock(dir) else { std.sys.Stdio.eprintln("Gmail state is busy or unavailable."); return 1 }
+    defer std.sys.Fs.close_quiet(move fd)
+    if action == "setup" {
+        if setup(dir, args[1]) { return 0 }
+        std.sys.Stdio.eprintln("Gmail client setup failed. Check file permissions and Secret Service.")
+        return 1
+    }
+    if action=="replace-client" {
+        if replace_client(dir,args[1]) {return 0}
+        std.sys.Stdio.eprintln("Gmail client replacement was not completed. Check the desktop client, sign-in and Secret Service.")
+        return 1
+    }
+    if action == "login" {
+        if login(dir) { return 0 }
+        std.sys.Stdio.eprintln("Gmail authorization failed. Check Secret Service and browser access.")
+        return 1
+    }
+    if action == "accounts" {
+        if print_json(std.json.encode(accounts(dir))) { return 0 }
+        return 1
+    }
+    if action == "disconnect" {
+        let .Some(result) = disconnect(dir, email) else {
+            std.sys.Stdio.eprintln("Gmail account could not be disconnected. Check local state.")
+            return 1
+        }
+        if print_json(std.json.encode(result)) { return 0 }
+        return 1
+    }
+    let .Some(store) = active_store(dir, email) else { std.sys.Stdio.eprintln("Gmail is not connected or token refresh failed. Check Secret Service and account setup."); return 1 }
+    if action=="resource" {
+        let bytes=try {std.sys.Stdio.read_all_bytes(67108865)?} catch {_=>return 2}
+        if bytes.len()>67108864 {return 2}
+        let req=try {std.json.decode<ResourceRequest>(bytes.to_str()?)?} catch {_=>return 2}
+        let .Some(raw)=resource_request(store,req) else {return 1}
+        if print_json(raw) {return 0}
+        return 1
+    }
+    if action=="watch-inbox" {
+        let .Some(inbox)=watch_inbox(store) else {return 1}
+        if print_json(views_json(std.json.encode(inbox))) {return 0}
+        return 1
+    }
+    if action=="search-page" {
+        let .Some(request)=page_request else {return 2}
+        let .Some(page)=search_page(store,request) else {std.sys.Stdio.eprintln("Gmail search page could not be loaded.");return 1}
+        if print_json(views_json(std.json.encode(page))) {return 0}
+        return 1
+    }
+    if action == "create-label" {
+        let .Some(created) = create_label(store, args[1]) else {
+            std.sys.Stdio.eprintln("Label creation was not confirmed. Refresh labels before retrying.")
+            return 1
+        }
+        if print_json(std.json.encode(created)) { return 0 }
+        return 1
+    }
+    if action=="rename-label" || action=="delete-label" {
+        let remove=action=="delete-label"
+        let name=if remove {""} else {args[3].clone()}
+        if manage_label(store,args[1],args[2],name,remove) {
+            if print_json("{\"ok\":true}") {return 0}
+        }
+        std.sys.Stdio.eprintln("Label change was not confirmed. Refresh labels before retrying.")
+        return 1
+    }
+    if action=="label-counts" {
+        let .Some(count)=label_counts(store,args[1]) else {return 1}
+        if print_json(std.json.encode(count)) {return 0}
+        return 1
+    }
+    if action == "send-as" {
+        let .Some(aliases) = send_as(store) else {
+            std.sys.Stdio.eprintln("Gmail Send As could not be loaded with the current authorization.")
+            return 1
+        }
+        if print_json(std.json.encode(aliases)) { return 0 }
+        return 1
+    }
+    if action == "sync" || action == "search" {
+        let folder = if action == "search" { "all" } else if args.len() == 2 { args[1] } else { "inbox" }
+        let search = if action == "search" { args[1].clone() } else { "" }
+        let .Some(inbox) = sync(store, folder, search) else { std.sys.Stdio.eprintln("Gmail sync failed."); return 1 }
+        if print_json(views_json(std.json.encode(inbox))) { return 0 }
+    } else if action=="thread-drafts" {
+        let .Some(cards)=thread_cards(store,args[1]) else {return 1}
+        if print_json(std.json.encode(cards)) {return 0}
+    } else if action == "reply-info" {
+        let .Some(info) = reply_info(store, args[1]) else { return 1 }
+        if print_json(std.json.encode(info)) { return 0 }
+    } else if action == "attachments" {
+        let .Some(result) = attachments(store, args[1]) else { return 1 }
+        if print_json(std.json.encode(result)) { return 0 }
+    } else if action == "download" {
+        if download(store, args[1], args[2], args[3]) { return 0 }
+        std.sys.Stdio.eprintln("Download failed or destination already exists.")
+        return 1
+    } else if action == "labels" {
+        let .Some(raw) = http("GET", "https://gmail.googleapis.com/gmail/v1/users/me/labels", store.access_token, "", false) else { return 1 }
+        if print_json(raw) { return 0 }
+    } else if action == "label" {
+        let labels = LabelChange {}
+        if args[2] == "add" { labels.addLabelIds.push(args[3].clone()) } else { labels.removeLabelIds.push(args[3].clone()) }
+        let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/${args[1]}/modify"
+        if http("POST", url, store.access_token, std.json.encode(labels), false).is_some() {
+            if print_json("{\"ok\":true}") { return 0 }
+        }
+    } else if action == "move" {
+        let source = if args.len() == 4 { args[3].clone() } else { "" }
+        if move_label(store, args[1], args[2], source) {
+            let receipt = std.text.join(["{\"ok\":true,\"id\":", std.json.encode(args[1]), "}"], "")
+            if print_json(receipt) { return 0 }
+        }
+    } else if action == "get" {
+        let .Some(message) = get_message(store, args[1]) else { std.sys.Stdio.eprintln("Gmail message could not be fetched."); return 1 }
+        let .Some(result) = draft_ids(store, Inbox { messages: [message] }) else { return 1 }
+        if print_json(views_json(std.json.encode(result.messages[0]))) { return 0 }
+    } else if action == "draft-get" {
+        let .Some(message) = get_draft(store, args[1]) else { std.sys.Stdio.eprintln("Gmail draft could not be fetched."); return 1 }
+        if print_json(views_json(std.json.encode(message))) { return 0 }
+    } else if action == "send" || action == "draft" || action == "draft-send" {
+        let .Some(c) = compose else { return 2 }
+        let selected=if c.calendar is .Some(_) {verified_rsvp_sender(store,c)} else {selected_sender(store,c.fromAddress)}
+        let .Some(sender) = selected else {
+            std.sys.Stdio.eprintln("Choose a verified Send As address for this Gmail account.")
+            return 2
+        }
+        let existing = if action == "draft-send" { args[1].clone() } else if action == "draft" { c.draftId.clone() } else { "" }
+        let .Some(images) = inline_parts(c.inlineImages.clone(), c.htmlBody.clone()) else { return 2 }
+        let original=if c.draftRevision.is_empty() {files.clone()} else {
+            let .Some(snapshot)=read_attachments(c.draftOriginalFiles.clone(),0) else {return 4}
+            snapshot
+        }
+        if !existing.is_empty() && !draft_can_replace(store, existing, original, !c.htmlBody.is_empty(), images,c.draftRevision) {
+            std.sys.Stdio.eprintln("Gmail draft could not be safely replaced. Refresh Drafts and preserve its existing attachments or formatting.")
+            return 4
+        }
+        let .Some(raw) = compose_raw(c, sender.email, sender.displayName, files) else { std.sys.Stdio.eprintln("Invalid message or sender."); return 2 }
+        let response = if action == "draft-send" { send_draft(store, args[1], raw, c.threadId) }
+            else if action == "draft" && !c.draftId.is_empty() { update_draft(store, c.draftId, raw, c.threadId) }
+            else { send_message(store, raw, c.threadId, action == "draft") }
+        let .Some(response) = response else {
+            if action == "draft" { std.sys.Stdio.eprintln("Gmail draft was not confirmed. Check Drafts before retrying.") }
+            else { std.sys.Stdio.eprintln("Gmail send was not confirmed. Check Sent before retrying.") }
+            return 1
+        }
+        if action == "draft" {
+            let receipt = try { std.json.decode<Draft>(response)? } catch { _ => {
+                std.sys.Stdio.eprintln("Gmail draft was not confirmed. Check Drafts before retrying.")
+                return 1
+            } }
+            if !safe_id(receipt.id) || !safe_id(receipt.message.id) || (!c.draftId.is_empty() && receipt.id != c.draftId) {
+                std.sys.Stdio.eprintln("Gmail draft was not confirmed. Check Drafts before retrying.")
+                return 1
+            }
+            let saved=GmailDraftSaved {id:receipt.id.clone(),draftRevision:receipt.message.id.clone()}
+            if print_json(std.json.encode(saved)) {return 0}
+            return 1
+        } else {
+            let receipt = try { std.json.decode<MessageRef>(response)? } catch { _ => {
+                std.sys.Stdio.eprintln("Gmail send was not confirmed. Check Sent before retrying.")
+                return 1
+            } }
+            if !safe_id(receipt.id) {
+                std.sys.Stdio.eprintln("Gmail send was not confirmed. Check Sent before retrying.")
+                return 1
+            }
+        }
+        if print_json(response) { return 0 }
+    } else if change(store, action, args[1]) {
+        if print_json("{\"ok\":true}") { return 0 }
+    }
+    std.sys.Stdio.eprintln("Gmail operation failed.")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, MailSocket, FileOutput } {
+        let args = std.os.args()
+        if args.len() >= 3 && args[0] == "--account" {
+            run(args.slice(2, args.len()), args[1])
+        } else { run(args, "") }
+    }
+}
+
+test "Gmail base64url round trips Unicode and rejects invalid data" {
+    let s = "Hello, 世界\n"
+    let encoded = encode64(std.bytes.of_str(s))
+    assert (decode64(encoded) ?? "") == s
+    assert decode64("a").is_none()
+    assert decode64("abc!").is_none()
+    assert decode64("ab=c").is_none()
+}
+
+test "Gmail IDs and OAuth callbacks reject injection" {
+    assert safe_id("abc_123-XYZ")
+    assert !safe_id("../messages")
+    assert !safe_id("a\r\nX")
+    assert (query("/?code=a%2Fb&state=x", "code") ?? "") == "a/b"
+    assert query("/?code=%GG", "code").is_none()
+    assert !safe_token("token\r\nInjected: yes")
+}
+
+test "Gmail message mapping uses labels and decodes nested text" {
+    let raw = r##"{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD","STARRED"],"internalDate":"123","payload":{"headers":[{"name":"From","value":"Alice"},{"name":"Subject","value":"Test"}],"parts":[{"mimeType":"text/plain","body":{"data":"SGVsbG8"}}]}}"##
+    let m = try { std.json.decode<Message>(raw)? } catch { _ => { assert false; return } }
+    let v = view(m)
+    assert v.sender == "Alice" && v.subject == "Test" && v.body == "Hello"
+    assert v.unread && v.starred && v.folder == "Inbox" && v.thread == "t1"
+}
+
+test "Gmail compose rejects header injection" {
+    let good = Compose { recipient: "a@example.com", subject: "Hello", body: "World" }
+    assert compose_raw(good, "me@example.com", "", []).is_some()
+    let bad = Compose { recipient: "a@example.com\r\nBcc: b@example.com" }
+    assert compose_raw(bad, "me@example.com", "", []).is_none()
+}
+
+test "Gmail retains unfolded list unsubscribe headers and omits absent ones" {
+    let p=Part {headers:[Header {name:"List-Unsubscribe",value:"<mailto:list@example.org>,\r\n <https://example.org/u>"},
+        Header {name:"List-Unsubscribe-Post",value:"List-Unsubscribe=One-Click"}]}
+    let message=Message {id:"m1",payload:.Some(p)}
+    let mapped=view(message)
+    assert mapped.listUnsubscribe=="<mailto:list@example.org>, <https://example.org/u>"
+    assert mapped.listUnsubscribePost=="List-Unsubscribe=One-Click"
+    let absent=views_json(std.json.encode(view(Message {id:"m2"})))
+    assert !absent.contains("listUnsubscribe")
+}
+
+test "Gmail attachment indicators use payload metadata and exclude referenced images" {
+    let html = "<img src=\"cid:logo@example\">"
+    let inline = Part { mimeType:"image/png", filename:"logo.png",
+        headers:[Header {name:"Content-Disposition",value:"inline; filename=logo.png"},
+                 Header {name:"Content-ID",value:"<logo@example>"}] }
+    let file = Part { mimeType:"application/pdf", filename:"report.pdf" }
+    let plain = Part { mimeType:"text/plain" }
+    assert !payload_has_attachments(inline.clone(), html.clone(), 0)
+    assert payload_has_attachments(inline, "<img src=\"cid:logo2@example\">", 0)
+    assert payload_has_attachments(Part { mimeType:"multipart/mixed", parts:[plain,file] }, html, 0)
+    assert !view(Message { id:"empty" }).hasAttachments
+}
+
+test "legacy MIME labels use raw sizes before transcoding mail bodies and header words" {
+    let header=Header {name:"Content-Type",value:"text/html; charset=\"windows-1252\""}
+    let part=Part {mimeType:"text/html",headers:[header],body:.Some(PartBody {size:.Some(3),data:.Some(encode64([0x93u8,0x80,0x94]))})}
+    assert html_body(part,0)==.Some("“€”")
+    assert plain_body(Part {mimeType:"text/plain",..part.clone()},0)==.Some("“€”")
+    assert decoded_subject("=?windows-1252?Q?=93Hello=94?=")=="“Hello”"
+}
+
+test "Gmail calendar replies use a bounded MIME alternative" {
+    let calendar=CalendarReplyPart {method:"REPLY",text:"BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"}
+    let reply=Compose {recipient:"host@example.org",subject:"Accepted: Review",body:"Accepted",calendar:.Some(calendar.clone())}
+    assert calendar_reply_safe(reply)
+    let body=compose_body(reply,[])
+    assert body.contains("Content-Type: text/plain")
+    assert body.contains("Content-Type: text/calendar; charset=UTF-8; method=REPLY")
+    assert body.contains(folded64(std.bytes.of_str(calendar.text.clone())))
+    assert body.contains("--bloodmail-alternative-1--")
+    assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {method:"REQUEST",..calendar.clone()})})
+    assert !calendar_reply_safe(Compose {calendar:.Some(CalendarReplyPart {text:"untrusted",..calendar})})
+    assert !compose_body(Compose {body:"ordinary"},[]).contains("text/calendar")
+}
+
+test "picture tiles use attachment locators without body data" {
+    let file=Part {mimeType:"image/jpeg",filename:"trip.jpg",body:.Some(PartBody {attachmentId:"abc",size:.Some(42)})}
+    let parts=gmail_pictures(Part {parts:[Part {mimeType:"text/plain"},file]})
+    assert parts.len()==1 && parts[0].part=="abc" && parts[0].size==42
+}

@@ -10,6 +10,13 @@ out="$PWD/dist/linux"
 mkdir "$workdir/src"
 cp *.blood package.lock "$workdir/src/"
 (cd "$workdir/src" && blood pkg fetch)
+cp -R linux/provider "$workdir/provider"
+(
+    cd "$workdir/provider/gmail"
+    blood check
+    blood test
+    blood build gmail.main -o "$workdir/bloodmail-gmail"
+)
 linux/stage "$workdir/stage"
 (
     cd "$workdir/stage"
@@ -19,6 +26,7 @@ linux/stage "$workdir/stage"
 )
 python3 -B -m unittest discover -s linux
 mkdir -p "$out"
-install -m755 "$workdir/blood-mail" linux/launcher.py "$out/"
-install -m644 linux/gmail.py LICENSE "$out/"
+install -m755 "$workdir/bloodmail-gmail" "$workdir/blood-mail" linux/launcher.py "$out/"
+install -m644 linux/gmail.py linux/local_store.py LICENSE "$out/"
+install -m644 linux/provider/LICENSE "$out/LICENSE-gmail"
 install -m644 linux/graphics/LICENSE "$out/LICENSE-graphics"
